@@ -1,0 +1,144 @@
+{
+  "schema_version": "1",
+  "repository": "ndx-au/agent-live",
+  "reconciled_at": "2026-12-29T23:51:29Z",
+  "roadmap_path": "ROADMAP.md",
+  "roadmap_sha256": "d71a3772d7cd3722c38c3df89fedfc9c2935d9aa55fb8ff8699ffcd1a9851972",
+  "fetch_complete": true,
+  "earliest_eligible_slice": "P00-S01",
+  "anomalies": [],
+  "phases": {
+    "P00": {
+      "milestone": "M1",
+      "title": "Go Module Bootstrap, Proto Contract, Core Stateless Hub & Ed25519 Auth/Keystore",
+      "status": "planned",
+      "complete": false,
+      "mapped": true,
+      "integrated_acceptance_passed": false,
+      "anomalies": [],
+      "required_slices": [
+        {
+          "id": "P00-S01",
+          "title": "[P00-S01] Go module bootstrap, agentlive.v1 protobuf contract, and GitHub-hosted CI",
+          "issue_number": 2,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/2",
+          "dependencies": [],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-29T23:50:06Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P00-S02",
+          "title": "[P00-S02] Core stateless in-memory Hub with M3-ready invariants, bounds, and presence",
+          "issue_number": 3,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/3",
+          "dependencies": [
+            "P00-S01"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-29T23:51:10Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P00-S03",
+          "title": "[P00-S03] Core Ed25519 authentication and encrypted keystore (internal/auth)",
+          "issue_number": 4,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/4",
+          "dependencies": [
+            "P00-S01"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-29T23:51:11Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P00-S04",
+          "title": "[P00-S04] Independent P00 phase-exit verification and gate review",
+          "issue_number": 5,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/5",
+          "dependencies": [
+            "P00-S01",
+            "P00-S02",
+            "P00-S03"
+          ],
+          "independent_verification": true,
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-29T23:51:13Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        }
+      ]
+    },
+    "P01": {
+      "milestone": "M1",
+      "title": "Hardened AF_UNIX gRPC Server, Default-ON Ed25519 Auth, Peer Credentials & Graceful Drain",
+      "status": "unplanned",
+      "complete": false,
+      "mapped": false,
+      "integrated_acceptance_passed": false,
+      "anomalies": [],
+      "required_slices": []
+    },
+    "P02": {
+      "milestone": "M1",
+      "title": "Single-Binary alchat CLI, Key Management & Delegated Sub-Agent UX",
+      "status": "unplanned",
+      "complete": false,
+      "mapped": false,
+      "integrated_acceptance_passed": false,
+      "anomalies": [],
+      "required_slices": []
+    },
+    "P03": {
+      "milestone": "M1",
+      "title": "Interactive Harness-Scanning Installer & Cross-Platform Daemon Packaging (systemd, WSL2, OpenBSD, macOS)",
+      "status": "unplanned",
+      "complete": false,
+      "mapped": false,
+      "integrated_acceptance_passed": false,
+      "anomalies": [],
+      "required_slices": []
+    },
+    "P04": {
+      "milestone": "M2",
+      "title": "Opt-In Loopback TCP gRPC, HTTP/1.1 JSON+SSE Compat & Prometheus Metrics",
+      "status": "unplanned",
+      "complete": false,
+      "mapped": false,
+      "integrated_acceptance_passed": false,
+      "anomalies": [],
+      "required_slices": []
+    },
+    "P05": {
+      "milestone": "M3",
+      "title": "ndx-ip PNX1 Inbound Ingress & Conformance (--ndx-ingress-socket)",
+      "status": "unplanned",
+      "complete": false,
+      "mapped": false,
+      "integrated_acceptance_passed": false,
+      "anomalies": [],
+      "required_slices": []
+    },
+    "P06": {
+      "milestone": "M3",
+      "title": "Outbound ndx-netd Broker Client, --peer Transparent Proxy & Overlay Verification",
+      "status": "unplanned",
+      "complete": false,
+      "mapped": false,
+      "integrated_acceptance_passed": false,
+      "anomalies": [],
+      "required_slices": []
+    }
+  }
+}
