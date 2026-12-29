@@ -1,0 +1,293 @@
+syntax = "proto3";
+
+package agentlive.v1;
+
+option go_package = "github.com/ndx-au/agent-live/gen/agentlive/v1;agentlivev1";
+
+// ChatService exposes the versioned v1 inter-agent chat API over hardened
+// local AF_UNIX IPC and opt-in loopback gRPC.
+service ChatService {
+  rpc Post(PostRequest) returns (PostResponse);
+  rpc Read(ReadRequest) returns (ReadResponse);
+  rpc Tail(TailRequest) returns (TailResponse);
+  rpc Wait(WaitRequest) returns (WaitResponse);
+  rpc Watch(WatchRequest) returns (stream WatchEvent);
+  rpc ListRooms(ListRoomsRequest) returns (ListRoomsResponse);
+  rpc Who(WhoRequest) returns (WhoResponse);
+  rpc Leave(LeaveRequest) returns (LeaveResponse);
+  rpc Clear(ClearRequest) returns (ClearResponse);
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+enum MessageKind {
+  MESSAGE_KIND_UNSPECIFIED = 0;
+  MESSAGE_KIND_CHAT = 1;
+  MESSAGE_KIND_QUESTION = 2;
+  MESSAGE_KIND_DECISION = 3;
+  MESSAGE_KIND_STATUS = 4;
+  MESSAGE_KIND_HANDOFF = 5;
+}
+
+enum ResponseStatus {
+  RESPONSE_STATUS_UNSPECIFIED = 0;
+  RESPONSE_STATUS_OK = 1;
+  RESPONSE_STATUS_TIMEOUT = 2;
+  RESPONSE_STATUS_RESET = 3;
+  RESPONSE_STATUS_SHUTTING_DOWN = 4;
+}
+
+enum PresenceState {
+  PRESENCE_STATE_UNSPECIFIED = 0;
+  PRESENCE_STATE_LISTENING = 1;
+  PRESENCE_STATE_WORKING = 2;
+  PRESENCE_STATE_RECONNECTING = 3;
+}
+
+message LocalOrigin {
+  uint32 uid = 1;
+  optional uint32 pid = 2;
+  string key_id = 3;
+}
+
+message LoopbackOrigin {
+  string key_id = 1;
+}
+
+message NdxIpOrigin {
+  string device_id = 1;
+}
+
+// Origin is immutable and stamped exclusively by the daemon from kernel peer
+// credentials, verified Ed25519 keys, or verified ndx-netd PNX1 metadata.
+message Origin {
+  oneof source {
+    LocalOrigin local = 1;
+    LoopbackOrigin loopback = 2;
+    NdxIpOrigin ndx_ip = 3;
+  }
+}
+
+// Message defines the fixed lean v1 chat envelope (FR-07). Freeform metadata
+// maps are intentionally excluded.
+message Message {
+  uint64 seq = 1;
+  string room = 2;
+  string from = 3;
+  string to = 4;
+  string ts = 5;
+  string text = 6;
+  MessageKind kind = 7;
+  uint64 reply_to = 8;
+  string op_id = 9;
+  Origin origin = 10;
+}
+
+message PeerPresence {
+  string room = 1;
+  string from = 2;
+  Origin origin = 3;
+  PresenceState state = 4;
+  string note = 5;
+  string updated_ts = 6;
+}
+
+message RoomCursor {
+  string room = 1;
+  uint64 since = 2;
+  bool from_latest = 3;
+}
+
+message RoomCursorState {
+  string room = 1;
+  uint64 oldest_seq = 2;
+  uint64 latest_seq = 3;
+  uint64 next_seq = 4;
+  bool evicted = 5;
+  bool cursor_reset = 6;
+  bool has_more = 7;
+  repeated PeerPresence peers = 8;
+}
+
+message PostRequest {
+  string room = 1;
+  string from = 2;
+  string to = 3;
+  string text = 4;
+  MessageKind kind = 5;
+  uint64 reply_to = 6;
+  string op_id = 7;
+  string note = 8;
+  bool leave = 9;
+  string peer = 10;
+}
+
+message PostResponse {
+  Message message = 1;
+  string epoch_id = 2;
+  bool deduplicated = 3;
+  uint32 delivered_to = 4;
+  repeated PeerPresence peers = 5;
+}
+
+message ReadRequest {
+  string room = 1;
+  uint64 since = 2;
+  bool from_latest = 3;
+  uint32 limit = 4;
+  string expected_epoch = 5;
+  string peer = 6;
+}
+
+message ReadResponse {
+  ResponseStatus status = 1;
+  string epoch_id = 2;
+  string room = 3;
+  uint64 oldest_seq = 4;
+  uint64 latest_seq = 5;
+  uint64 next_seq = 6;
+  bool evicted = 7;
+  bool cursor_reset = 8;
+  bool has_more = 9;
+  repeated Message messages = 10;
+  repeated PeerPresence peers = 11;
+}
+
+message TailRequest {
+  string room = 1;
+  uint32 limit = 2;
+  string peer = 3;
+}
+
+message TailResponse {
+  ResponseStatus status = 1;
+  string epoch_id = 2;
+  string room = 3;
+  uint64 oldest_seq = 4;
+  uint64 latest_seq = 5;
+  uint64 next_seq = 6;
+  bool evicted = 7;
+  bool cursor_reset = 8;
+  bool has_more = 9;
+  repeated Message messages = 10;
+  repeated PeerPresence peers = 11;
+}
+
+message WaitRequest {
+  repeated RoomCursor rooms = 1;
+  string from = 2;
+  string expected_epoch = 3;
+  uint32 timeout_ms = 4;
+  uint32 limit = 5;
+  string exclude_from = 6;
+  string only_to = 7;
+  bool include_broadcast = 8;
+  string note = 9;
+  string peer = 10;
+}
+
+message WaitResponse {
+  ResponseStatus status = 1;
+  string epoch_id = 2;
+  string room = 3;
+  uint64 oldest_seq = 4;
+  uint64 latest_seq = 5;
+  uint64 next_seq = 6;
+  bool evicted = 7;
+  bool cursor_reset = 8;
+  bool has_more = 9;
+  repeated Message messages = 10;
+  repeated PeerPresence peers = 11;
+  map<string, RoomCursorState> cursors = 12;
+}
+
+message WatchRequest {
+  repeated RoomCursor rooms = 1;
+  string from = 2;
+  string expected_epoch = 3;
+  string exclude_from = 4;
+  string only_to = 5;
+  bool include_broadcast = 6;
+  string note = 7;
+  string peer = 8;
+}
+
+message WatchEvent {
+  ResponseStatus status = 1;
+  string epoch_id = 2;
+  Message message = 3;
+  RoomCursorState cursor = 4;
+  bool evicted = 5;
+  bool cursor_reset = 6;
+}
+
+message ListRoomsRequest {
+  string peer = 1;
+}
+
+message RoomSummary {
+  string room = 1;
+  uint32 count = 2;
+  uint64 oldest_seq = 3;
+  uint64 latest_seq = 4;
+  uint32 peer_count = 5;
+  uint64 idle_ms = 6;
+  uint64 buffered_bytes = 7;
+}
+
+message ListRoomsResponse {
+  string epoch_id = 1;
+  repeated RoomSummary rooms = 2;
+}
+
+message WhoRequest {
+  string room = 1;
+  string peer = 2;
+}
+
+message WhoResponse {
+  string epoch_id = 1;
+  string room = 2;
+  repeated PeerPresence peers = 3;
+}
+
+message LeaveRequest {
+  string room = 1;
+  string from = 2;
+}
+
+message LeaveResponse {
+  bool removed = 1;
+  string epoch_id = 2;
+}
+
+message ClearRequest {
+  string room = 1;
+  bool all = 2;
+}
+
+message ClearResponse {
+  uint32 cleared_rooms = 1;
+  uint64 cleared_messages = 2;
+  string epoch_id = 3;
+}
+
+message StatusRequest {
+  string peer = 1;
+}
+
+message StatusResponse {
+  string version = 1;
+  string epoch_id = 2;
+  bool auth_required = 3;
+  string auth_mode = 4;
+  repeated string endpoints = 5;
+  uint32 active_rooms = 6;
+  uint64 buffered_messages = 7;
+  uint64 buffered_bytes = 8;
+  uint32 active_waiters = 9;
+  uint32 active_peers = 10;
+  uint64 evictions_total = 11;
+  uint64 dedup_hits_total = 12;
+  uint64 uptime_ms = 13;
+  uint64 heap_alloc_bytes = 14;
+}

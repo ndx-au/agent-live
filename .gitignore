@@ -3,3 +3,16 @@
 Thumbs.db
 
 qa-skill-feedback-*.md
+
+# Go build outputs and test artifacts
+/alchat
+/alchat-*
+*.exe
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]

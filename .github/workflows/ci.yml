@@ -1,11 +1,78 @@
-name: CI runner check
-on: workflow_dispatch
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 permissions: {}
 
 jobs:
   check-runner:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Show assigned runner
         run: echo "Running on $RUNNER_NAME ($RUNNER_OS/$RUNNER_ARCH)"
+
+  test-and-build:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify go.mod and go.sum are tidy
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Go vet (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go vet ./...
+
+      - name: Go test with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Cross-build static alchat binaries (CGO_ENABLED=0)
+        run: |
+          OUT_DIR="$(mktemp -d)"
+          trap 'rm -rf "$OUT_DIR"' EXIT
+          for target in linux/amd64 linux/arm64 openbsd/amd64 darwin/arm64 darwin/amd64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "Building ${os}/${arch}..."
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "$OUT_DIR/alchat-${os}-${arch}" ./cmd/alchat
+          done
+          ls -lh "$OUT_DIR"
+
+      - name: Verify protobuf syntax and bindings
+        run: |
+          if command -v protoc >/dev/null 2>&1; then
+            protoc --version
+            protoc -I proto -o /dev/null proto/agentlive/v1/chat.proto
+          fi
+          CGO_ENABLED=0 go build ./gen/agentlive/v1/...
+
+      - name: Run repository workflow tests
+        run: python3 -m unittest discover -s tests
+
+      - name: Public repository hygiene check
+        run: |
+          if git grep -nE '(\.lan\b|ts\.net\b|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9]+\.[0-9]+|-----BEGIN [A-Z ]*PRIVATE KEY-----)' -- . ':!PRD.md' ':!.github/workflows/ci.yml'; then
+            echo "Public-repo hygiene violation detected" >&2
+            exit 1
+          fi
