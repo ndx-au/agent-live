@@ -1,11 +1,11 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T15:25:37Z",
+  "reconciled_at": "2026-12-30T15:51:30Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "935f33acf776560c4b01af62ff59282edcb99e2e5257d5b4afb9c9ab20360ed7",
   "fetch_complete": true,
-  "earliest_eligible_slice": "P10-S05",
+  "earliest_eligible_slice": "P11-S01",
   "anomalies": [],
   "phases": {
     "P00": {
@@ -898,10 +898,10 @@
     "P10": {
       "milestone": "M4",
       "title": "Operational Qualification, Live ndx-netd Federation (B01 / Game 02), Outbound Broker Setup & Template Adoption",
-      "status": "in_progress",
-      "complete": false,
+      "status": "complete",
+      "complete": true,
       "mapped": true,
-      "integrated_acceptance_passed": false,
+      "integrated_acceptance_passed": true,
       "anomalies": [],
       "required_slices": [
         {
@@ -914,9 +914,10 @@
           ],
           "state": "closed",
           "state_reason": "completed",
-          "updated_at": "2026-12-30T15:16:15Z",
+          "updated_at": "2026-12-30T15:47:10Z",
           "evidence_links": [
-            "https://github.com/ndx-au/agent-live/issues/43#issuecomment-8225375322"
+            "https://github.com/ndx-au/agent-live/issues/43#issuecomment-8225375322",
+            "https://github.com/ndx-au/agent-live/issues/43#issuecomment-8226228982"
           ],
           "blocking_links": [],
           "anomalies": []
@@ -949,9 +950,10 @@
           ],
           "state": "closed",
           "state_reason": "completed",
-          "updated_at": "2026-12-30T15:16:23Z",
+          "updated_at": "2026-12-30T15:47:15Z",
           "evidence_links": [
-            "https://github.com/ndx-au/agent-live/issues/45#issuecomment-8225378923"
+            "https://github.com/ndx-au/agent-live/issues/45#issuecomment-8225378923",
+            "https://github.com/ndx-au/agent-live/issues/45#issuecomment-8226231220"
           ],
           "blocking_links": [],
           "anomalies": []
@@ -985,10 +987,15 @@
             "P10-S03",
             "P10-S04"
           ],
-          "state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-30T13:13:28Z",
-          "evidence_links": [],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T15:50:48Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/47#issuecomment-8225640728",
+            "https://github.com/ndx-au/agent-live/issues/47#issuecomment-8226151454",
+            "https://github.com/ndx-au/agent-live/issues/47#issuecomment-8226233547",
+            "https://github.com/ndx-au/agent-live/issues/47#issuecomment-8226328218"
+          ],
           "blocking_links": [],
           "anomalies": [],
           "independent_verification": true
