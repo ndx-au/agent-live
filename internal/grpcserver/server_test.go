@@ -394,9 +394,9 @@ func TestAllTenChatServiceRPCsAndHealth(t *testing.T) {
 		t.Fatalf("unexpected Clear: %+v", clResp)
 	}
 
-	// Non-empty peer returns codes.Unimplemented (M3 exclusion).
-	if _, err := clientA.ListRooms(ctx, &agentlivev1.ListRoomsRequest{Peer: "remote-peer"}); status.Code(err) != codes.Unimplemented {
-		t.Fatalf("non-empty peer: expected Unimplemented, got %v", err)
+	// Non-empty peer without --ndx-broker-socket returns codes.FailedPrecondition (M3).
+	if _, err := clientA.ListRooms(ctx, &agentlivev1.ListRoomsRequest{Peer: "remote-peer"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("non-empty peer: expected FailedPrecondition, got %v", err)
 	}
 }
 

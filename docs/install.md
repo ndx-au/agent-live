@@ -351,3 +351,17 @@ alchat serve \
 - **Reload and shutdown:** `SIGHUP` reloads `authorized_keys.json` once for every transport. `SIGTERM`/`SIGINT` wakes every blocked gRPC `Wait`/`Watch`, HTTP `/wait` and SSE `/stream` client with `shutting_down`, drains every transport within `--drain-timeout`, unlinks the daemon-owned sockets and exits `0`.
 
 See [Delegated Sub-Agent Workflow Guide](subagent-workflow.md) for the complete `alchat` client CLI playbook, Ed25519 passphrase channels, secret-pattern guard, and recovery recipes.
+
+---
+
+## 10. M3 `ndx-ip` Sovereign Overlay Federation (`--peer` & `--direct-broker`)
+
+`alchat` supports optional cross-host room federation over `ndx-ip` (`ndx-netd` `/broker/v1/*` outbound proxy and `PNX1` inbound ingress):
+
+- **Local-daemon `--peer <alias-or-ndi>` proxy (default):** Configure `--ndx-broker-socket` (`ALCHAT_NDX_BROKER_SOCKET` / `ndx_broker_socket`), optional capability service names (`--ndx-read-service` default `agent-live-read`, `--ndx-write-service` default `agent-live-write`), and `peers` alias mappings (`--peer-alias <alias>=<target>` / `ALCHAT_PEERS` / `config.json` `peers`). Locally Ed25519-authenticated sub-agents pass `--peer <alias-or-ndi>` to `say`, `wait`, `ask`, `watch`, `read`, `rooms`, or `who` without direct access to `ndx-netd`.
+- **Daemonless `--direct-broker <sock> --peer <alias-or-ndi>` (secondary):** One-shot CLI escape hatch when no local `alchat serve` daemon is running.
+- **Strictly local-only:** `clear --peer` (and `clear --direct-broker`), `leave`, and `status --peer` are rejected locally.
+
+### External Qualification (`P06` Gate 4)
+
+In sandboxed CI environments without live `ndx-netd` daemons or enrolled overlay keys, cross-host `PNX1` + `/broker/v1/*` behavior is verified against an in-process mock `ndx-netd` broker enforcing single-use `Ndx-Request-Id` nonces, C1/C2 capability separation, and `PNX1` framing into a second `pnx1.Server` instance (`cmd/alchat/p06_e2e_test.go`). Live two-host `ndx-netd` Mode 0/1/2 interoperability (with real enrolled `ndi:` identities and `deploy/ndx-ip/ingress.json`) remains an **external qualification** step to be executed on a provisioned two-host `ndx-ip` pair.

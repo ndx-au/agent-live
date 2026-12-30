@@ -4,6 +4,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -16,10 +17,13 @@ import (
 
 	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
 	"github.com/ndx-au/agent-live/internal/auth"
+	"github.com/ndx-au/agent-live/internal/brokerclient"
 	"github.com/ndx-au/agent-live/internal/config"
 	"github.com/ndx-au/agent-live/internal/grpcserver"
 	"github.com/ndx-au/agent-live/internal/uds"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type clientFlagValues struct {
@@ -29,6 +33,7 @@ type clientFlagValues struct {
 	keyID          string
 	insecureNoAuth bool
 	peer           string
+	directBroker   string
 	jsonFlag       bool
 	humanFlag      bool
 }
@@ -43,25 +48,36 @@ func registerClientFlags(fs *flag.FlagSet, v *clientFlagValues, includePeer bool
 	fs.BoolVar(&v.humanFlag, "human", false, "Emit concise human-readable output")
 	if includePeer {
 		fs.StringVar(&v.peer, "peer", "", "Target remote ndx-ip peer alias or ndi:... (M3)")
+		fs.StringVar(&v.directBroker, "direct-broker", "", "Secondary daemonless ndx-netd /broker/v1/* socket path (requires --peer, M3)")
 	}
 }
 
 type resolvedClientConfig struct {
-	configDir      string
-	socketPath     string
-	keyID          string
-	insecureNoAuth bool
-	peer           string
-	format         OutputFormat
+	configDir       string
+	socketPath      string
+	keyID           string
+	insecureNoAuth  bool
+	peer            string
+	directBroker    string
+	ndxReadService  string
+	ndxWriteService string
+	peers           map[string]string
+	format          OutputFormat
 }
 
 // jsonClientConfig reads only client-relevant fields from shared config.json,
 // tolerating server-only knobs while still rejecting malformed JSON or conflicts.
 type jsonClientConfig struct {
-	ConfigDir      *string `json:"config_dir"`
-	Socket         *string `json:"socket"`
-	Auth           *string `json:"auth"`
-	InsecureNoAuth *bool   `json:"insecure_no_auth"`
+	ConfigDir       *string           `json:"config_dir"`
+	Socket          *string           `json:"socket"`
+	Auth            *string           `json:"auth"`
+	InsecureNoAuth  *bool             `json:"insecure_no_auth"`
+	NDXBrokerSocket *string           `json:"ndx_broker_socket"`
+	NDXReadService  *string           `json:"ndx_read_service"`
+	NDXC1Service    *string           `json:"ndx_c1_service"`
+	NDXWriteService *string           `json:"ndx_write_service"`
+	NDXC2Service    *string           `json:"ndx_c2_service"`
+	Peers           map[string]string `json:"peers"`
 }
 
 func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO) (resolvedClientConfig, error) {
@@ -90,6 +106,9 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	if setFlags["key"] && strings.TrimSpace(v.keyID) == "" {
 		return resolvedClientConfig{}, errors.New("--key must be non-empty")
 	}
+	if setFlags["direct-broker"] && strings.TrimSpace(v.directBroker) == "" {
+		return resolvedClientConfig{}, errors.New("--direct-broker must be non-empty")
+	}
 
 	// Layer 0: built-in safe defaults.
 	cfgDir, err := auth.ResolveConfigDir(cliConfigDirOverride, ioCfg.getenv, ioCfg.HomeDir)
@@ -105,11 +124,14 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 		return resolvedClientConfig{}, err
 	}
 	res := resolvedClientConfig{
-		configDir:      cfgDir,
-		socketPath:     sockPath,
-		insecureNoAuth: false,
-		peer:           strings.TrimSpace(v.peer),
-		format:         format,
+		configDir:       cfgDir,
+		socketPath:      sockPath,
+		insecureNoAuth:  false,
+		peer:            strings.TrimSpace(v.peer),
+		directBroker:    strings.TrimSpace(v.directBroker),
+		ndxReadService:  config.DefaultNDXReadService,
+		ndxWriteService: config.DefaultNDXWriteService,
+		format:          format,
 	}
 
 	// Locate optional JSON config file (--config > ALCHAT_CONFIG > <configDir>/config.json).
@@ -170,6 +192,30 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 		if jc.InsecureNoAuth != nil {
 			res.insecureNoAuth = *jc.InsecureNoAuth
 		}
+		if jc.NDXReadService != nil && strings.TrimSpace(*jc.NDXReadService) != "" {
+			res.ndxReadService = strings.TrimSpace(*jc.NDXReadService)
+		} else if jc.NDXC1Service != nil && strings.TrimSpace(*jc.NDXC1Service) != "" {
+			res.ndxReadService = strings.TrimSpace(*jc.NDXC1Service)
+		}
+		if jc.NDXWriteService != nil && strings.TrimSpace(*jc.NDXWriteService) != "" {
+			res.ndxWriteService = strings.TrimSpace(*jc.NDXWriteService)
+		} else if jc.NDXC2Service != nil && strings.TrimSpace(*jc.NDXC2Service) != "" {
+			res.ndxWriteService = strings.TrimSpace(*jc.NDXC2Service)
+		}
+		if jc.Peers != nil {
+			peers := make(map[string]string, len(jc.Peers))
+			for alias, target := range jc.Peers {
+				if err := config.ValidatePeerAlias(alias); err != nil {
+					return resolvedClientConfig{}, fmt.Errorf("config file %q: %w", configFileToLoad, err)
+				}
+				cleanTarget, err := config.ValidatePeerTarget(target)
+				if err != nil {
+					return resolvedClientConfig{}, fmt.Errorf("config file %q: peers[%q]: %w", configFileToLoad, alias, err)
+				}
+				peers[alias] = cleanTarget
+			}
+			res.peers = peers
+		}
 	}
 
 	// Layer 2: ALCHAT_* environment variables.
@@ -214,6 +260,28 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	if hasEnvInsec {
 		res.insecureNoAuth = envInsecVal
 	}
+	if envReadSvc := strings.TrimSpace(ioCfg.getenv("ALCHAT_NDX_READ_SERVICE")); envReadSvc != "" {
+		res.ndxReadService = envReadSvc
+	} else if envC1Svc := strings.TrimSpace(ioCfg.getenv("ALCHAT_NDX_C1_SERVICE")); envC1Svc != "" {
+		res.ndxReadService = envC1Svc
+	}
+	if envWriteSvc := strings.TrimSpace(ioCfg.getenv("ALCHAT_NDX_WRITE_SERVICE")); envWriteSvc != "" {
+		res.ndxWriteService = envWriteSvc
+	} else if envC2Svc := strings.TrimSpace(ioCfg.getenv("ALCHAT_NDX_C2_SERVICE")); envC2Svc != "" {
+		res.ndxWriteService = envC2Svc
+	}
+	if envPeers := strings.TrimSpace(ioCfg.getenv("ALCHAT_PEERS")); envPeers != "" {
+		parsed, err := config.ParsePeerAliasPairs([]string{envPeers})
+		if err != nil {
+			return resolvedClientConfig{}, fmt.Errorf("ALCHAT_PEERS: %w", err)
+		}
+		if res.peers == nil {
+			res.peers = make(map[string]string, len(parsed))
+		}
+		for k, val := range parsed {
+			res.peers[k] = val
+		}
+	}
 
 	// Layer 3: explicit CLI flags (highest precedence).
 	if setFlags["config-dir"] {
@@ -235,6 +303,22 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 		return resolvedClientConfig{}, err
 	}
 	res.socketPath = cleanSock
+	if res.directBroker != "" {
+		if res.peer == "" {
+			return resolvedClientConfig{}, errors.New("--direct-broker requires --peer")
+		}
+		cleanBroker, err := uds.ValidateSocketPath(res.directBroker, ioCfg.IsWSL2)
+		if err != nil {
+			return resolvedClientConfig{}, fmt.Errorf("invalid --direct-broker: %w", err)
+		}
+		res.directBroker = cleanBroker
+	}
+	if err := config.ValidateServiceName(res.ndxReadService); err != nil {
+		return resolvedClientConfig{}, err
+	}
+	if err := config.ValidateServiceName(res.ndxWriteService); err != nil {
+		return resolvedClientConfig{}, err
+	}
 	return res, nil
 }
 
@@ -269,17 +353,19 @@ func resolveFromHandle(flagSet bool, flagVal string, ioCfg IO) (string, error) {
 	return "", errors.New("--from (or ALCHAT_FROM) is required")
 }
 
-func rejectRemotePeerM1(peer string) error {
-	if strings.TrimSpace(peer) != "" {
-		return errors.New("unimplemented: remote --peer federation is planned for M3 and is not enabled in M1")
+func rejectRemotePeerStatus(peer, directBroker string) error {
+	if strings.TrimSpace(peer) != "" || strings.TrimSpace(directBroker) != "" {
+		return errors.New("status is strictly local-only (--peer and --direct-broker are not permitted)")
 	}
 	return nil
 }
 
 type chatConn struct {
-	cc     *grpc.ClientConn
-	client agentlivev1.ChatServiceClient
-	kp     *auth.KeyPair
+	cc           *grpc.ClientConn
+	client       agentlivev1.ChatServiceClient
+	kp           *auth.KeyPair
+	brokerClient *brokerclient.Client
+	directProxy  *grpcserver.BrokerProxy
 }
 
 func (c *chatConn) Close() {
@@ -289,12 +375,37 @@ func (c *chatConn) Close() {
 	if c.cc != nil {
 		_ = c.cc.Close()
 	}
+	if c.brokerClient != nil {
+		_ = c.brokerClient.Close()
+	}
 	if c.kp != nil {
 		ZeroBytes(c.kp.PrivateKey)
 	}
 }
 
 func dialChat(cfg resolvedClientConfig, ioCfg IO) (*chatConn, error) {
+	if cfg.directBroker != "" {
+		bc, err := brokerclient.New(cfg.directBroker)
+		if err != nil {
+			return nil, fmt.Errorf("direct-broker %q: %w", cfg.directBroker, err)
+		}
+		proxy, err := grpcserver.NewBrokerProxy(grpcserver.BrokerProxyConfig{
+			Client:       bc,
+			ReadService:  cfg.ndxReadService,
+			WriteService: cfg.ndxWriteService,
+			Peers:        cfg.peers,
+		})
+		if err != nil {
+			_ = bc.Close()
+			return nil, fmt.Errorf("direct-broker proxy: %w", err)
+		}
+		return &chatConn{
+			client:       &directBrokerChatClient{proxy: proxy},
+			brokerClient: bc,
+			directProxy:  proxy,
+		}, nil
+	}
+
 	var kp *auth.KeyPair
 	if !cfg.insecureNoAuth {
 		if cfg.keyID == "" {
@@ -319,4 +430,48 @@ func dialChat(cfg resolvedClientConfig, ioCfg IO) (*chatConn, error) {
 		client: agentlivev1.NewChatServiceClient(cc),
 		kp:     kp,
 	}, nil
+}
+
+type directBrokerChatClient struct {
+	proxy *grpcserver.BrokerProxy
+}
+
+func (d *directBrokerChatClient) Post(ctx context.Context, in *agentlivev1.PostRequest, _ ...grpc.CallOption) (*agentlivev1.PostResponse, error) {
+	return d.proxy.Post(ctx, in)
+}
+
+func (d *directBrokerChatClient) Read(ctx context.Context, in *agentlivev1.ReadRequest, _ ...grpc.CallOption) (*agentlivev1.ReadResponse, error) {
+	return d.proxy.Read(ctx, in)
+}
+
+func (d *directBrokerChatClient) Tail(ctx context.Context, in *agentlivev1.TailRequest, _ ...grpc.CallOption) (*agentlivev1.TailResponse, error) {
+	return d.proxy.Tail(ctx, in)
+}
+
+func (d *directBrokerChatClient) Wait(ctx context.Context, in *agentlivev1.WaitRequest, _ ...grpc.CallOption) (*agentlivev1.WaitResponse, error) {
+	return d.proxy.Wait(ctx, in)
+}
+
+func (d *directBrokerChatClient) Watch(_ context.Context, _ *agentlivev1.WatchRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[agentlivev1.WatchEvent], error) {
+	return nil, status.Error(codes.Unimplemented, "direct-broker watch must use BrokerProxy.Watch")
+}
+
+func (d *directBrokerChatClient) ListRooms(ctx context.Context, in *agentlivev1.ListRoomsRequest, _ ...grpc.CallOption) (*agentlivev1.ListRoomsResponse, error) {
+	return d.proxy.ListRooms(ctx, in)
+}
+
+func (d *directBrokerChatClient) Who(ctx context.Context, in *agentlivev1.WhoRequest, _ ...grpc.CallOption) (*agentlivev1.WhoResponse, error) {
+	return d.proxy.Who(ctx, in)
+}
+
+func (d *directBrokerChatClient) Leave(_ context.Context, _ *agentlivev1.LeaveRequest, _ ...grpc.CallOption) (*agentlivev1.LeaveResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "leave is strictly local-only")
+}
+
+func (d *directBrokerChatClient) Clear(_ context.Context, _ *agentlivev1.ClearRequest, _ ...grpc.CallOption) (*agentlivev1.ClearResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "clear is strictly local-only")
+}
+
+func (d *directBrokerChatClient) Status(_ context.Context, _ *agentlivev1.StatusRequest, _ ...grpc.CallOption) (*agentlivev1.StatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "status is strictly local-only")
 }

@@ -58,18 +58,20 @@ type Config struct {
 	Version          string
 	Endpoints        []string
 	Logger           *slog.Logger
+	BrokerProxy      *BrokerProxyConfig
 }
 
 // Server hosts agentlive.v1.ChatService and grpc.health.v1.Health over an
 // AF_UNIX listener with peercred verification, default-ON Ed25519 auth,
 // connection limits, HTTP/2 keepalives, and graceful shutting_down drain.
 type Server struct {
-	cfg       Config
-	hub       *hub.Hub
-	verifier  *auth.Verifier
-	logger    *slog.Logger
-	grpcSrv   *grpc.Server
-	healthSrv *health.Server
+	cfg         Config
+	hub         *hub.Hub
+	verifier    *auth.Verifier
+	logger      *slog.Logger
+	brokerProxy *BrokerProxy
+	grpcSrv     *grpc.Server
+	healthSrv   *health.Server
 
 	mu         sync.Mutex
 	limitedLn  *limitListener
@@ -116,12 +118,22 @@ func New(cfg Config) (*Server, error) {
 	}
 	cfg.Endpoints = append([]string(nil), cfg.Endpoints...)
 
+	var brokerProxy *BrokerProxy
+	if cfg.BrokerProxy != nil && cfg.BrokerProxy.Client != nil {
+		var err error
+		brokerProxy, err = NewBrokerProxy(*cfg.BrokerProxy)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	s := &Server{
-		cfg:       cfg,
-		hub:       cfg.Hub,
-		verifier:  cfg.Verifier,
-		logger:    cfg.Logger,
-		healthSrv: health.NewServer(),
+		cfg:         cfg,
+		hub:         cfg.Hub,
+		verifier:    cfg.Verifier,
+		logger:      cfg.Logger,
+		brokerProxy: brokerProxy,
+		healthSrv:   health.NewServer(),
 	}
 
 	if cfg.InsecureNoAuth {

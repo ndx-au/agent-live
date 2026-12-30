@@ -17,6 +17,7 @@ import (
 	"syscall"
 
 	"github.com/ndx-au/agent-live/internal/auth"
+	"github.com/ndx-au/agent-live/internal/brokerclient"
 	"github.com/ndx-au/agent-live/internal/config"
 	"github.com/ndx-au/agent-live/internal/grpcserver"
 	"github.com/ndx-au/agent-live/internal/httpcompat"
@@ -183,6 +184,23 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		return failStartup("metrics init failed", err)
 	}
 
+	var brokerProxyCfg *grpcserver.BrokerProxyConfig
+	var brokerClient *brokerclient.Client
+	if cfg.NDXBrokerSocket != "" {
+		brokerClient, err = brokerclient.New(cfg.NDXBrokerSocket)
+		if err != nil {
+			return failStartup("broker client init failed", err)
+		}
+		defer brokerClient.Close()
+		brokerProxyCfg = &grpcserver.BrokerProxyConfig{
+			Client:       brokerClient,
+			ReadService:  cfg.NDXReadService,
+			WriteService: cfg.NDXWriteService,
+			Peers:        cfg.Peers,
+			Metrics:      reg,
+		}
+	}
+
 	newGRPC := func(mode grpcserver.TransportMode) (*grpcserver.Server, error) {
 		return grpcserver.New(grpcserver.Config{
 			Hub:             h,
@@ -195,6 +213,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 			Version:         Version,
 			Endpoints:       endpoints,
 			Logger:          logger,
+			BrokerProxy:     brokerProxyCfg,
 		})
 	}
 	newHTTP := func() (*httpcompat.Server, error) {
@@ -326,6 +345,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	// within DrainTimeout, collects every Serve result, and finally closes
 	// every listener (inode-verified unlink of daemon-owned UDS paths).
 	drainAll := func(pending int) []serveResult {
+		if brokerClient != nil {
+			_ = brokerClient.Close()
+		}
 		h.Shutdown()
 		drainCtx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
 		var wg sync.WaitGroup

@@ -60,6 +60,10 @@ type ServeConfig struct {
 	DrainTimeout      time.Duration
 	MemoryLimitBytes  int64 // 0 means auto (respecting GOMEMLIMIT env)
 	AuthNonceCacheMax int
+	NDXBrokerSocket   string
+	NDXReadService    string
+	NDXWriteService   string
+	Peers             map[string]string
 	Hub               hub.Config
 }
 
@@ -73,26 +77,32 @@ type LoadOptions struct {
 }
 
 type jsonServeConfig struct {
-	ConfigDir         *string         `json:"config_dir"`
-	Socket            *string         `json:"socket"`
-	SocketMode        *string         `json:"socket_mode"`
-	GRPCListen        *string         `json:"grpc_listen"`
-	HTTPListen        *string         `json:"http_listen"`
-	HTTPSocket        *string         `json:"http_socket"`
-	NDXIngressSocket  *string         `json:"ndx_ingress_socket"`
-	NDXIngressUID     *flexUint32List `json:"ndx_ingress_uid"`
-	NDXIngressGID     *flexUint32List `json:"ndx_ingress_gid"`
-	AllowPeer         *[]string       `json:"allow_peer"`
-	AllowUIDs         *[]uint32       `json:"allow_uids"`
-	AllowGIDs         *[]uint32       `json:"allow_gids"`
-	Auth              *string         `json:"auth"`
-	InsecureNoAuth    *bool           `json:"insecure_no_auth"`
-	LogFormat         *string         `json:"log_format"`
-	LogLevel          *string         `json:"log_level"`
-	MaxConnections    *int            `json:"max_connections"`
-	DrainTimeout      *string         `json:"drain_timeout"`
-	MemoryLimit       *string         `json:"memory_limit"`
-	AuthNonceCacheMax *int            `json:"auth_nonce_cache_max"`
+	ConfigDir         *string           `json:"config_dir"`
+	Socket            *string           `json:"socket"`
+	SocketMode        *string           `json:"socket_mode"`
+	GRPCListen        *string           `json:"grpc_listen"`
+	HTTPListen        *string           `json:"http_listen"`
+	HTTPSocket        *string           `json:"http_socket"`
+	NDXIngressSocket  *string           `json:"ndx_ingress_socket"`
+	NDXIngressUID     *flexUint32List   `json:"ndx_ingress_uid"`
+	NDXIngressGID     *flexUint32List   `json:"ndx_ingress_gid"`
+	AllowPeer         *[]string         `json:"allow_peer"`
+	AllowUIDs         *[]uint32         `json:"allow_uids"`
+	AllowGIDs         *[]uint32         `json:"allow_gids"`
+	Auth              *string           `json:"auth"`
+	InsecureNoAuth    *bool             `json:"insecure_no_auth"`
+	LogFormat         *string           `json:"log_format"`
+	LogLevel          *string           `json:"log_level"`
+	MaxConnections    *int              `json:"max_connections"`
+	DrainTimeout      *string           `json:"drain_timeout"`
+	MemoryLimit       *string           `json:"memory_limit"`
+	AuthNonceCacheMax *int              `json:"auth_nonce_cache_max"`
+	NDXBrokerSocket   *string           `json:"ndx_broker_socket"`
+	NDXReadService    *string           `json:"ndx_read_service"`
+	NDXC1Service      *string           `json:"ndx_c1_service"`
+	NDXWriteService   *string           `json:"ndx_write_service"`
+	NDXC2Service      *string           `json:"ndx_c2_service"`
+	Peers             map[string]string `json:"peers"`
 
 	MaxRooms         *int    `json:"max_rooms"`
 	MaxMsgsPerRoom   *int    `json:"max_msgs_per_room"`
@@ -169,6 +179,8 @@ func DefaultServeConfig(opts LoadOptions) (*ServeConfig, error) {
 		DrainTimeout:      DefaultDrainTimeout,
 		MemoryLimitBytes:  0,
 		AuthNonceCacheMax: auth.DefaultNonceCacheMax,
+		NDXReadService:    DefaultNDXReadService,
+		NDXWriteService:   DefaultNDXWriteService,
 		Hub:               hub.DefaultConfig(),
 	}, nil
 }
@@ -226,6 +238,12 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 		cliMaxLocalWait      string
 		cliWorkingLease      string
 		cliTimeoutGrace      string
+		cliNDXBrokerSocket   string
+		cliNDXReadService    string
+		cliNDXC1Service      string
+		cliNDXWriteService   string
+		cliNDXC2Service      string
+		cliPeerAliases       peerAliasListFlag
 	)
 
 	fs.StringVar(&cliConfigPath, "config", "", "Path to optional strict JSON config file")
@@ -261,6 +279,12 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 	fs.StringVar(&cliMaxLocalWait, "max-local-wait", hub.DefaultMaxLocalWait.String(), "Maximum local blocking Wait duration")
 	fs.StringVar(&cliWorkingLease, "working-lease", hub.DefaultWorkingLease.String(), "Working presence lease TTL (hard cap 300s)")
 	fs.StringVar(&cliTimeoutGrace, "timeout-grace", hub.DefaultTimeoutGrace.String(), "Reconnecting presence grace after clean timeout")
+	fs.StringVar(&cliNDXBrokerSocket, "ndx-broker-socket", "", "Optional ndx-netd /broker/v1/* AF_UNIX socket path for --peer proxy (M3)")
+	fs.StringVar(&cliNDXReadService, "ndx-read-service", DefaultNDXReadService, "ndx-ip C1 read capability service name (M3)")
+	fs.StringVar(&cliNDXC1Service, "ndx-c1-service", DefaultNDXReadService, "Alias for --ndx-read-service (M3)")
+	fs.StringVar(&cliNDXWriteService, "ndx-write-service", DefaultNDXWriteService, "ndx-ip C2 write capability service name (M3)")
+	fs.StringVar(&cliNDXC2Service, "ndx-c2-service", DefaultNDXWriteService, "Alias for --ndx-write-service (M3)")
+	fs.Var(&cliPeerAliases, "peer-alias", "Peer alias mapping alias=target (repeatable, M3)")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -380,6 +404,12 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 		maxLocalWait:      cliMaxLocalWait,
 		workingLease:      cliWorkingLease,
 		timeoutGrace:      cliTimeoutGrace,
+		ndxBrokerSocket:   cliNDXBrokerSocket,
+		ndxReadService:    cliNDXReadService,
+		ndxC1Service:      cliNDXC1Service,
+		ndxWriteService:   cliNDXWriteService,
+		ndxC2Service:      cliNDXC2Service,
+		peerAliases:       cliPeerAliases.entries,
 	}); err != nil {
 		return nil, err
 	}
@@ -533,6 +563,9 @@ func applyJSONConfig(cfg *ServeConfig, jc *jsonServeConfig) error {
 	}
 	applyM2JSONConfig(cfg, jc)
 	applyM3JSONConfig(cfg, jc)
+	if err := applyM3BrokerJSONConfig(cfg, jc); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -723,6 +756,9 @@ func applyEnvConfig(cfg *ServeConfig, lookupEnv func(string) (string, bool)) err
 	if err := applyM3EnvConfig(cfg, lookupEnv); err != nil {
 		return err
 	}
+	if err := applyM3BrokerEnvConfig(cfg, lookupEnv); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -759,6 +795,12 @@ type cliValues struct {
 	maxLocalWait      string
 	workingLease      string
 	timeoutGrace      string
+	ndxBrokerSocket   string
+	ndxReadService    string
+	ndxC1Service      string
+	ndxWriteService   string
+	ndxC2Service      string
+	peerAliases       []string
 }
 
 func applyCLIConfig(cfg *ServeConfig, set map[string]bool, v cliValues) error {
@@ -883,6 +925,9 @@ func applyCLIConfig(cfg *ServeConfig, set map[string]bool, v cliValues) error {
 	}
 	applyM2CLIConfig(cfg, set, v)
 	applyM3CLIConfig(cfg, set, v)
+	if err := applyM3BrokerCLIConfig(cfg, set, v); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -952,7 +997,10 @@ func (c *ServeConfig) Validate(isWSL2 func() bool) error {
 	if err := c.validateM2Transports(isWSL2); err != nil {
 		return err
 	}
-	return c.validateM3Ingress(isWSL2)
+	if err := c.validateM3Ingress(isWSL2); err != nil {
+		return err
+	}
+	return c.validateM3Broker(isWSL2)
 }
 
 // EffectiveMemoryLimit returns (limitBytes, shouldApply) for debug.SetMemoryLimit.

@@ -222,8 +222,8 @@ func closeConnOnCancel(ctx context.Context, conn *chatConn) func() {
 		select {
 		case <-ctx.Done():
 			closeOnce.Do(func() {
-				if conn != nil && conn.cc != nil {
-					_ = conn.cc.Close()
+				if conn != nil {
+					conn.Close()
 				}
 			})
 		case <-done:
@@ -232,13 +232,10 @@ func closeConnOnCancel(ctx context.Context, conn *chatConn) func() {
 	return func() {
 		close(done)
 		closeOnce.Do(func() {
-			if conn != nil && conn.cc != nil {
-				_ = conn.cc.Close()
+			if conn != nil {
+				conn.Close()
 			}
 		})
-		if conn != nil && conn.kp != nil {
-			ZeroBytes(conn.kp.PrivateKey)
-		}
 	}
 }
 
@@ -367,10 +364,6 @@ func RunSay(args []string, ioCfg IO) int {
 
 	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat say: %v\n", err)
-		return 1
-	}
-	if err := rejectRemotePeerM1(cfg.peer); err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat say: %v\n", err)
 		return 1
 	}
@@ -511,10 +504,6 @@ func RunWait(args []string, ioCfg IO) int {
 
 	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
-		return 1
-	}
-	if err := rejectRemotePeerM1(cfg.peer); err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
 		return 1
 	}
@@ -691,10 +680,6 @@ func RunAsk(args []string, ioCfg IO) int {
 
 	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
-		return 1
-	}
-	if err := rejectRemotePeerM1(cfg.peer); err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
 		return 1
 	}
@@ -887,10 +872,6 @@ func RunWatch(args []string, ioCfg IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
 		return 1
 	}
-	if err := rejectRemotePeerM1(cfg.peer); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
-		return 1
-	}
 	rooms, err := resolveRoomsSelection(room, setFlags["room"], roomsCSV, setFlags["rooms"])
 	if err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
@@ -954,6 +935,82 @@ func RunWatch(args []string, ioCfg IO) int {
 		Peer:             cfg.peer,
 	}
 
+	handleEvent := func(ev *agentlivev1.WatchEvent) (int, bool) {
+		out := watchEventJSON{
+			Status:      protoStatusString(ev.GetStatus()),
+			EpochID:     ev.GetEpochId(),
+			Message:     messageToJSON(ev.GetMessage()),
+			Cursor:      cursorStateToJSON(ev.GetCursor()),
+			Evicted:     ev.GetEvicted(),
+			CursorReset: ev.GetCursorReset(),
+		}
+		if cfg.format == FormatHuman {
+			if out.Message != nil {
+				if err := printHumanMessage(ioCfg.Stdout, *out.Message); err != nil {
+					fmt.Fprintf(ioCfg.Stderr, "alchat watch: write output: %v\n", err)
+					return 1, true
+				}
+			} else {
+				if _, err := fmt.Fprintf(ioCfg.Stdout, "status=%s epoch=%s cursor_reset=%t\n", out.Status, out.EpochID, out.CursorReset); err != nil {
+					fmt.Fprintf(ioCfg.Stderr, "alchat watch: write output: %v\n", err)
+					return 1, true
+				}
+			}
+		} else {
+			if err := writeJSON(ioCfg.Stdout, out); err != nil {
+				fmt.Fprintf(ioCfg.Stderr, "alchat watch: write output: %v\n", err)
+				return 1, true
+			}
+		}
+
+		if ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET ||
+			ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN {
+			return 3, true
+		}
+
+		// Persist cursor ONLY AFTER stdout write succeeds, advancing strictly to
+		// the emitted message's seq (never jumping ahead to batch-end next_seq).
+		if cursorFile != "" && ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK {
+			updates := make(map[string]uint64)
+			if msg := ev.GetMessage(); msg != nil && msg.GetRoom() != "" && msg.GetSeq() > 0 {
+				updates[msg.GetRoom()] = msg.GetSeq()
+			} else if cs := ev.GetCursor(); cs != nil && cs.GetRoom() != "" {
+				updates[cs.GetRoom()] = cs.GetNextSeq()
+			}
+			if len(updates) > 0 {
+				if err := persistCursorProgress(cursorFile, cf, ev.GetEpochId(), updates); err != nil {
+					fmt.Fprintf(ioCfg.Stderr, "alchat watch: save cursor file: %v\n", err)
+					return 1, true
+				}
+			}
+		}
+		return 0, false
+	}
+
+	if conn.directProxy != nil {
+		var exitCode int
+		var errStopWatch = errors.New("stop watch")
+		err = conn.directProxy.Watch(sigCtx, req, func(ev *agentlivev1.WatchEvent) error {
+			code, done := handleEvent(ev)
+			if done {
+				exitCode = code
+				return errStopWatch
+			}
+			return nil
+		})
+		if errors.Is(err, errStopWatch) {
+			return exitCode
+		}
+		if err != nil {
+			if gotSig() != nil || sigCtx.Err() != nil {
+				return 0
+			}
+			fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
 	var stream interface {
 		Recv() (*agentlivev1.WatchEvent, error)
 	}
@@ -979,54 +1036,8 @@ func RunWatch(args []string, ioCfg IO) int {
 			fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
 			return 1
 		}
-
-		out := watchEventJSON{
-			Status:      protoStatusString(ev.GetStatus()),
-			EpochID:     ev.GetEpochId(),
-			Message:     messageToJSON(ev.GetMessage()),
-			Cursor:      cursorStateToJSON(ev.GetCursor()),
-			Evicted:     ev.GetEvicted(),
-			CursorReset: ev.GetCursorReset(),
-		}
-		if cfg.format == FormatHuman {
-			if out.Message != nil {
-				if err := printHumanMessage(ioCfg.Stdout, *out.Message); err != nil {
-					fmt.Fprintf(ioCfg.Stderr, "alchat watch: write output: %v\n", err)
-					return 1
-				}
-			} else {
-				if _, err := fmt.Fprintf(ioCfg.Stdout, "status=%s epoch=%s cursor_reset=%t\n", out.Status, out.EpochID, out.CursorReset); err != nil {
-					fmt.Fprintf(ioCfg.Stderr, "alchat watch: write output: %v\n", err)
-					return 1
-				}
-			}
-		} else {
-			if err := writeJSON(ioCfg.Stdout, out); err != nil {
-				fmt.Fprintf(ioCfg.Stderr, "alchat watch: write output: %v\n", err)
-				return 1
-			}
-		}
-
-		if ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET ||
-			ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN {
-			return 3
-		}
-
-		// Persist cursor ONLY AFTER stdout write succeeds, advancing strictly to
-		// the emitted message's seq (never jumping ahead to batch-end next_seq).
-		if cursorFile != "" && ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK {
-			updates := make(map[string]uint64)
-			if msg := ev.GetMessage(); msg != nil && msg.GetRoom() != "" && msg.GetSeq() > 0 {
-				updates[msg.GetRoom()] = msg.GetSeq()
-			} else if cs := ev.GetCursor(); cs != nil && cs.GetRoom() != "" {
-				updates[cs.GetRoom()] = cs.GetNextSeq()
-			}
-			if len(updates) > 0 {
-				if err := persistCursorProgress(cursorFile, cf, ev.GetEpochId(), updates); err != nil {
-					fmt.Fprintf(ioCfg.Stderr, "alchat watch: save cursor file: %v\n", err)
-					return 1
-				}
-			}
+		if code, done := handleEvent(ev); done {
+			return code
 		}
 	}
 }
@@ -1070,10 +1081,6 @@ func RunRead(args []string, ioCfg IO) int {
 
 	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
-		return 1
-	}
-	if err := rejectRemotePeerM1(cfg.peer); err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
 		return 1
 	}
@@ -1268,10 +1275,6 @@ func RunRooms(args []string, ioCfg IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: %v\n", err)
 		return 1
 	}
-	if err := rejectRemotePeerM1(cfg.peer); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: %v\n", err)
-		return 1
-	}
 
 	conn, err := dialChat(cfg, ioCfg)
 	if err != nil {
@@ -1354,10 +1357,6 @@ func RunWho(args []string, ioCfg IO) int {
 
 	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat who: %v\n", err)
-		return 1
-	}
-	if err := rejectRemotePeerM1(cfg.peer); err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat who: %v\n", err)
 		return 1
 	}
@@ -1532,9 +1531,9 @@ func RunClear(args []string, ioCfg IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat clear: %v\n", err)
 		return 1
 	}
-	// FR-16 / Known-Bad Control 3e: strictly reject --peer, missing target, or conflicting target.
-	if cfg.peer != "" {
-		fmt.Fprintln(ioCfg.Stderr, "alchat clear: --peer is not permitted (clear is strictly local-only)")
+	// FR-16 / Known-Bad Control 3a: strictly reject --peer and --direct-broker, missing target, or conflicting target.
+	if cfg.peer != "" || cfg.directBroker != "" {
+		fmt.Fprintln(ioCfg.Stderr, "alchat clear: --peer and --direct-broker are not permitted (clear is strictly local-only)")
 		return 1
 	}
 	if setFlags["room"] && all {
@@ -1623,7 +1622,7 @@ func RunStatus(args []string, ioCfg IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat status: %v\n", err)
 		return 1
 	}
-	if err := rejectRemotePeerM1(cfg.peer); err != nil {
+	if err := rejectRemotePeerStatus(cfg.peer, cfg.directBroker); err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat status: %v\n", err)
 		return 1
 	}

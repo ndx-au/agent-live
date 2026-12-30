@@ -19,11 +19,11 @@ type chatService struct {
 	server *Server
 }
 
-func checkLocalPeerOnly(peer string) error {
-	if strings.TrimSpace(peer) != "" {
-		return status.Error(codes.Unimplemented, "remote --peer federation is not enabled in M1")
+func (c *chatService) requireBrokerProxy() (*BrokerProxy, error) {
+	if c.server.brokerProxy == nil {
+		return nil, status.Error(codes.FailedPrecondition, "remote --peer requires --ndx-broker-socket")
 	}
-	return nil
+	return c.server.brokerProxy, nil
 }
 
 func (c *chatService) originFromContext(ctx context.Context) (hub.Origin, error) {
@@ -54,8 +54,12 @@ func (c *chatService) originFromContext(ctx context.Context) (hub.Origin, error)
 }
 
 func (c *chatService) Post(ctx context.Context, req *agentlivev1.PostRequest) (*agentlivev1.PostResponse, error) {
-	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
-		return nil, err
+	if strings.TrimSpace(req.GetPeer()) != "" {
+		proxy, err := c.requireBrokerProxy()
+		if err != nil {
+			return nil, err
+		}
+		return proxy.Post(ctx, req)
 	}
 	origin, err := c.originFromContext(ctx)
 	if err != nil {
@@ -90,8 +94,12 @@ func (c *chatService) Post(ctx context.Context, req *agentlivev1.PostRequest) (*
 }
 
 func (c *chatService) Read(ctx context.Context, req *agentlivev1.ReadRequest) (*agentlivev1.ReadResponse, error) {
-	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
-		return nil, err
+	if strings.TrimSpace(req.GetPeer()) != "" {
+		proxy, err := c.requireBrokerProxy()
+		if err != nil {
+			return nil, err
+		}
+		return proxy.Read(ctx, req)
 	}
 	resp, err := c.server.hub.Read(hub.ReadRequest{
 		Room:          req.GetRoom(),
@@ -119,8 +127,12 @@ func (c *chatService) Read(ctx context.Context, req *agentlivev1.ReadRequest) (*
 }
 
 func (c *chatService) Tail(ctx context.Context, req *agentlivev1.TailRequest) (*agentlivev1.TailResponse, error) {
-	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
-		return nil, err
+	if strings.TrimSpace(req.GetPeer()) != "" {
+		proxy, err := c.requireBrokerProxy()
+		if err != nil {
+			return nil, err
+		}
+		return proxy.Tail(ctx, req)
 	}
 	resp, err := c.server.hub.Tail(hub.TailRequest{
 		Room:  req.GetRoom(),
@@ -145,8 +157,12 @@ func (c *chatService) Tail(ctx context.Context, req *agentlivev1.TailRequest) (*
 }
 
 func (c *chatService) Wait(ctx context.Context, req *agentlivev1.WaitRequest) (*agentlivev1.WaitResponse, error) {
-	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
-		return nil, err
+	if strings.TrimSpace(req.GetPeer()) != "" {
+		proxy, err := c.requireBrokerProxy()
+		if err != nil {
+			return nil, err
+		}
+		return proxy.Wait(ctx, req)
 	}
 	origin, err := c.originFromContext(ctx)
 	if err != nil {
@@ -188,8 +204,12 @@ func (c *chatService) Wait(ctx context.Context, req *agentlivev1.WaitRequest) (*
 }
 
 func (c *chatService) Watch(req *agentlivev1.WatchRequest, stream grpc.ServerStreamingServer[agentlivev1.WatchEvent]) error {
-	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
-		return err
+	if strings.TrimSpace(req.GetPeer()) != "" {
+		proxy, err := c.requireBrokerProxy()
+		if err != nil {
+			return err
+		}
+		return proxy.Watch(stream.Context(), req, stream.Send)
 	}
 	ctx := stream.Context()
 	origin, err := c.originFromContext(ctx)
@@ -212,8 +232,12 @@ func (c *chatService) Watch(req *agentlivev1.WatchRequest, stream grpc.ServerStr
 }
 
 func (c *chatService) ListRooms(ctx context.Context, req *agentlivev1.ListRoomsRequest) (*agentlivev1.ListRoomsResponse, error) {
-	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
-		return nil, err
+	if strings.TrimSpace(req.GetPeer()) != "" {
+		proxy, err := c.requireBrokerProxy()
+		if err != nil {
+			return nil, err
+		}
+		return proxy.ListRooms(ctx, req)
 	}
 	resp := c.server.hub.ListRooms()
 	rooms := make([]*agentlivev1.RoomSummary, len(resp.Rooms))
@@ -235,8 +259,12 @@ func (c *chatService) ListRooms(ctx context.Context, req *agentlivev1.ListRoomsR
 }
 
 func (c *chatService) Who(ctx context.Context, req *agentlivev1.WhoRequest) (*agentlivev1.WhoResponse, error) {
-	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
-		return nil, err
+	if strings.TrimSpace(req.GetPeer()) != "" {
+		proxy, err := c.requireBrokerProxy()
+		if err != nil {
+			return nil, err
+		}
+		return proxy.Who(ctx, req)
 	}
 	resp, err := c.server.hub.Who(req.GetRoom())
 	if err != nil {
@@ -284,8 +312,8 @@ func (c *chatService) Clear(ctx context.Context, req *agentlivev1.ClearRequest) 
 }
 
 func (c *chatService) Status(ctx context.Context, req *agentlivev1.StatusRequest) (*agentlivev1.StatusResponse, error) {
-	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
-		return nil, err
+	if strings.TrimSpace(req.GetPeer()) != "" {
+		return nil, status.Error(codes.Unimplemented, "status is strictly local-only")
 	}
 	snap := c.server.hub.Health()
 	var ms runtime.MemStats
