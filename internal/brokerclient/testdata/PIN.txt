@@ -1,0 +1,12 @@
+Upstream Fixture Pin - ndx-ip /broker/v1/* Protocol Conformance Vectors
+
+Upstream repository: github.com/ndx-au/ndx-ip (https://github.com/ndx-au/ndx-ip)
+Upstream path:       broker/testdata/protocol.json
+Upstream license:    Apache-2.0
+Protocol version:    v3.0-draft (/broker/v1/*)
+Pinned commit SHA:   842faee5bfa3ffd6d369942f0d9cd421813ec74e
+Local pinned path:   internal/brokerclient/testdata/protocol.json
+SHA-256 checksum:    eac7ef11697771cc8f57564107235f40217b40256e7a57226285eee734264784
+Fixture inventory:   28 vectors total (16 valid, 12 invalid) across 8 kinds:
+                     identity, resolve, verify, verified, call_c1, call_c2,
+                     response, error
