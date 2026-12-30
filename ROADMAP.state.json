@@ -1,9 +1,9 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T16:59:00Z",
+  "reconciled_at": "2026-12-30T23:39:14Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "935f33acf776560c4b01af62ff59282edcb99e2e5257d5b4afb9c9ab20360ed7",
+  "roadmap_sha256": "3035bae596882ac91b645dd49af10ec151a2ae655fa829b9c7de1468bf4945b3",
   "fetch_complete": true,
   "earliest_eligible_slice": null,
   "anomalies": [],
@@ -1106,6 +1106,36 @@
           "independent_verification": true
         }
       ]
+    },
+    "P12": {
+      "milestone": "M5",
+      "title": "Onboarding, Uninstall, alchat doctor, Shared-Group PeerPolicy & Agent Reliability",
+      "status": "unplanned",
+      "complete": false,
+      "mapped": false,
+      "integrated_acceptance_passed": false,
+      "anomalies": [],
+      "required_slices": []
+    },
+    "P13": {
+      "milestone": "M5",
+      "title": "Compatibility Contract, Live Service Upgrades, Keyless Provenance & External Dispositions",
+      "status": "unplanned",
+      "complete": false,
+      "mapped": false,
+      "integrated_acceptance_passed": false,
+      "anomalies": [],
+      "required_slices": []
+    },
+    "P14": {
+      "milestone": "M5",
+      "title": "Release Candidate (v0.1.0-rc.1), Adversarial Fleet Qualification (Game 04) & Signed v0.1.0 GA Publication",
+      "status": "unplanned",
+      "complete": false,
+      "mapped": false,
+      "integrated_acceptance_passed": false,
+      "anomalies": [],
+      "required_slices": []
     }
   }
 }
