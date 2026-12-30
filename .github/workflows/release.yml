@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic release version tag (e.g. v0.1.0-beta.1) for dry-run build and verification'
+        required: true
+        type: string
+      dry_run:
+        description: 'Build and verify artifacts without publishing a GitHub Release'
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            VERSION="$REF_NAME"
+          else
+            VERSION="$INPUT_VERSION"
+          fi
+          SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ -z "$VERSION" || "$VERSION" == "dev" || ! "$VERSION" =~ $SEMVER_RE ]]; then
+            echo "Invalid release version tag: '$VERSION'" >&2
+            exit 1
+          fi
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          IS_PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "source_date_epoch=${SOURCE_DATE_EPOCH}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=${VERSION} source_date_epoch=${SOURCE_DATE_EPOCH} prerelease=${IS_PRERELEASE}"
+
+      - name: Build 5 static targets and verify reproducibility and embedded skills
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+          DIST_DIR: ${{ runner.temp }}/release-dist
+        run: |
+          set -euo pipefail
+          ./scripts/build-release.sh \
+            --version "$RELEASE_VERSION" \
+            --out-dir "$DIST_DIR" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --verify-reproducible \
+            --verify-skills
+
+      - name: Re-verify packaged release artifacts independently
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          DIST_DIR: ${{ runner.temp }}/release-dist
+        run: |
+          set -euo pipefail
+          ./scripts/build-release.sh \
+            --verify-artifacts "$DIST_DIR" \
+            --version "$RELEASE_VERSION"
+          ls -lh "$DIST_DIR"
+
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: ${{ runner.temp }}/release-dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    needs: build-and-verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: ${{ runner.temp }}/release-dist
+
+      - name: Re-verify SHA256SUMS.txt and artifacts before publication
+        env:
+          RELEASE_VERSION: ${{ needs.build-and-verify.outputs.version }}
+          DIST_DIR: ${{ runner.temp }}/release-dist
+        run: |
+          set -euo pipefail
+          (
+            cd "$DIST_DIR"
+            sha256sum -c --strict SHA256SUMS.txt
+          )
+          ./scripts/build-release.sh \
+            --verify-artifacts "$DIST_DIR" \
+            --version "$RELEASE_VERSION"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build-and-verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build-and-verify.outputs.is_prerelease }}
+          DIST_DIR: ${{ runner.temp }}/release-dist
+        run: |
+          set -euo pipefail
+          ARGS=(
+            "$RELEASE_VERSION"
+            "${DIST_DIR}/alchat_${RELEASE_VERSION}_darwin_amd64.tar.gz"
+            "${DIST_DIR}/alchat_${RELEASE_VERSION}_darwin_arm64.tar.gz"
+            "${DIST_DIR}/alchat_${RELEASE_VERSION}_linux_amd64.tar.gz"
+            "${DIST_DIR}/alchat_${RELEASE_VERSION}_linux_arm64.tar.gz"
+            "${DIST_DIR}/alchat_${RELEASE_VERSION}_openbsd_amd64.tar.gz"
+            "${DIST_DIR}/SHA256SUMS.txt"
+            --title "alchat ${RELEASE_VERSION}"
+            --verify-tag
+            --generate-notes
+          )
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            ARGS+=(--prerelease)
+          fi
+          gh release create "${ARGS[@]}"
