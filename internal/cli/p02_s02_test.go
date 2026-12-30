@@ -4,14 +4,22 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"flag"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
+	"github.com/ndx-au/agent-live/internal/grpcserver"
+	"github.com/ndx-au/agent-live/internal/hub"
+	"github.com/ndx-au/agent-live/internal/uds"
 )
 
 func TestClientConfigPrecedenceAndConflicts(t *testing.T) {
@@ -63,6 +71,17 @@ func TestClientConfigPrecedenceAndConflicts(t *testing.T) {
 		t.Fatalf("unexpected layer 1 config: %+v", c)
 	}
 
+	// F02: Layer 2 ALCHAT_KEY overrides Layer 1 config.json insecure_no_auth=true.
+	c, err = parse([]string{"--config", cfgPath}, map[string]string{
+		"ALCHAT_KEY": "env-key",
+	})
+	if err != nil {
+		t.Fatalf("F02 layer 2 ALCHAT_KEY over config.json insecure_no_auth failed: %v", err)
+	}
+	if c.keyID != "env-key" || c.insecureNoAuth {
+		t.Fatalf("F02 expected ALCHAT_KEY to clear config.json insecure_no_auth, got %+v", c)
+	}
+
 	// Layer 2 (ALCHAT_* env) overrides JSON config.
 	c, err = parse([]string{"--config", cfgPath}, map[string]string{
 		"ALCHAT_CONFIG_DIR":       cfgDirB,
@@ -77,7 +96,16 @@ func TestClientConfigPrecedenceAndConflicts(t *testing.T) {
 		t.Fatalf("unexpected layer 2 config: %+v", c)
 	}
 
-	// Layer 3 (CLI flags) overrides ALCHAT_* env and JSON config.
+	// F02: Layer 2 conflict — ALCHAT_KEY + ALCHAT_INSECURE_NO_AUTH=true fails closed.
+	if _, err := parse([]string{"--config", cfgPath}, map[string]string{
+		"ALCHAT_KEY":              "env-key",
+		"ALCHAT_INSECURE_NO_AUTH": "true",
+	}); err == nil || !strings.Contains(err.Error(), "conflicting env") {
+		t.Fatalf("F02 expected ALCHAT_KEY + ALCHAT_INSECURE_NO_AUTH=true conflict error, got %v", err)
+	}
+
+	// Layer 3 (CLI flags) overrides ALCHAT_* env and JSON config:
+	// (a) CLI --key overrides Layer 2 ALCHAT_INSECURE_NO_AUTH=true and Layer 1 insecure_no_auth=true.
 	c, err = parse([]string{
 		"--config", cfgPath,
 		"--config-dir", cfgDirC,
@@ -86,14 +114,27 @@ func TestClientConfigPrecedenceAndConflicts(t *testing.T) {
 	}, map[string]string{
 		"ALCHAT_CONFIG_DIR":       cfgDirB,
 		"ALCHAT_SOCKET":           sockEnv,
-		"ALCHAT_KEY":              "env-key",
 		"ALCHAT_INSECURE_NO_AUTH": "true",
 	})
 	if err != nil {
-		t.Fatalf("layer 3 cli failed: %v", err)
+		t.Fatalf("layer 3 cli --key over env insecure_no_auth failed: %v", err)
 	}
 	if c.configDir != cfgDirC || c.socketPath != sockCLI || c.keyID != "cli-key" || c.insecureNoAuth {
 		t.Fatalf("unexpected layer 3 config: %+v", c)
+	}
+
+	// (b) Layer 3 CLI --insecure-no-auth overrides Layer 2 ALCHAT_KEY.
+	c, err = parse([]string{
+		"--socket", sockCLI,
+		"--insecure-no-auth",
+	}, map[string]string{
+		"ALCHAT_KEY": "env-key",
+	})
+	if err != nil {
+		t.Fatalf("layer 3 cli --insecure-no-auth over ALCHAT_KEY failed: %v", err)
+	}
+	if !c.insecureNoAuth || c.socketPath != sockCLI {
+		t.Fatalf("expected layer 3 --insecure-no-auth to override ALCHAT_KEY, got %+v", c)
 	}
 
 	// Direct CLI conflicts and empty overrides fail closed.
@@ -259,6 +300,17 @@ func TestReadAndClearValidationUnit(t *testing.T) {
 		{"read_both_since_and_tail", RunRead, []string{"--room", "r", "--since", "0", "--tail", "5"}},
 		{"read_neither", RunRead, []string{"--room", "r"}},
 		{"read_tail_zero", RunRead, []string{"--room", "r", "--tail", "0"}},
+		{"read_tail_negative", RunRead, []string{"--room", "r", "--tail", "-5"}},
+		{"read_tail_maxint32_plus1_f03", RunRead, []string{"--room", "r", "--tail", "2147483648"}},
+		{"read_tail_uint32_wrap_f03", RunRead, []string{"--room", "r", "--tail", "4294967296"}},
+		{"read_limit_zero_f03", RunRead, []string{"--room", "r", "--since", "0", "--limit", "0"}},
+		{"read_limit_maxint32_plus1_f03", RunRead, []string{"--room", "r", "--since", "0", "--limit", "2147483648"}},
+		{"read_limit_uint32_wrap_f03", RunRead, []string{"--room", "r", "--since", "0", "--limit", "4294967297"}},
+		{"wait_limit_zero_f03", RunWait, []string{"--room", "r", "--from", "a", "--since", "0", "--limit", "0"}},
+		{"wait_limit_maxint32_plus1_f03", RunWait, []string{"--room", "r", "--from", "a", "--since", "0", "--limit", "2147483648"}},
+		{"wait_limit_uint32_wrap_f03", RunWait, []string{"--room", "r", "--from", "a", "--since", "0", "--limit", "4294967297"}},
+		{"ask_limit_zero_f03", RunAsk, []string{"--room", "r", "--from", "a", "--limit", "0", "hi"}},
+		{"ask_limit_uint32_wrap_f03", RunAsk, []string{"--room", "r", "--from", "a", "--limit", "4294967297", "hi"}},
 		{"read_tail_with_epoch", RunRead, []string{"--room", "r", "--tail", "5", "--epoch", "abc"}},
 		{"read_tail_with_limit", RunRead, []string{"--room", "r", "--tail", "5", "--limit", "5"}},
 		{"clear_neither", RunClear, []string{}},
@@ -273,6 +325,202 @@ func TestReadAndClearValidationUnit(t *testing.T) {
 			code, errText := run(tc.fn, tc.args...)
 			if code != 1 {
 				t.Fatalf("%s: expected exit 1, got %d (stderr=%q)", tc.name, code, errText)
+			}
+		})
+	}
+}
+
+type failAfterWritesWriter struct {
+	buf     bytes.Buffer
+	allow   int
+	writes  int
+	failErr error
+}
+
+func (w *failAfterWritesWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes > w.allow {
+		return 0, w.failErr
+	}
+	return w.buf.Write(p)
+}
+
+func TestWatchAndUnaryCursorPersistenceOrderF01(t *testing.T) {
+	// Keep AF_UNIX socket path strictly < 104 bytes inside $TMPDIR.
+	sockDir, err := os.MkdirTemp("", "alcf01")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	h, err := hub.New(hub.Config{})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ln, err := uds.Listen(uds.ListenOptions{SocketPath: sockPath})
+	if err != nil {
+		t.Fatalf("uds.Listen: %v", err)
+	}
+	srv, err := grpcserver.New(grpcserver.Config{
+		Hub:            h,
+		InsecureNoAuth: true,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("grpcserver.New: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		<-serveDone
+	})
+
+	nonTTY := false
+	baseIO := func(out io.Writer, errBuf *bytes.Buffer) IO {
+		return IO{
+			Stdout:     out,
+			Stderr:     errBuf,
+			LookupEnv:  func(string) (string, bool) { return "", false },
+			IsStdinTTY: func() bool { return false },
+			StdoutTTY:  &nonTTY,
+		}
+	}
+
+	// Post 5 messages (seq 1..5) to wroom.
+	for i := 1; i <= 5; i++ {
+		var out, errBuf bytes.Buffer
+		code := RunSay([]string{
+			"--socket", sockPath, "--insecure-no-auth",
+			"--room", "wroom", "--from", "peer-a",
+			"msg-" + string(rune('0'+i)),
+		}, baseIO(&out, &errBuf))
+		if code != 0 {
+			t.Fatalf("seed say %d failed (code=%d): %s", i, code, errBuf.String())
+		}
+	}
+
+	// 1. F01 watch mid-batch stdout EPIPE after line 1:
+	//    must persist seq=1 (NOT batch-end 5!) and stop without advancing past unemitted lines.
+	wCur := filepath.Join(sockDir, "wcur.json")
+	wWriter := &failAfterWritesWriter{allow: 1, failErr: syscall.EPIPE}
+	var wErr bytes.Buffer
+	code := RunWatch([]string{
+		"--socket", sockPath, "--insecure-no-auth",
+		"--room", "wroom", "--from", "watcher", "--since", "0",
+		"--cursor-file", wCur,
+	}, baseIO(wWriter, &wErr))
+	if code != 1 {
+		t.Fatalf("watch with EPIPE on line 2: expected exit 1, got %d (stderr=%s)", code, wErr.String())
+	}
+	lines := strings.Split(strings.TrimSpace(wWriter.buf.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 emitted NDJSON line, got %d: %q", len(lines), wWriter.buf.String())
+	}
+	var ev1 struct {
+		Status  string `json:"status"`
+		Message struct {
+			Seq  uint64 `json:"seq"`
+			Text string `json:"text"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &ev1); err != nil {
+		t.Fatalf("parse watch line 1: %v", err)
+	}
+	if ev1.Status != "ok" || ev1.Message.Seq != 1 || ev1.Message.Text != "msg-1" {
+		t.Fatalf("unexpected watch line 1: %+v", ev1)
+	}
+	cf, existed, err := LoadCursorFile(wCur)
+	if err != nil || !existed {
+		t.Fatalf("LoadCursorFile(wCur): existed=%v err=%v", existed, err)
+	}
+	if cf.Cursors["wroom"] != 1 {
+		t.Fatalf("F01 regression: cursor after line 1 = %d, want 1 (must NOT jump to batch-end 5)", cf.Cursors["wroom"])
+	}
+
+	// Resuming with --cursor-file delivers seq 2..5 without any message loss.
+	var resumeOut, resumeErr bytes.Buffer
+	code = RunRead([]string{
+		"--socket", sockPath, "--insecure-no-auth",
+		"--room", "wroom", "--cursor-file", wCur,
+	}, baseIO(&resumeOut, &resumeErr))
+	if code != 0 {
+		t.Fatalf("resume read failed (code=%d): %s", code, resumeErr.String())
+	}
+	var resumed struct {
+		Status   string `json:"status"`
+		NextSeq  uint64 `json:"next_seq"`
+		Messages []struct {
+			Seq uint64 `json:"seq"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(resumeOut.Bytes(), &resumed); err != nil {
+		t.Fatalf("parse resume read: %v\n%s", err, resumeOut.String())
+	}
+	if resumed.Status != "ok" || resumed.NextSeq != 5 || len(resumed.Messages) != 4 ||
+		resumed.Messages[0].Seq != 2 || resumed.Messages[3].Seq != 5 {
+		t.Fatalf("expected resumed messages 2..5, got %+v", resumed)
+	}
+
+	// 2. F01 watch failing on line 1 stdout write must NOT create/advance cursor file.
+	wCur0 := filepath.Join(sockDir, "wcur0.json")
+	wWriter0 := &failAfterWritesWriter{allow: 0, failErr: syscall.EPIPE}
+	var wErr0 bytes.Buffer
+	code = RunWatch([]string{
+		"--socket", sockPath, "--insecure-no-auth",
+		"--room", "wroom", "--from", "watcher", "--since", "0",
+		"--cursor-file", wCur0,
+	}, baseIO(wWriter0, &wErr0))
+	if code != 1 {
+		t.Fatalf("watch with EPIPE on line 1: expected exit 1, got %d", code)
+	}
+	if _, existed, err := LoadCursorFile(wCur0); err != nil || existed {
+		t.Fatalf("watch line-1 EPIPE must not create cursor file: existed=%v err=%v", existed, err)
+	}
+
+	// 3. F01 unary commands (RunRead, RunWait, RunAsk) in BOTH JSON and --human mode
+	//    must fail closed and leave --cursor-file untouched when stdout write fails.
+	uCur := filepath.Join(sockDir, "unary-cur.json")
+	if err := SaveCursorFile(uCur, &CursorFile{
+		EpochID: h.EpochID(),
+		Cursors: map[string]uint64{"wroom": 1},
+	}); err != nil {
+		t.Fatalf("seed uCur: %v", err)
+	}
+	beforeRaw, err := os.ReadFile(uCur)
+	if err != nil {
+		t.Fatalf("read uCur: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		fn   func([]string, IO) int
+		args []string
+	}{
+		{"read_json", RunRead, []string{"--socket", sockPath, "--insecure-no-auth", "--room", "wroom", "--cursor-file", uCur}},
+		{"read_human", RunRead, []string{"--socket", sockPath, "--insecure-no-auth", "--room", "wroom", "--cursor-file", uCur, "--human"}},
+		{"wait_json", RunWait, []string{"--socket", sockPath, "--insecure-no-auth", "--room", "wroom", "--from", "w", "--cursor-file", uCur, "--timeout", "100ms"}},
+		{"wait_human", RunWait, []string{"--socket", sockPath, "--insecure-no-auth", "--room", "wroom", "--from", "w", "--cursor-file", uCur, "--timeout", "100ms", "--human"}},
+		{"ask_json", RunAsk, []string{"--socket", sockPath, "--insecure-no-auth", "--room", "wroom", "--from", "w", "--cursor-file", uCur, "--timeout", "50ms", "probe"}},
+		{"ask_human", RunAsk, []string{"--socket", sockPath, "--insecure-no-auth", "--room", "wroom", "--from", "w", "--cursor-file", uCur, "--timeout", "50ms", "--human", "probe"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fw := &failAfterWritesWriter{allow: 0, failErr: syscall.EPIPE}
+			var eb bytes.Buffer
+			if c := tc.fn(tc.args, baseIO(fw, &eb)); c != 1 {
+				t.Fatalf("%s: expected exit 1 on stdout EPIPE, got %d (stderr=%s)", tc.name, c, eb.String())
+			}
+			afterRaw, err := os.ReadFile(uCur)
+			if err != nil {
+				t.Fatalf("%s: read uCur after error: %v", tc.name, err)
+			}
+			if !bytes.Equal(beforeRaw, afterRaw) {
+				t.Fatalf("%s: cursor file advanced despite stdout write error!\nbefore=%s\nafter=%s", tc.name, string(beforeRaw), string(afterRaw))
 			}
 		})
 	}

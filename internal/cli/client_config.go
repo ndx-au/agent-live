@@ -179,28 +179,40 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	if envSock := strings.TrimSpace(ioCfg.getenv("ALCHAT_SOCKET")); envSock != "" {
 		res.socketPath = envSock
 	}
-	if envKey := strings.TrimSpace(ioCfg.getenv("ALCHAT_KEY")); envKey != "" {
-		res.keyID = envKey
-	}
+	envKey := strings.TrimSpace(ioCfg.getenv("ALCHAT_KEY"))
 	envAuth := strings.TrimSpace(ioCfg.getenv("ALCHAT_AUTH"))
 	envInsec := strings.TrimSpace(ioCfg.getenv("ALCHAT_INSECURE_NO_AUTH"))
-	if envAuth != "" && envInsec != "" {
-		if b, err := strconv.ParseBool(envInsec); err == nil && b && strings.EqualFold(envAuth, config.DefaultAuthModeRequired) {
-			return resolvedClientConfig{}, errors.New("conflicting env: ALCHAT_AUTH=required cannot be combined with ALCHAT_INSECURE_NO_AUTH=true")
-		}
-	}
-	if envAuth != "" {
-		if !strings.EqualFold(envAuth, config.DefaultAuthModeRequired) {
-			return resolvedClientConfig{}, fmt.Errorf("ALCHAT_AUTH: unsupported auth mode %q", envAuth)
-		}
-		res.insecureNoAuth = false
-	}
+
+	var (
+		hasEnvInsec bool
+		envInsecVal bool
+	)
 	if envInsec != "" {
 		b, err := strconv.ParseBool(envInsec)
 		if err != nil {
 			return resolvedClientConfig{}, fmt.Errorf("ALCHAT_INSECURE_NO_AUTH: invalid boolean %q", envInsec)
 		}
-		res.insecureNoAuth = b
+		hasEnvInsec = true
+		envInsecVal = b
+	}
+	if envAuth != "" && !strings.EqualFold(envAuth, config.DefaultAuthModeRequired) {
+		return resolvedClientConfig{}, fmt.Errorf("ALCHAT_AUTH: unsupported auth mode %q", envAuth)
+	}
+	if envAuth != "" && hasEnvInsec && envInsecVal {
+		return resolvedClientConfig{}, errors.New("conflicting env: ALCHAT_AUTH=required cannot be combined with ALCHAT_INSECURE_NO_AUTH=true")
+	}
+	if envKey != "" && hasEnvInsec && envInsecVal {
+		return resolvedClientConfig{}, errors.New("conflicting env: ALCHAT_KEY cannot be combined with ALCHAT_INSECURE_NO_AUTH=true")
+	}
+	if envKey != "" {
+		res.keyID = envKey
+		res.insecureNoAuth = false
+	}
+	if envAuth != "" {
+		res.insecureNoAuth = false
+	}
+	if hasEnvInsec {
+		res.insecureNoAuth = envInsecVal
 	}
 
 	// Layer 3: explicit CLI flags (highest precedence).

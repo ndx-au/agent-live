@@ -838,6 +838,16 @@ func TestCLIKnownBadControls3aThrough3h(t *testing.T) {
 		if err != nil {
 			t.Fatalf("3g read cursor before restart: %v", err)
 		}
+		var savedBefore struct {
+			EpochID string            `json:"epoch_id"`
+			Cursors map[string]uint64 `json:"cursors"`
+		}
+		if err := json.Unmarshal(beforeRestartCursor, &savedBefore); err != nil {
+			t.Fatalf("3g parse cursor before restart: %v", err)
+		}
+		if savedBefore.EpochID == "" || savedBefore.Cursors["reset-room"] != 1 {
+			t.Fatalf("3g unexpected saved cursor before restart: %+v", savedBefore)
+		}
 
 		// Restart daemon (SIGTERM -> fresh alchat serve with new epoch_id).
 		_ = serve1.Process.Signal(syscall.SIGTERM)
@@ -850,30 +860,80 @@ func TestCLIKnownBadControls3aThrough3h(t *testing.T) {
 			<-done2
 		}()
 
-		start := time.Now()
-		code, out, errOut := runAlchatCmd(t, bin, envA, "",
-			"wait", "--config-dir", cfgDir, "--socket", sock, "--key", "kbc-a",
-			"--room", "reset-room", "--from", "peer-a", "--cursor-file", resetCursor, "--timeout", "30")
-		elapsed := time.Since(start)
-		t.Logf("3g wait --cursor-file after restart returned in %s (exit=%d)", elapsed, code)
-		if elapsed > 500*time.Millisecond {
-			t.Fatalf("3g wait after daemon restart took %s, expected < 500ms", elapsed)
+		// Measure one authenticated unary CLI round-trip (process exec + Argon2id
+		// 64 MiB key unlock) so the immediate-return assertion stays strictly
+		// below --timeout 3s without flaking under parallel -race / CI CPU load.
+		baseStart := time.Now()
+		if c, _, e := runAlchatCmd(t, bin, envA, "",
+			"status", "--config-dir", cfgDir, "--socket", sock, "--key", "kbc-a"); c != 0 {
+			t.Fatalf("3g baseline status on daemon 2: %s", e)
 		}
-		if code != 3 || !strings.Contains(out, `"status":"reset"`) || !strings.Contains(out, `"cursor_reset":true`) {
-			t.Fatalf("3g expected exit 3 + status=reset + cursor_reset=true, got code=%d out=%s err=%s", code, out, errOut)
+		authBaseline := time.Since(baseStart)
+		maxResetWait := authBaseline + 500*time.Millisecond
+		if maxResetWait < 500*time.Millisecond {
+			maxResetWait = 500 * time.Millisecond
+		}
+		if maxResetWait > 2*time.Second {
+			maxResetWait = 2 * time.Second
 		}
 
-		// Verify reset did NOT overwrite resetCursor with stale data.
-		afterResetCursor, err := os.ReadFile(resetCursor)
-		if err != nil || !bytes.Equal(beforeRestartCursor, afterResetCursor) {
-			t.Fatalf("3g cursor file must remain untouched on reset; before=%s after=%s", string(beforeRestartCursor), string(afterResetCursor))
+		assertWaitReset := func(label string) {
+			t.Helper()
+			start := time.Now()
+			code, out, errOut := runAlchatCmd(t, bin, envA, "",
+				"wait", "--config-dir", cfgDir, "--socket", sock, "--key", "kbc-a",
+				"--room", "reset-room", "--from", "peer-a", "--cursor-file", resetCursor, "--timeout", "3s")
+			elapsed := time.Since(start)
+			t.Logf("3g (%s) wait --cursor-file after restart returned in %s (exit=%d, auth_baseline=%s, budget=%s)", label, elapsed, code, authBaseline, maxResetWait)
+			if elapsed > maxResetWait {
+				t.Fatalf("3g (%s) wait after daemon restart took %s, expected <= %s (auth_baseline=%s, timeout=3s)", label, elapsed, maxResetWait, authBaseline)
+			}
+			var resp struct {
+				Status      string `json:"status"`
+				EpochID     string `json:"epoch_id"`
+				CursorReset bool   `json:"cursor_reset"`
+			}
+			if err := json.Unmarshal([]byte(out), &resp); err != nil {
+				t.Fatalf("3g (%s) parse reset json: %v\nout=%s\nerr=%s", label, err, out, errOut)
+			}
+			if code != 3 || resp.Status != "reset" || !resp.CursorReset || resp.EpochID == "" || resp.EpochID == savedBefore.EpochID {
+				t.Fatalf("3g (%s) expected exit 3 + status=reset + cursor_reset=true + new epoch, got code=%d resp=%+v err=%s", label, code, resp, errOut)
+			}
+			// Verify reset did NOT overwrite resetCursor with stale data.
+			afterResetCursor, err := os.ReadFile(resetCursor)
+			if err != nil || !bytes.Equal(beforeRestartCursor, afterResetCursor) {
+				t.Fatalf("3g (%s) cursor file must remain untouched on reset; before=%s after=%s", label, string(beforeRestartCursor), string(afterResetCursor))
+			}
 		}
+
+		// (a) Empty room on Daemon 2 (latest_seq=0 < saved since=1).
+		assertWaitReset("empty_room")
+
+		// (b) F05: Post 1 message on Daemon 2 so latest_seq == saved since (1 == 1)
+		//     under Daemon 2's new epoch_id. Only expected_epoch from --cursor-file
+		//     triggers immediate <500ms status="reset" (exit 3) instead of blocking!
+		if c, _, e := runAlchatCmd(t, bin, envA, "",
+			"say", "--config-dir", cfgDir, "--socket", sock, "--key", "kbc-a",
+			"--room", "reset-room", "--from", "peer-b", "after restart msg 1"); c != 0 {
+			t.Fatalf("3g post-restart say 1: %s", e)
+		}
+		assertWaitReset("latest_eq_since")
+
+		// (c) F05: Post 2nd message on Daemon 2 so latest_seq > saved since (2 > 1)
+		//     under Daemon 2's new epoch_id. Without expected_epoch this would
+		//     silently return status="ok" (exit 0) and mask the restart!
+		if c, _, e := runAlchatCmd(t, bin, envA, "",
+			"say", "--config-dir", cfgDir, "--socket", sock, "--key", "kbc-a",
+			"--room", "reset-room", "--from", "peer-b", "after restart msg 2"); c != 0 {
+			t.Fatalf("3g post-restart say 2: %s", e)
+		}
+		assertWaitReset("latest_gt_since")
 
 		// Explicit recovery via `read --tail 10 --cursor-file` adopts the new epoch cleanly.
-		if c, _, e := runAlchatCmd(t, bin, envA, "",
+		if c, recOut, e := runAlchatCmd(t, bin, envA, "",
 			"read", "--config-dir", cfgDir, "--socket", sock, "--key", "kbc-a",
-			"--room", "reset-room", "--tail", "10", "--cursor-file", resetCursor); c != 0 {
-			t.Fatalf("3g recovery read --tail failed: %s", e)
+			"--room", "reset-room", "--tail", "10", "--cursor-file", resetCursor); c != 0 || !strings.Contains(recOut, "after restart msg 2") {
+			t.Fatalf("3g recovery read --tail failed: code=%d out=%s err=%s", c, recOut, e)
 		}
 		if c, out2, e := runAlchatCmd(t, bin, envA, "",
 			"wait", "--config-dir", cfgDir, "--socket", sock, "--key", "kbc-a",
@@ -902,4 +962,289 @@ func TestCLIInsecureNoAuthOptOut(t *testing.T) {
 		"status", "--socket", sock, "--insecure-no-auth"); code != 0 || !strings.Contains(out, `"auth_required":false`) {
 		t.Fatalf("insecure status failed: code=%d out=%s err=%s", code, out, errOut)
 	}
+	// F02: Layer 3 CLI --insecure-no-auth overrides Layer 2 ALCHAT_KEY.
+	if code, out, errOut := runAlchatCmd(t, bin, []string{"ALCHAT_KEY=unused-env-key"}, "",
+		"status", "--socket", sock, "--insecure-no-auth"); code != 0 || !strings.Contains(out, `"auth_required":false`) {
+		t.Fatalf("F02 CLI --insecure-no-auth over ALCHAT_KEY failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+// TestCLIRegressionsF01F02F03 verifies real-binary fixes for Pass 1 findings
+// F01 (watch mid-batch pipe close + closed-pipe stdout error on read/wait/ask),
+// F02 (ALCHAT_KEY overriding config.json insecure_no_auth & Layer 2 conflict),
+// and F03 (--tail / --limit uint32 overflow & zero bounds).
+func TestCLIRegressionsF01F02F03(t *testing.T) {
+	bin := buildAlchatBinary(t)
+	dir := shortTestDir(t)
+	cfgDir := filepath.Join(dir, "cfg")
+	sock := filepath.Join(dir, "reg.sock")
+
+	passA := "SYNTH_REG_PASS_A_123456"
+	passFile := writePassFile(t, dir, "pa.txt", passA, 0o600)
+	envA := []string{"ALCHAT_PASSPHRASE_FILE=" + passFile}
+
+	if code, _, errOut := runAlchatCmd(t, bin, envA, "",
+		"key", "gen", "--name", "alice", "--config-dir", cfgDir); code != 0 {
+		t.Fatalf("key gen alice: %s", errOut)
+	}
+
+	serveCmd, _, serveDone := startDaemon(t, bin, cfgDir, sock)
+	defer func() {
+		_ = serveCmd.Process.Signal(syscall.SIGTERM)
+		<-serveDone
+	}()
+
+	// --- F01: Real-binary mid-batch watch --cursor-file pipe close + lossless resume ---
+	t.Run("F01_watch_mid_batch_pipe_close_and_closed_pipe_unary", func(t *testing.T) {
+		rPipe, wPipe, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		pipeCap := shrinkPipeIfSupported(rPipe)
+		// Pad each message above pipeCap (but well below 16 KiB max_msg_bytes) so
+		// line 2 MUST block in the kernel pipe and fail immediately when rPipe closes.
+		padLen := pipeCap + 1024
+		if padLen > 12000 {
+			padLen = 12000
+		}
+		pad := strings.Repeat("x", padLen)
+
+		for i := 1; i <= 5; i++ {
+			msg := "msg-" + strconv.Itoa(i) + ":" + pad
+			if code, _, errOut := runAlchatCmd(t, bin, envA, "",
+				"say", "--config-dir", cfgDir, "--socket", sock, "--key", "alice",
+				"--room", "wroom", "--from", "peer-a", msg); code != 0 {
+				t.Fatalf("seed wroom msg %d failed (code=%d): %s", i, code, errOut)
+			}
+		}
+
+		wCur := filepath.Join(dir, "wcur.json")
+		watchCmd := exec.Command(bin, "watch",
+			"--config-dir", cfgDir, "--socket", sock, "--key", "alice",
+			"--room", "wroom", "--from", "watcher", "--since", "0",
+			"--cursor-file", wCur)
+		watchCmd.Env = append(os.Environ(), envA...)
+		watchCmd.Stdout = wPipe
+		var watchErr bytes.Buffer
+		watchCmd.Stderr = &watchErr
+		if err := watchCmd.Start(); err != nil {
+			_ = rPipe.Close()
+			_ = wPipe.Close()
+			t.Fatalf("start watch: %v", err)
+		}
+		// Close parent's copy of write end so child holds the only write descriptor.
+		_ = wPipe.Close()
+
+		// Read ONLY line 1 with a tiny buffer (16 bytes) so line 2 cannot fit in
+		// user buffer + kernel pipe buffer, then immediately close the read end!
+		reader := bufio.NewReaderSize(rPipe, 16)
+		line1, err := reader.ReadString('\n')
+		_ = rPipe.Close()
+		if err != nil {
+			_ = watchCmd.Process.Kill()
+			_ = watchCmd.Wait()
+			t.Fatalf("read line 1 from watch: %v", err)
+		}
+		_ = watchCmd.Wait()
+
+		var ev1 struct {
+			Status  string `json:"status"`
+			Message struct {
+				Seq  uint64 `json:"seq"`
+				Text string `json:"text"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(line1)), &ev1); err != nil {
+			t.Fatalf("parse watch line 1: %v", err)
+		}
+		if ev1.Status != "ok" || ev1.Message.Seq != 1 || !strings.HasPrefix(ev1.Message.Text, "msg-1:") {
+			t.Fatalf("unexpected line 1: seq=%d status=%s", ev1.Message.Seq, ev1.Status)
+		}
+
+		var cf struct {
+			EpochID string            `json:"epoch_id"`
+			Cursors map[string]uint64 `json:"cursors"`
+		}
+		rawCur, err := os.ReadFile(wCur)
+		if err != nil {
+			t.Fatalf("read wcur.json: %v", err)
+		}
+		if err := json.Unmarshal(rawCur, &cf); err != nil {
+			t.Fatalf("parse wcur.json: %v\n%s", err, string(rawCur))
+		}
+		if cf.Cursors["wroom"] != 1 {
+			t.Fatalf("F01 regression: wcur.json has wroom=%d after line 1, want 1 (NOT 5!)\n%s", cf.Cursors["wroom"], string(rawCur))
+		}
+
+		// Resume with `alchat watch --cursor-file` and confirm messages 2..5 arrive cleanly.
+		watch2 := exec.Command(bin, "watch",
+			"--config-dir", cfgDir, "--socket", sock, "--key", "alice",
+			"--room", "wroom", "--from", "watcher", "--cursor-file", wCur)
+		watch2.Env = append(os.Environ(), envA...)
+		stdout2, err := watch2.StdoutPipe()
+		if err != nil {
+			t.Fatalf("watch2 StdoutPipe: %v", err)
+		}
+		if err := watch2.Start(); err != nil {
+			t.Fatalf("start watch2: %v", err)
+		}
+		linesCh := make(chan string, 8)
+		go func() {
+			r2 := bufio.NewReader(stdout2)
+			for {
+				l, rErr := r2.ReadString('\n')
+				if l != "" {
+					linesCh <- l
+				}
+				if rErr != nil {
+					break
+				}
+			}
+			close(linesCh)
+		}()
+
+		var gotSeqs []uint64
+		deadline := time.After(5 * time.Second)
+		for len(gotSeqs) < 4 {
+			select {
+			case l, ok := <-linesCh:
+				if !ok {
+					t.Fatalf("watch2 closed early after %v", gotSeqs)
+				}
+				var ev struct {
+					Message struct {
+						Seq uint64 `json:"seq"`
+					} `json:"message"`
+				}
+				if err := json.Unmarshal([]byte(strings.TrimSpace(l)), &ev); err != nil {
+					t.Fatalf("parse resumed watch line: %v", err)
+				}
+				gotSeqs = append(gotSeqs, ev.Message.Seq)
+			case <-deadline:
+				t.Fatalf("timed out waiting for resumed messages 2..5; got %v", gotSeqs)
+			}
+		}
+		// Give watch2 a brief moment to persist cursor for line 5 before SIGINT.
+		curDeadline := time.Now().Add(2 * time.Second)
+		for {
+			b, err := os.ReadFile(wCur)
+			if err == nil && strings.Contains(string(b), `"wroom": 5`) {
+				break
+			}
+			if time.Now().After(curDeadline) {
+				t.Fatalf("timed out waiting for wcur.json to reach 5; last=%s", string(b))
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		_ = watch2.Process.Signal(syscall.SIGINT)
+		if err := watch2.Wait(); err != nil {
+			t.Fatalf("watch2 did not exit 0 on SIGINT: %v", err)
+		}
+		if len(gotSeqs) != 4 || gotSeqs[0] != 2 || gotSeqs[1] != 3 || gotSeqs[2] != 4 || gotSeqs[3] != 5 {
+			t.Fatalf("resumed watch seqs = %v, want [2 3 4 5]", gotSeqs)
+		}
+
+		// Closed-pipe stdout error tests for real-binary `read`, `wait`, and `ask`:
+		// cursor file MUST remain unchanged when stdout write fails!
+		closedCur := filepath.Join(dir, "closed-cur.json")
+		if code, _, errOut := runAlchatCmd(t, bin, envA, "",
+			"read", "--config-dir", cfgDir, "--socket", sock, "--key", "alice",
+			"--room", "wroom", "--since", "0", "--limit", "1", "--cursor-file", closedCur); code != 0 {
+			t.Fatalf("seed closedCur: %s", errOut)
+		}
+		beforeClosed, err := os.ReadFile(closedCur)
+		if err != nil {
+			t.Fatalf("read closedCur: %v", err)
+		}
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"read_closed_pipe", []string{"read", "--config-dir", cfgDir, "--socket", sock, "--key", "alice", "--room", "wroom", "--cursor-file", closedCur}},
+			{"wait_closed_pipe", []string{"wait", "--config-dir", cfgDir, "--socket", sock, "--key", "alice", "--room", "wroom", "--from", "w", "--cursor-file", closedCur, "--timeout", "100ms"}},
+			{"ask_closed_pipe", []string{"ask", "--config-dir", cfgDir, "--socket", sock, "--key", "alice", "--room", "wroom", "--from", "w", "--cursor-file", closedCur, "--timeout", "50ms", "probe"}},
+		} {
+			pr, pw, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("os.Pipe %s: %v", tc.name, err)
+			}
+			_ = pr.Close() // broken pipe before child writes stdout
+			c := exec.Command(bin, tc.args...)
+			c.Env = append(os.Environ(), envA...)
+			c.Stdout = pw
+			var se bytes.Buffer
+			c.Stderr = &se
+			if err := c.Start(); err != nil {
+				_ = pw.Close()
+				t.Fatalf("%s start: %v", tc.name, err)
+			}
+			_ = pw.Close()
+			if waitErr := c.Wait(); waitErr == nil {
+				t.Fatalf("%s: expected non-zero exit on closed stdout pipe, got exit 0", tc.name)
+			}
+			afterClosed, err := os.ReadFile(closedCur)
+			if err != nil {
+				t.Fatalf("%s read closedCur: %v", tc.name, err)
+			}
+			if !bytes.Equal(beforeClosed, afterClosed) {
+				t.Fatalf("%s: cursor file modified despite broken stdout pipe!\nbefore=%s\nafter=%s", tc.name, string(beforeClosed), string(afterClosed))
+			}
+		}
+	})
+
+	// --- F02: Real-binary ALCHAT_KEY override of config.json & Layer 2 conflict ---
+	t.Run("F02_env_key_override_and_conflict", func(t *testing.T) {
+		clientJSON := filepath.Join(dir, "client.json")
+		cfgBody, err := json.Marshal(map[string]any{
+			"insecure_no_auth": true,
+			"socket":           sock,
+			"config_dir":       cfgDir,
+		})
+		if err != nil {
+			t.Fatalf("marshal client.json: %v", err)
+		}
+		if err := os.WriteFile(clientJSON, cfgBody, 0o600); err != nil {
+			t.Fatalf("write client.json: %v", err)
+		}
+
+		// (a) ALCHAT_KEY overrides config.json insecure_no_auth=true and authenticates.
+		code, out, errOut := runAlchatCmd(t, bin, []string{
+			"ALCHAT_CONFIG=" + clientJSON,
+			"ALCHAT_KEY=alice",
+			"ALCHAT_PASSPHRASE_FILE=" + passFile,
+		}, "", "status")
+		if code != 0 || !strings.Contains(out, `"auth_required":true`) {
+			t.Fatalf("F02a expected ALCHAT_KEY to override config.json insecure_no_auth and succeed (exit 0), got code=%d out=%s err=%s", code, out, errOut)
+		}
+
+		// (b) ALCHAT_KEY + ALCHAT_INSECURE_NO_AUTH=true fails closed before dialing.
+		code, _, errOut = runAlchatCmd(t, bin, []string{
+			"ALCHAT_CONFIG_DIR=" + cfgDir,
+			"ALCHAT_SOCKET=" + sock,
+			"ALCHAT_KEY=alice",
+			"ALCHAT_INSECURE_NO_AUTH=true",
+			"ALCHAT_PASSPHRASE_FILE=" + passFile,
+		}, "", "status")
+		if code != 1 || !strings.Contains(errOut, "conflicting env") {
+			t.Fatalf("F02b expected exit 1 with conflicting env error before dialing, got code=%d err=%s", code, errOut)
+		}
+	})
+
+	// --- F03: Real-binary --tail and --limit overflow / zero bounds ---
+	t.Run("F03_tail_and_limit_overflow_fail_closed", func(t *testing.T) {
+		badCmds := [][]string{
+			{"read", "--config-dir", cfgDir, "--socket", sock, "--key", "alice", "--room", "wroom", "--tail", "4294967296"},
+			{"read", "--config-dir", cfgDir, "--socket", sock, "--key", "alice", "--room", "wroom", "--tail", "2147483648"},
+			{"read", "--config-dir", cfgDir, "--socket", sock, "--key", "alice", "--room", "wroom", "--since", "0", "--limit", "4294967297"},
+			{"read", "--config-dir", cfgDir, "--socket", sock, "--key", "alice", "--room", "wroom", "--since", "0", "--limit", "0"},
+			{"wait", "--config-dir", cfgDir, "--socket", sock, "--key", "alice", "--room", "wroom", "--from", "peer-a", "--since", "0", "--limit", "4294967297", "--timeout", "100ms"},
+			{"ask", "--config-dir", cfgDir, "--socket", sock, "--key", "alice", "--room", "wroom", "--from", "peer-a", "--limit", "4294967297", "--timeout", "100ms", "hi"},
+		}
+		for _, args := range badCmds {
+			code, out, errOut := runAlchatCmd(t, bin, envA, "", args...)
+			if code != 1 {
+				t.Fatalf("F03 %v: expected exit 1, got %d (out=%s err=%s)", args, code, out, errOut)
+			}
+		}
+	})
 }

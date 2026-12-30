@@ -71,6 +71,9 @@ func parseWaitTimeout(raw string) (time.Duration, error) {
 		if d == 0 {
 			d = time.Millisecond
 		}
+		if d.Milliseconds() > math.MaxUint32 {
+			return 0, fmt.Errorf("invalid --timeout %q: exceeds maximum supported duration", raw)
+		}
 		return d, nil
 	}
 	d, err := time.ParseDuration(s)
@@ -87,6 +90,23 @@ func parseWaitTimeout(raw string) (time.Duration, error) {
 		return 0, fmt.Errorf("invalid --timeout %q: exceeds maximum supported duration", raw)
 	}
 	return d, nil
+}
+
+func validateLimitFlag(set bool, val uint) (uint32, error) {
+	if !set {
+		return 0, nil
+	}
+	if val == 0 || uint64(val) > math.MaxInt32 {
+		return 0, fmt.Errorf("--limit must be between 1 and %d, got %d", math.MaxInt32, val)
+	}
+	return uint32(val), nil
+}
+
+func validateTailFlag(tailN int) (uint32, error) {
+	if tailN <= 0 || int64(tailN) > math.MaxInt32 {
+		return 0, fmt.Errorf("--tail must be between 1 and %d, got %d", math.MaxInt32, tailN)
+	}
+	return uint32(tailN), nil
 }
 
 func resolveRoomsSelection(singleRoom string, singleSet bool, multiRooms string, multiSet bool) ([]string, error) {
@@ -419,9 +439,15 @@ func RunSay(args []string, ioCfg IO) int {
 	}
 	if cfg.format == FormatHuman {
 		if out.Message != nil {
-			printHumanMessage(ioCfg.Stdout, *out.Message)
+			if err := printHumanMessage(ioCfg.Stdout, *out.Message); err != nil {
+				fmt.Fprintf(ioCfg.Stderr, "alchat say: write output: %v\n", err)
+				return 1
+			}
 		}
-		fmt.Fprintf(ioCfg.Stdout, "delivered_to=%d deduplicated=%t epoch=%s\n", out.DeliveredTo, out.Deduplicated, out.EpochID)
+		if _, err := fmt.Fprintf(ioCfg.Stdout, "delivered_to=%d deduplicated=%t epoch=%s\n", out.DeliveredTo, out.Deduplicated, out.EpochID); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat say: write output: %v\n", err)
+			return 1
+		}
 		return 0
 	}
 	if err := writeJSON(ioCfg.Stdout, out); err != nil {
@@ -462,7 +488,7 @@ func RunWait(args []string, ioCfg IO) int {
 	fs.StringVar(&cursorFile, "cursor-file", "", "Workspace-owned atomic JSON cursor file (mode 0600)")
 	fs.StringVar(&epoch, "epoch", "", "Expected daemon epoch_id")
 	fs.StringVar(&timeoutStr, "timeout", "30s", "Wait timeout in seconds (e.g. 120) or duration (e.g. 2m, 500ms)")
-	fs.UintVar(&limit, "limit", 0, "Maximum messages to return (0 = daemon default)")
+	fs.UintVar(&limit, "limit", 0, "Maximum messages to return (1..2147483647; omit for daemon default)")
 	fs.BoolVar(&excludeSelf, "exclude-self", false, "Ignore messages whose from matches --from")
 	fs.StringVar(&onlyTo, "only-to", "", "Wake only on messages addressed to this handle")
 	fs.BoolVar(&includeBroadcast, "include-broadcast", false, "When --only-to is set, also wake on untargeted broadcasts")
@@ -524,6 +550,11 @@ func RunWait(args []string, ioCfg IO) int {
 			return 1
 		}
 	}
+	limitU32, err := validateLimitFlag(setFlags["limit"], limit)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
+		return 1
+	}
 
 	var (
 		cf        *CursorFile
@@ -565,7 +596,7 @@ func RunWait(args []string, ioCfg IO) int {
 		From:             fromHandle,
 		ExpectedEpoch:    expectedEpoch,
 		TimeoutMs:        uint32(waitTimeout.Milliseconds()),
-		Limit:            uint32(limit),
+		Limit:            limitU32,
 		ExcludeFrom:      excludeFrom,
 		OnlyTo:           strings.TrimSpace(onlyTo),
 		IncludeBroadcast: includeBroadcast,
@@ -580,21 +611,25 @@ func RunWait(args []string, ioCfg IO) int {
 		return 1
 	}
 
-	// Atomically advance cursor file ONLY on ok or clean timeout (which may have
-	// advanced next_seq past filtered chatter). Never overwrite on reset or shutting_down.
-	if cursorFile != "" && (resp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK || resp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_TIMEOUT) {
-		if err := persistCursorProgress(cursorFile, cf, resp.GetEpochId(), extractWaitCursorUpdates(resp)); err != nil {
-			fmt.Fprintf(ioCfg.Stderr, "alchat wait: save cursor file: %v\n", err)
+	out := buildWaitOutput(resp, len(rooms) == 1, nil)
+	if cfg.format == FormatHuman {
+		if err := printHumanWait(ioCfg.Stdout, out); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat wait: write output: %v\n", err)
+			return 1
+		}
+	} else {
+		if err := writeJSON(ioCfg.Stdout, out); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat wait: write output: %v\n", err)
 			return 1
 		}
 	}
 
-	out := buildWaitOutput(resp, len(rooms) == 1, nil)
-	if cfg.format == FormatHuman {
-		printHumanWait(ioCfg.Stdout, out)
-	} else {
-		if err := writeJSON(ioCfg.Stdout, out); err != nil {
-			fmt.Fprintf(ioCfg.Stderr, "alchat wait: write output: %v\n", err)
+	// Atomically advance cursor file ONLY AFTER stdout write succeeds, and ONLY
+	// on ok or clean timeout (which may have advanced next_seq past filtered
+	// chatter). Never overwrite on reset or shutting_down.
+	if cursorFile != "" && (resp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK || resp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_TIMEOUT) {
+		if err := persistCursorProgress(cursorFile, cf, resp.GetEpochId(), extractWaitCursorUpdates(resp)); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat wait: save cursor file: %v\n", err)
 			return 1
 		}
 	}
@@ -636,7 +671,7 @@ func RunAsk(args []string, ioCfg IO) int {
 	fs.StringVar(&opID, "op-id", "", "Optional idempotency token")
 	fs.StringVar(&note, "note", "", "Optional short presence status note (<= 120 bytes)")
 	fs.StringVar(&timeoutStr, "timeout", "30s", "Wait timeout in seconds (e.g. 120) or duration (e.g. 2m, 500ms)")
-	fs.UintVar(&limit, "limit", 0, "Maximum reply messages to return (0 = daemon default)")
+	fs.UintVar(&limit, "limit", 0, "Maximum reply messages to return (1..2147483647; omit for daemon default)")
 	fs.StringVar(&cursorFile, "cursor-file", "", "Workspace-owned atomic JSON cursor file (mode 0600)")
 	fs.StringVar(&onlyTo, "only-to", "", "Wake only on replies addressed to this handle")
 	fs.BoolVar(&includeBroadcast, "include-broadcast", false, "When --only-to is set, also wake on untargeted broadcasts")
@@ -689,6 +724,11 @@ func RunAsk(args []string, ioCfg IO) int {
 			fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
 			return 1
 		}
+	}
+	limitU32, err := validateLimitFlag(setFlags["limit"], limit)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
+		return 1
 	}
 	text, err := readMessageText(fs.Args(), stdinFlag, ioCfg)
 	if err != nil {
@@ -754,7 +794,7 @@ func RunAsk(args []string, ioCfg IO) int {
 		From:             fromHandle,
 		ExpectedEpoch:    postedEpoch,
 		TimeoutMs:        uint32(waitTimeout.Milliseconds()),
-		Limit:            uint32(limit),
+		Limit:            limitU32,
 		ExcludeFrom:      fromHandle, // Guarantees zero self-echo (Known-Bad Control 3c).
 		OnlyTo:           strings.TrimSpace(onlyTo),
 		IncludeBroadcast: includeBroadcast,
@@ -770,13 +810,6 @@ func RunAsk(args []string, ioCfg IO) int {
 		return 1
 	}
 
-	if cursorFile != "" && (waitResp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK || waitResp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_TIMEOUT) {
-		if err := persistCursorProgress(cursorFile, cf, waitResp.GetEpochId(), extractWaitCursorUpdates(waitResp)); err != nil {
-			fmt.Fprintf(ioCfg.Stderr, "alchat ask: save cursor file: %v\n", err)
-			return 1
-		}
-	}
-
 	postedMeta := &postedMetaJSON{
 		Message:      messageToJSON(postResp.GetMessage()),
 		EpochID:      postedEpoch,
@@ -785,10 +818,20 @@ func RunAsk(args []string, ioCfg IO) int {
 	}
 	out := buildWaitOutput(waitResp, true, postedMeta)
 	if cfg.format == FormatHuman {
-		printHumanWait(ioCfg.Stdout, out)
+		if err := printHumanWait(ioCfg.Stdout, out); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat ask: write output: %v\n", err)
+			return 1
+		}
 	} else {
 		if err := writeJSON(ioCfg.Stdout, out); err != nil {
 			fmt.Fprintf(ioCfg.Stderr, "alchat ask: write output: %v\n", err)
+			return 1
+		}
+	}
+
+	if cursorFile != "" && (waitResp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK || waitResp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_TIMEOUT) {
+		if err := persistCursorProgress(cursorFile, cf, waitResp.GetEpochId(), extractWaitCursorUpdates(waitResp)); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat ask: save cursor file: %v\n", err)
 			return 1
 		}
 	}
@@ -937,21 +980,6 @@ func RunWatch(args []string, ioCfg IO) int {
 			return 1
 		}
 
-		if cursorFile != "" && ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK {
-			updates := make(map[string]uint64)
-			if cs := ev.GetCursor(); cs != nil && cs.GetRoom() != "" {
-				updates[cs.GetRoom()] = cs.GetNextSeq()
-			} else if msg := ev.GetMessage(); msg != nil && msg.GetRoom() != "" {
-				updates[msg.GetRoom()] = msg.GetSeq()
-			}
-			if len(updates) > 0 {
-				if err := persistCursorProgress(cursorFile, cf, ev.GetEpochId(), updates); err != nil {
-					fmt.Fprintf(ioCfg.Stderr, "alchat watch: save cursor file: %v\n", err)
-					return 1
-				}
-			}
-		}
-
 		out := watchEventJSON{
 			Status:      protoStatusString(ev.GetStatus()),
 			EpochID:     ev.GetEpochId(),
@@ -962,9 +990,15 @@ func RunWatch(args []string, ioCfg IO) int {
 		}
 		if cfg.format == FormatHuman {
 			if out.Message != nil {
-				printHumanMessage(ioCfg.Stdout, *out.Message)
+				if err := printHumanMessage(ioCfg.Stdout, *out.Message); err != nil {
+					fmt.Fprintf(ioCfg.Stderr, "alchat watch: write output: %v\n", err)
+					return 1
+				}
 			} else {
-				fmt.Fprintf(ioCfg.Stdout, "status=%s epoch=%s cursor_reset=%t\n", out.Status, out.EpochID, out.CursorReset)
+				if _, err := fmt.Fprintf(ioCfg.Stdout, "status=%s epoch=%s cursor_reset=%t\n", out.Status, out.EpochID, out.CursorReset); err != nil {
+					fmt.Fprintf(ioCfg.Stderr, "alchat watch: write output: %v\n", err)
+					return 1
+				}
 			}
 		} else {
 			if err := writeJSON(ioCfg.Stdout, out); err != nil {
@@ -976,6 +1010,23 @@ func RunWatch(args []string, ioCfg IO) int {
 		if ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET ||
 			ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN {
 			return 3
+		}
+
+		// Persist cursor ONLY AFTER stdout write succeeds, advancing strictly to
+		// the emitted message's seq (never jumping ahead to batch-end next_seq).
+		if cursorFile != "" && ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK {
+			updates := make(map[string]uint64)
+			if msg := ev.GetMessage(); msg != nil && msg.GetRoom() != "" && msg.GetSeq() > 0 {
+				updates[msg.GetRoom()] = msg.GetSeq()
+			} else if cs := ev.GetCursor(); cs != nil && cs.GetRoom() != "" {
+				updates[cs.GetRoom()] = cs.GetNextSeq()
+			}
+			if len(updates) > 0 {
+				if err := persistCursorProgress(cursorFile, cf, ev.GetEpochId(), updates); err != nil {
+					fmt.Fprintf(ioCfg.Stderr, "alchat watch: save cursor file: %v\n", err)
+					return 1
+				}
+			}
 		}
 	}
 }
@@ -1002,7 +1053,7 @@ func RunRead(args []string, ioCfg IO) int {
 	fs.IntVar(&tailN, "tail", 0, "Return most recent N messages oldest-to-newest (mutually exclusive with --since)")
 	fs.StringVar(&cursorFile, "cursor-file", "", "Workspace-owned atomic JSON cursor file (mode 0600)")
 	fs.StringVar(&epoch, "epoch", "", "Expected daemon epoch_id (for --since / --cursor-file reads)")
-	fs.UintVar(&limit, "limit", 0, "Maximum messages to return for --since reads (0 = daemon default)")
+	fs.UintVar(&limit, "limit", 0, "Maximum messages to return for --since reads (1..2147483647; omit for daemon default)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -1041,9 +1092,13 @@ func RunRead(args []string, ioCfg IO) int {
 		fmt.Fprintln(ioCfg.Stderr, "alchat read: specify either --since 0|<N>|latest, --cursor-file <path>, or --tail <N>")
 		return 1
 	}
-	if setFlags["tail"] && tailN <= 0 {
-		fmt.Fprintf(ioCfg.Stderr, "alchat read: --tail must be > 0, got %d\n", tailN)
-		return 1
+	var tailU32 uint32
+	if setFlags["tail"] {
+		tailU32, err = validateTailFlag(tailN)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+			return 1
+		}
 	}
 	if setFlags["tail"] && setFlags["epoch"] {
 		fmt.Fprintln(ioCfg.Stderr, "alchat read: --epoch cannot be combined with --tail (use --since or --cursor-file for epoch-checked reads)")
@@ -1051,6 +1106,11 @@ func RunRead(args []string, ioCfg IO) int {
 	}
 	if setFlags["tail"] && setFlags["limit"] {
 		fmt.Fprintln(ioCfg.Stderr, "alchat read: --limit cannot be combined with --tail (--tail <N> already specifies the count)")
+		return 1
+	}
+	limitU32, err := validateLimitFlag(setFlags["limit"], limit)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
 		return 1
 	}
 
@@ -1085,7 +1145,7 @@ func RunRead(args []string, ioCfg IO) int {
 	if setFlags["tail"] {
 		resp, err := conn.client.Tail(rpcCtx, &agentlivev1.TailRequest{
 			Room:  cleanRoom,
-			Limit: uint32(tailN),
+			Limit: tailU32,
 			Peer:  cfg.peer,
 		})
 		if err != nil {
@@ -1127,7 +1187,7 @@ func RunRead(args []string, ioCfg IO) int {
 			Room:          cleanRoom,
 			Since:         since.since,
 			FromLatest:    since.fromLatest,
-			Limit:         uint32(limit),
+			Limit:         limitU32,
 			ExpectedEpoch: expectedEpoch,
 			Peer:          cfg.peer,
 		})
@@ -1151,24 +1211,30 @@ func RunRead(args []string, ioCfg IO) int {
 		}
 	}
 
-	if cursorFile != "" && respStatus == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK {
-		if err := persistCursorProgress(cursorFile, cf, out.EpochID, map[string]uint64{cleanRoom: out.NextSeq}); err != nil {
-			fmt.Fprintf(ioCfg.Stderr, "alchat read: save cursor file: %v\n", err)
-			return 1
-		}
-	}
-
 	if cfg.format == FormatHuman {
 		for _, m := range out.Messages {
-			printHumanMessage(ioCfg.Stdout, m)
+			if err := printHumanMessage(ioCfg.Stdout, m); err != nil {
+				fmt.Fprintf(ioCfg.Stderr, "alchat read: write output: %v\n", err)
+				return 1
+			}
 		}
 		if len(out.Messages) == 0 {
-			fmt.Fprintf(ioCfg.Stdout, "status=%s room=%s oldest=%d latest=%d next_seq=%d epoch=%s\n",
-				out.Status, out.Room, out.OldestSeq, out.LatestSeq, out.NextSeq, out.EpochID)
+			if _, err := fmt.Fprintf(ioCfg.Stdout, "status=%s room=%s oldest=%d latest=%d next_seq=%d epoch=%s\n",
+				out.Status, out.Room, out.OldestSeq, out.LatestSeq, out.NextSeq, out.EpochID); err != nil {
+				fmt.Fprintf(ioCfg.Stderr, "alchat read: write output: %v\n", err)
+				return 1
+			}
 		}
 	} else {
 		if err := writeJSON(ioCfg.Stdout, out); err != nil {
 			fmt.Fprintf(ioCfg.Stderr, "alchat read: write output: %v\n", err)
+			return 1
+		}
+	}
+
+	if cursorFile != "" && respStatus == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK {
+		if err := persistCursorProgress(cursorFile, cf, out.EpochID, map[string]uint64{cleanRoom: out.NextSeq}); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat read: save cursor file: %v\n", err)
 			return 1
 		}
 	}

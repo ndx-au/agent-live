@@ -372,7 +372,7 @@ func readExitCode(st agentlivev1.ResponseStatus) int {
 	}
 }
 
-func printHumanMessage(w io.Writer, m MessageJSON) {
+func printHumanMessage(w io.Writer, m MessageJSON) error {
 	target := ""
 	if m.To != "" {
 		target = " -> " + m.To
@@ -385,19 +385,26 @@ func printHumanMessage(w io.Writer, m MessageJSON) {
 	if m.ReplyTo > 0 {
 		replyInfo = fmt.Sprintf(" [reply:#%d]", m.ReplyTo)
 	}
-	fmt.Fprintf(w, "[%s #%d %s] %s%s%s%s: %s\n", m.Room, m.Seq, m.Kind, m.From, target, keyInfo, replyInfo, m.Text)
+	_, err := fmt.Fprintf(w, "[%s #%d %s] %s%s%s%s: %s\n", m.Room, m.Seq, m.Kind, m.From, target, keyInfo, replyInfo, m.Text)
+	return err
 }
 
-func printHumanWait(w io.Writer, out waitOutputJSON) {
+func printHumanWait(w io.Writer, out waitOutputJSON) error {
 	if out.Posted != nil && out.Posted.Message != nil {
-		fmt.Fprintf(w, "posted %s #%d (delivered_to=%d)\n", out.Posted.Message.Room, out.Posted.Message.Seq, out.Posted.DeliveredTo)
+		if _, err := fmt.Fprintf(w, "posted %s #%d (delivered_to=%d)\n", out.Posted.Message.Room, out.Posted.Message.Seq, out.Posted.DeliveredTo); err != nil {
+			return err
+		}
 	}
 	for _, m := range out.Messages {
-		printHumanMessage(w, m)
+		if err := printHumanMessage(w, m); err != nil {
+			return err
+		}
 	}
 	if len(out.Messages) == 0 {
 		if out.Room != "" && out.NextSeq != nil {
-			fmt.Fprintf(w, "status=%s room=%s next_seq=%d epoch=%s\n", out.Status, out.Room, *out.NextSeq, out.EpochID)
+			if _, err := fmt.Fprintf(w, "status=%s room=%s next_seq=%d epoch=%s\n", out.Status, out.Room, *out.NextSeq, out.EpochID); err != nil {
+				return err
+			}
 		} else {
 			roomKeys := make([]string, 0, len(out.Cursors))
 			for k := range out.Cursors {
@@ -408,7 +415,10 @@ func printHumanWait(w io.Writer, out waitOutputJSON) {
 			for _, k := range roomKeys {
 				parts = append(parts, fmt.Sprintf("%s:%d", k, out.Cursors[k].NextSeq))
 			}
-			fmt.Fprintf(w, "status=%s cursors=%s epoch=%s\n", out.Status, strings.Join(parts, ","), out.EpochID)
+			if _, err := fmt.Fprintf(w, "status=%s cursors=%s epoch=%s\n", out.Status, strings.Join(parts, ","), out.EpochID); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
