@@ -595,15 +595,18 @@ func (h *Hub) collectBatchLocked(
 	})
 
 	usedBytes := 0
+	truncated := false
 	roomHasMore := make(map[string]bool, len(roomNames))
 	lastReturnedPerRoom := make(map[string]uint64, len(roomNames))
 	for _, c := range candidates {
-		if limit > 0 && len(batch) >= limit {
-			roomHasMore[c.msg.Room] = true
-			anyHasMore = true
-			continue
-		}
-		if len(batch) > 0 && usedBytes+c.size > h.cfg.ResponseMaxBytes {
+		// Once limit or ResponseMaxBytes defers a candidate, stop adding any further
+		// messages to batch so global arrival order and per-room monotonic cursor
+		// integrity are strictly preserved (never skipping an oversized message to
+		// include a smaller later message).
+		if truncated ||
+			(limit > 0 && len(batch) >= limit) ||
+			(len(batch) > 0 && usedBytes+c.size > h.cfg.ResponseMaxBytes) {
+			truncated = true
 			roomHasMore[c.msg.Room] = true
 			anyHasMore = true
 			continue
@@ -996,6 +999,26 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 				populateWaitTopLevel(&resp, roomNames)
 				return resp, nil
 			}
+			// Check whether Clear reset any watched room concurrently with timer expiry.
+			if resetCursors, anyReset := h.buildResetCursorsLocked(roomNames, curSince, false, tNow); anyReset {
+				finishPresenceLocked(PresenceReconnecting, h.cfg.TimeoutGrace, false, tNow)
+				for _, name := range roomNames {
+					cs := resetCursors[name]
+					cs.Peers = h.roomPeersLocked(name, tNow)
+					resetCursors[name] = cs
+				}
+				h.mu.Unlock()
+				resp := WaitResponse{
+					Status:      StatusReset,
+					EpochID:     h.epochID,
+					Evicted:     anyEvicted,
+					CursorReset: true,
+					Messages:    []Message{},
+					Cursors:     resetCursors,
+				}
+				populateWaitTopLevel(&resp, roomNames)
+				return resp, nil
+			}
 			// Final check in case a message arrived concurrently with timer expiry.
 			batch, cursors, evNow, hasMore := h.collectBatchLocked(
 				roomNames, curSince, evictedMap, req.Limit,
@@ -1327,9 +1350,15 @@ func (h *Hub) Clear(req ClearRequest) (ClearResponse, error) {
 		return ClearResponse{}, ErrShuttingDown
 	}
 
-	var clearedRooms int
-	var clearedMsgs uint64
+	clearedRooms, clearedMsgs := h.clearLocked(req)
+	return ClearResponse{
+		ClearedRooms:    clearedRooms,
+		ClearedMessages: clearedMsgs,
+		EpochID:         h.epochID,
+	}, nil
+}
 
+func (h *Hub) clearLocked(req ClearRequest) (clearedRooms int, clearedMsgs uint64) {
 	if req.All {
 		for name, r := range h.rooms {
 			clearedRooms++
@@ -1340,23 +1369,18 @@ func (h *Hub) Clear(req ClearRequest) (ClearResponse, error) {
 			delete(h.msgArrivalOrder, name)
 			h.wakeRoomLocked(name)
 		}
-	} else {
-		if r, ok := h.rooms[req.Room]; ok {
-			clearedRooms = 1
-			clearedMsgs = uint64(len(r.msgs))
-			h.totalBufferedBytes -= r.bufferedBytes
-			h.totalBufferedMsgs -= uint64(len(r.msgs))
-			delete(h.rooms, req.Room)
-			delete(h.msgArrivalOrder, req.Room)
-			h.wakeRoomLocked(req.Room)
-		}
+		return clearedRooms, clearedMsgs
 	}
-
-	return ClearResponse{
-		ClearedRooms:    clearedRooms,
-		ClearedMessages: clearedMsgs,
-		EpochID:         h.epochID,
-	}, nil
+	if r, ok := h.rooms[req.Room]; ok {
+		clearedRooms = 1
+		clearedMsgs = uint64(len(r.msgs))
+		h.totalBufferedBytes -= r.bufferedBytes
+		h.totalBufferedMsgs -= uint64(len(r.msgs))
+		delete(h.rooms, req.Room)
+		delete(h.msgArrivalOrder, req.Room)
+		h.wakeRoomLocked(req.Room)
+	}
+	return clearedRooms, clearedMsgs
 }
 
 // Health returns a point-in-time snapshot of Hub state and resource counters.

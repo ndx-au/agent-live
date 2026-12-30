@@ -181,58 +181,58 @@ func TestEpochAndValidation(t *testing.T) {
 		wantErr error
 	}{
 		{
-			name: "empty text",
-			req:  hub.PostRequest{Room: "alpha", From: "a", Text: "", Origin: localOrigin(1000, 1, "k")},
+			name:    "empty text",
+			req:     hub.PostRequest{Room: "alpha", From: "a", Text: "", Origin: localOrigin(1000, 1, "k")},
 			wantErr: hub.ErrInvalidArgument,
 		},
 		{
-			name: "whitespace only text",
-			req:  hub.PostRequest{Room: "alpha", From: "a", Text: "   \n\t  ", Origin: localOrigin(1000, 1, "k")},
+			name:    "whitespace only text",
+			req:     hub.PostRequest{Room: "alpha", From: "a", Text: "   \n\t  ", Origin: localOrigin(1000, 1, "k")},
 			wantErr: hub.ErrInvalidArgument,
 		},
 		{
-			name: "invalid utf-8 text",
-			req:  hub.PostRequest{Room: "alpha", From: "a", Text: string([]byte{0xff, 0xfe, 'a'}), Origin: localOrigin(1000, 1, "k")},
+			name:    "invalid utf-8 text",
+			req:     hub.PostRequest{Room: "alpha", From: "a", Text: string([]byte{0xff, 0xfe, 'a'}), Origin: localOrigin(1000, 1, "k")},
 			wantErr: hub.ErrInvalidArgument,
 		},
 		{
-			name: "oversized text (> max_msg_bytes)",
-			req:  hub.PostRequest{Room: "alpha", From: "a", Text: strings.Repeat("x", 65), Origin: localOrigin(1000, 1, "k")},
+			name:    "oversized text (> max_msg_bytes)",
+			req:     hub.PostRequest{Room: "alpha", From: "a", Text: strings.Repeat("x", 65), Origin: localOrigin(1000, 1, "k")},
 			wantErr: hub.ErrMessageTooLarge,
 		},
 		{
-			name: "invalid kind",
-			req:  hub.PostRequest{Room: "alpha", From: "a", Text: "hi", Kind: "bogus", Origin: localOrigin(1000, 1, "k")},
+			name:    "invalid kind",
+			req:     hub.PostRequest{Room: "alpha", From: "a", Text: "hi", Kind: "bogus", Origin: localOrigin(1000, 1, "k")},
 			wantErr: hub.ErrInvalidArgument,
 		},
 		{
-			name: "invalid from handle",
-			req:  hub.PostRequest{Room: "alpha", From: "bad handle", Text: "hi", Origin: localOrigin(1000, 1, "k")},
+			name:    "invalid from handle",
+			req:     hub.PostRequest{Room: "alpha", From: "bad handle", Text: "hi", Origin: localOrigin(1000, 1, "k")},
 			wantErr: hub.ErrInvalidArgument,
 		},
 		{
-			name: "invalid to handle",
-			req:  hub.PostRequest{Room: "alpha", From: "a", To: "bad/to", Text: "hi", Origin: localOrigin(1000, 1, "k")},
+			name:    "invalid to handle",
+			req:     hub.PostRequest{Room: "alpha", From: "a", To: "bad/to", Text: "hi", Origin: localOrigin(1000, 1, "k")},
 			wantErr: hub.ErrInvalidArgument,
 		},
 		{
-			name: "invalid op_id",
-			req:  hub.PostRequest{Room: "alpha", From: "a", Text: "hi", OpID: "bad space", Origin: localOrigin(1000, 1, "k")},
+			name:    "invalid op_id",
+			req:     hub.PostRequest{Room: "alpha", From: "a", Text: "hi", OpID: "bad space", Origin: localOrigin(1000, 1, "k")},
 			wantErr: hub.ErrInvalidArgument,
 		},
 		{
-			name: "oversized note (> 120 bytes)",
-			req:  hub.PostRequest{Room: "alpha", From: "a", Text: "hi", Note: strings.Repeat("n", 121), Origin: localOrigin(1000, 1, "k")},
+			name:    "oversized note (> 120 bytes)",
+			req:     hub.PostRequest{Room: "alpha", From: "a", Text: "hi", Note: strings.Repeat("n", 121), Origin: localOrigin(1000, 1, "k")},
 			wantErr: hub.ErrInvalidArgument,
 		},
 		{
-			name: "missing origin type",
-			req:  hub.PostRequest{Room: "alpha", From: "a", Text: "hi"},
+			name:    "missing origin type",
+			req:     hub.PostRequest{Room: "alpha", From: "a", Text: "hi"},
 			wantErr: hub.ErrInvalidArgument,
 		},
 		{
-			name: "ndx_ip without device_id",
-			req:  hub.PostRequest{Room: "alpha", From: "a", Text: "hi", Origin: hub.Origin{Type: hub.OriginNdxIP}},
+			name:    "ndx_ip without device_id",
+			req:     hub.PostRequest{Room: "alpha", From: "a", Text: "hi", Origin: hub.Origin{Type: hub.OriginNdxIP}},
 			wantErr: hub.ErrInvalidArgument,
 		},
 	}
@@ -871,10 +871,10 @@ func TestKnownBadControlsBoundsReapThenFailClosed(t *testing.T) {
 	// Gate 4a (2): max_total_bytes exhaustion fails closed after idle reap without evicting active neighbors.
 	t.Run("max_total_bytes_reap_then_fail_closed", func(t *testing.T) {
 		h, fc := newTestHub(t, hub.Config{
-			MaxRooms:     10,
+			MaxRooms:      10,
 			MaxTotalBytes: 600,
-			RoomIdleTTL:  1 * time.Hour,
-			WorkingLease: 1 * time.Minute,
+			RoomIdleTTL:   1 * time.Hour,
+			WorkingLease:  1 * time.Minute,
 		})
 		origin := localOrigin(1000, 1, "codex")
 
@@ -1016,5 +1016,289 @@ func TestClearWatchAndShutdownDrain(t *testing.T) {
 	// New Post after Shutdown must fail closed with ErrShuttingDown.
 	if _, err := h.Post(hub.PostRequest{Room: "r2", From: "a", Text: "after", Origin: origin}); !errors.Is(err, hub.ErrShuttingDown) {
 		t.Fatalf("Post after Shutdown got %v, want ErrShuttingDown", err)
+	}
+}
+
+func TestMixedSizeByteBudgetPreservesOrderWaitAndWatch(t *testing.T) {
+	originA := localOrigin(1000, 1, "agent-a")
+	originB := localOrigin(1000, 2, "agent-b")
+
+	// Regression test for F01 (exact pass-1 repro: 150B, 150B, tiny under ResponseMaxBytes=550).
+	t.Run("single_room_large_large_tiny_550", func(t *testing.T) {
+		h, fc := newTestHub(t, hub.Config{ResponseMaxBytes: 550})
+		posts := []string{
+			strings.Repeat("a", 150),
+			strings.Repeat("b", 150),
+			"tiny-msg-3",
+		}
+		for _, text := range posts {
+			if _, err := h.Post(hub.PostRequest{Room: "mixed", From: "agent-a", Text: text, Origin: originA}); err != nil {
+				t.Fatal(err)
+			}
+			fc.Advance(time.Millisecond)
+		}
+
+		var gotWait []uint64
+		var since uint64
+		for step := 0; step < 10; step++ {
+			resp, err := h.Wait(context.Background(), hub.WaitRequest{
+				Rooms:   []hub.RoomCursor{{Room: "mixed", Since: since}},
+				From:    "agent-b",
+				Timeout: 0,
+				Origin:  originB,
+			})
+			if err != nil {
+				t.Fatalf("Wait step %d: %v", step, err)
+			}
+			if step == 0 {
+				if len(resp.Messages) != 1 || resp.Messages[0].Seq != 1 || resp.NextSeq != 1 || !resp.HasMore {
+					t.Fatalf("Wait step 0 got msgs=%v next_seq=%d has_more=%v, want seqs=[1] next_seq=1 has_more=true",
+						resp.Messages, resp.NextSeq, resp.HasMore)
+				}
+			}
+			for _, m := range resp.Messages {
+				gotWait = append(gotWait, m.Seq)
+			}
+			since = resp.NextSeq
+			if !resp.HasMore {
+				break
+			}
+		}
+		if fmt.Sprint(gotWait) != "[1 2 3]" {
+			t.Fatalf("Wait collected seqs %v, want [1 2 3]", gotWait)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var gotWatch []uint64
+		err := h.Watch(ctx, hub.WatchRequest{
+			Rooms:  []hub.RoomCursor{{Room: "mixed", Since: 0}},
+			From:   "watcher",
+			Origin: originB,
+		}, func(ev hub.WatchEvent) error {
+			if ev.Status != hub.StatusOK || ev.Message == nil {
+				return fmt.Errorf("unexpected watch event: %+v", ev)
+			}
+			gotWatch = append(gotWatch, ev.Message.Seq)
+			if len(gotWatch) == 3 {
+				cancel()
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Watch error: %v", err)
+		}
+		if fmt.Sprint(gotWatch) != "[1 2 3]" {
+			t.Fatalf("Watch emitted seqs %v, want [1 2 3]", gotWatch)
+		}
+	})
+
+	// Regression test for F01 ([small, large, small] where small+small fits but small+large exceeds budget).
+	t.Run("single_room_small_large_small", func(t *testing.T) {
+		h, fc := newTestHub(t, hub.Config{ResponseMaxBytes: 500})
+		posts := []string{
+			"small-1",
+			strings.Repeat("L", 220),
+			"small-3",
+		}
+		for _, text := range posts {
+			if _, err := h.Post(hub.PostRequest{Room: "sls", From: "agent-a", Text: text, Origin: originA}); err != nil {
+				t.Fatal(err)
+			}
+			fc.Advance(time.Millisecond)
+		}
+
+		var gotWait []uint64
+		var since uint64
+		wantSteps := []struct {
+			seq     uint64
+			hasMore bool
+		}{
+			{1, true},
+			{2, true},
+			{3, false},
+		}
+		for step, want := range wantSteps {
+			resp, err := h.Wait(context.Background(), hub.WaitRequest{
+				Rooms:   []hub.RoomCursor{{Room: "sls", Since: since}},
+				From:    "agent-b",
+				Timeout: 0,
+				Origin:  originB,
+			})
+			if err != nil {
+				t.Fatalf("Wait step %d: %v", step, err)
+			}
+			if len(resp.Messages) != 1 || resp.Messages[0].Seq != want.seq || resp.NextSeq != want.seq || resp.HasMore != want.hasMore {
+				t.Fatalf("Wait step %d got len=%d seqs=%v next=%d has_more=%v, want seq=[%d] next=%d has_more=%v",
+					step, len(resp.Messages), resp.Messages, resp.NextSeq, resp.HasMore, want.seq, want.seq, want.hasMore)
+			}
+			gotWait = append(gotWait, resp.Messages[0].Seq)
+			since = resp.NextSeq
+		}
+		if fmt.Sprint(gotWait) != "[1 2 3]" {
+			t.Fatalf("Wait collected %v, want [1 2 3]", gotWait)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var gotWatch []uint64
+		err := h.Watch(ctx, hub.WatchRequest{
+			Rooms:  []hub.RoomCursor{{Room: "sls", Since: 0}},
+			From:   "watcher",
+			Origin: originB,
+		}, func(ev hub.WatchEvent) error {
+			if ev.Status != hub.StatusOK || ev.Message == nil {
+				return fmt.Errorf("unexpected watch event: %+v", ev)
+			}
+			gotWatch = append(gotWatch, ev.Message.Seq)
+			if len(gotWatch) == 3 {
+				cancel()
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Watch error: %v", err)
+		}
+		if fmt.Sprint(gotWatch) != "[1 2 3]" {
+			t.Fatalf("Watch emitted %v, want [1 2 3]", gotWatch)
+		}
+	})
+
+	// Regression test for F01 multi-room mixed-size pagination & Watch preserving global arrival order.
+	t.Run("multi_room_mixed_size_wait_and_watch", func(t *testing.T) {
+		h, fc := newTestHub(t, hub.Config{ResponseMaxBytes: 600})
+		type item struct {
+			room string
+			from string
+			text string
+		}
+		// Arrival order: x:1 (small), y:1 (small), x:2 (filtered), x:3 (large -> overflows), y:2 (small), x:4 (small).
+		// With ResponseMaxBytes=600: x:1 (~188B) + y:1 (~188B) = 376B; + y:2 (~188B) = 564B <= 600B,
+		// whereas + x:3 (~400B) = 776B > 600B. Batch 0 MUST stop at x:3 and NOT jump ahead to y:2 or x:4!
+		items := []item{
+			{"room-x", "agent-a", "x1-small"},
+			{"room-y", "agent-a", "y1-small"},
+			{"room-x", "agent-b", "x2-self-filtered"},
+			{"room-x", "agent-a", strings.Repeat("X", 220)},
+			{"room-y", "agent-a", "y2-small"},
+			{"room-x", "agent-a", "x4-small"},
+		}
+		for _, it := range items {
+			orig := originA
+			if it.from == "agent-b" {
+				orig = originB
+			}
+			if _, err := h.Post(hub.PostRequest{Room: it.room, From: it.from, Text: it.text, Origin: orig}); err != nil {
+				t.Fatal(err)
+			}
+			fc.Advance(time.Millisecond)
+		}
+
+		wantOrder := []string{"room-x:1", "room-y:1", "room-x:3", "room-y:2", "room-x:4"}
+		cursors := []hub.RoomCursor{{Room: "room-x", Since: 0}, {Room: "room-y", Since: 0}}
+		var gotWait []string
+		for step := 0; step < 10; step++ {
+			resp, err := h.Wait(context.Background(), hub.WaitRequest{
+				Rooms:       cursors,
+				From:        "agent-b",
+				ExcludeFrom: "agent-b",
+				Timeout:     0,
+				Origin:      originB,
+			})
+			if err != nil {
+				t.Fatalf("multi-room Wait step %d: %v", step, err)
+			}
+			if step == 0 {
+				if !resp.HasMore || !resp.Cursors["room-x"].HasMore || !resp.Cursors["room-y"].HasMore {
+					t.Fatalf("step 0 expected has_more=true for both rooms, got %+v", resp.Cursors)
+				}
+				if resp.Cursors["room-x"].NextSeq != 1 || resp.Cursors["room-y"].NextSeq != 1 {
+					t.Fatalf("step 0 unexpected cursors: %+v", resp.Cursors)
+				}
+			}
+			for _, m := range resp.Messages {
+				gotWait = append(gotWait, fmt.Sprintf("%s:%d", m.Room, m.Seq))
+			}
+			cursors[0].Since = resp.Cursors["room-x"].NextSeq
+			cursors[1].Since = resp.Cursors["room-y"].NextSeq
+			if !resp.HasMore {
+				break
+			}
+		}
+		if fmt.Sprint(gotWait) != fmt.Sprint(wantOrder) {
+			t.Fatalf("multi-room Wait order = %v, want %v", gotWait, wantOrder)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var gotWatch []string
+		err := h.Watch(ctx, hub.WatchRequest{
+			Rooms:       []hub.RoomCursor{{Room: "room-x", Since: 0}, {Room: "room-y", Since: 0}},
+			From:        "agent-b",
+			ExcludeFrom: "agent-b",
+			Origin:      originB,
+		}, func(ev hub.WatchEvent) error {
+			if ev.Status != hub.StatusOK || ev.Message == nil {
+				return fmt.Errorf("unexpected watch event: %+v", ev)
+			}
+			gotWatch = append(gotWatch, fmt.Sprintf("%s:%d", ev.Message.Room, ev.Message.Seq))
+			if len(gotWatch) == len(wantOrder) {
+				cancel()
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("multi-room Watch error: %v", err)
+		}
+		if fmt.Sprint(gotWatch) != fmt.Sprint(wantOrder) {
+			t.Fatalf("multi-room Watch order = %v, want %v", gotWatch, wantOrder)
+		}
+	})
+}
+
+func TestWaitClearConcurrentWithTimerExpiry(t *testing.T) {
+	// Black-box regression check for F04: racing Hub.Clear with timer expiry
+	// must always return StatusReset (never StatusTimeout with stale NextSeq).
+	origin := localOrigin(1000, 1, "codex")
+	for iter := 0; iter < 50; iter++ {
+		h, fc := newTestHub(t, hub.Config{})
+		if _, err := h.Post(hub.PostRequest{Room: "clr", From: "alice", Text: "seed", Origin: origin}); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan hub.WaitResponse, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			r, err := h.Wait(context.Background(), hub.WaitRequest{
+				Rooms:   []hub.RoomCursor{{Room: "clr", Since: 1}},
+				From:    "bob",
+				Timeout: 5 * time.Second,
+				Origin:  localOrigin(1000, 2, "claude-code"),
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			done <- r
+		}()
+		for fc.PendingTimers() == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		// Advance timer and Clear concurrently so timer.C() and w.notify both race.
+		if _, err := h.Clear(hub.ClearRequest{Room: "clr"}); err != nil {
+			t.Fatal(err)
+		}
+		fc.Advance(5 * time.Second)
+		select {
+		case err := <-errCh:
+			t.Fatalf("iter %d: Wait errored: %v", iter, err)
+		case resp := <-done:
+			if resp.Status != hub.StatusReset || !resp.CursorReset || resp.NextSeq != 0 {
+				t.Fatalf("iter %d: expected StatusReset cursor_reset=true next_seq=0, got status=%q cursor_reset=%v next_seq=%d",
+					iter, resp.Status, resp.CursorReset, resp.NextSeq)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iter %d: Wait timed out", iter)
+		}
+		h.Shutdown()
 	}
 }
