@@ -34,6 +34,8 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "serve":
 		return runServe(args[1:], stdout, stderr)
+	case "init", "install":
+		return runInit(args[0], args[1:], ioCfg)
 	case "key":
 		return cli.RunKey(args[1:], ioCfg)
 	case "say":
@@ -73,6 +75,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  alchat serve [flags]         Run the stateless AF_UNIX gRPC chat daemon")
+	fmt.Fprintln(w, "  alchat init [flags]          Scan harnesses, generate keys, and install service (alias: install)")
 	fmt.Fprintln(w, "  alchat key <subcmd> [flags]  Manage encrypted Ed25519 harness keypairs")
 	fmt.Fprintln(w, "  alchat say [flags] [text]    Post a signed message (inline or stdin)")
 	fmt.Fprintln(w, "  alchat wait [flags]          Block for unread messages across one or more rooms")
