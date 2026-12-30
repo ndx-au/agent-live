@@ -1,11 +1,11 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T08:28:02Z",
+  "reconciled_at": "2026-12-30T09:03:16Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "3379dae41d7f694a356f315d465f30bf3ba9bb530e081deb33f9eab2efac0a8e",
   "fetch_complete": true,
-  "earliest_eligible_slice": "P07-S01",
+  "earliest_eligible_slice": "P07-S02",
   "anomalies": [],
   "phases": {
     "P00": {
@@ -593,7 +593,7 @@
     "P07": {
       "milestone": "M4",
       "title": "CLI Flag-Boundary Safety, Content Guards & Recoverable ask Delivery",
-      "status": "planned",
+      "status": "in_progress",
       "complete": false,
       "mapped": true,
       "integrated_acceptance_passed": false,
@@ -607,10 +607,12 @@
           "dependencies": [
             "P06-S03"
           ],
-          "state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-30T08:27:14Z",
-          "evidence_links": [],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T09:03:15Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/29#issuecomment-8215823908"
+          ],
           "blocking_links": [],
           "anomalies": []
         },
@@ -624,7 +626,7 @@
           ],
           "state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-30T08:27:15Z",
+          "updated_at": "2026-12-30T08:57:11Z",
           "evidence_links": [],
           "blocking_links": [],
           "anomalies": []
