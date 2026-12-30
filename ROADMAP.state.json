@@ -1,9 +1,9 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T12:46:30Z",
+  "reconciled_at": "2026-12-30T13:14:30Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "506d9cdc95fcd2c1c62d0d664fcbb4039fd410d73476bed03525c8601a81ec5a",
+  "roadmap_sha256": "d498b2fa49ea7466c1ebcadf4ebef962383ccd66934cdcff3fbf295de89251d7",
   "fetch_complete": true,
   "earliest_eligible_slice": "P09-S04",
   "anomalies": [],
@@ -889,12 +889,94 @@
     "P10": {
       "milestone": "M4",
       "title": "Operational Qualification, Live ndx-netd Federation (B01 / Game 02), Outbound Broker Setup & Template Adoption",
-      "status": "unplanned",
+      "status": "planned",
       "complete": false,
-      "mapped": false,
+      "mapped": true,
       "integrated_acceptance_passed": false,
       "anomalies": [],
-      "required_slices": []
+      "required_slices": [
+        {
+          "id": "P10-S01",
+          "title": "[P10-S01] Outbound ndx-ip installer integration (--ndx-broker-socket) and executable docs/install.md Section 10 runbook",
+          "issue_number": 43,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/43",
+          "dependencies": [
+            "P09-S07"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T13:13:21Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P10-S02",
+          "title": "[P10-S02] Four-OS Game 01.1 bootstrap, remote watchdog, and multi-harness qualification (games/game-01.1.md)",
+          "issue_number": 44,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/44",
+          "dependencies": [
+            "P09-S07"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T13:13:23Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P10-S03",
+          "title": "[P10-S03] Release-blocking live ndx-netd Mode 0/1/2 federation drill (B01 / Game 02, games/game-02.md)",
+          "issue_number": 45,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/45",
+          "dependencies": [
+            "P10-S01",
+            "P09-S07"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T13:13:24Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P10-S04",
+          "title": "[P10-S04] Canonical five-skill bundle adoption and fresh-agent verification in ../ndx-dev-template",
+          "issue_number": 46,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/46",
+          "dependencies": [
+            "P10-S01",
+            "P09-S07"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T13:13:26Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P10-S05",
+          "title": "[P10-S05] Independent P10 phase-exit verification and gate review",
+          "issue_number": 47,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/47",
+          "dependencies": [
+            "P10-S01",
+            "P10-S02",
+            "P10-S03",
+            "P10-S04"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T13:13:28Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": [],
+          "independent_verification": true
+        }
+      ]
     },
     "P11": {
       "milestone": "M4",
