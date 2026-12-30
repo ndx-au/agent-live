@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -498,6 +499,7 @@ func buildSandboxConfig(cfg *config.ServeConfig, t *transportSet) platform.Sandb
 		AuthorizedKeysPath: auth.RegistryPath(cfg.ConfigDir),
 		DenyKeysDir:        filepath.Join(cfg.ConfigDir, auth.KeysSubdir),
 		AllowInet:          t.grpcTCP != nil || t.httpTCP != nil,
+		NotifySocket:       strings.TrimSpace(os.Getenv("NOTIFY_SOCKET")),
 	}
 	var ownedDirs []string
 	if t.primary != nil && !t.primary.ExternallyManaged() {

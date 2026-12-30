@@ -25,6 +25,11 @@ func ApplyPostBindSandbox(cfg SandboxConfig) (SandboxResult, error) {
 			effective.DenyKeysDir = ""
 		}
 	}
+	if ns := strings.TrimSpace(effective.NotifySocket); ns != "" {
+		if _, err := os.Lstat(ns); errors.Is(err, os.ErrNotExist) {
+			effective.NotifySocket = ""
+		}
+	}
 
 	plan := BuildOpenBSDSandboxPlan(effective)
 

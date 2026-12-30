@@ -76,6 +76,20 @@ func TestOpenBSDSandboxPlanM2TransportMatrix(t *testing.T) {
 				{Path: "/etc/alchat/keys", Perms: ""},
 			},
 		},
+		{
+			name: "filesystem NOTIFY_SOCKET unveiled w while abstract ignored",
+			mut: func(c *SandboxConfig) {
+				c.DaemonManagedSocket = false
+				c.NotifySocket = "/tmp/notify.sock"
+			},
+			wantPromises: "stdio unix rpath",
+			wantUnveils: []UnveilRule{
+				{Path: "/etc/alchat", Perms: "r"},
+				{Path: "/etc/alchat/authorized_keys.json", Perms: "r"},
+				{Path: "/etc/alchat/keys", Perms: ""},
+				{Path: "/tmp/notify.sock", Perms: "w"},
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

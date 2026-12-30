@@ -37,6 +37,10 @@ type SandboxConfig struct {
 	// AllowInet adds the OpenBSD "inet" pledge promise when an opt-in loopback
 	// TCP listener (--grpc-listen or --http-listen) is active (M2/P04).
 	AllowInet bool
+
+	// NotifySocket, when set to a filesystem NOTIFY_SOCKET path (leading "/"),
+	// is unveiled with "w" so SendReady / SendStopping can dial unixgram.
+	NotifySocket string
 }
 
 // SandboxPlan is the deterministic OpenBSD unveil(2) + pledge(2) policy derived
@@ -97,6 +101,9 @@ func BuildOpenBSDSandboxPlan(cfg SandboxConfig) SandboxPlan {
 		for _, dir := range cfg.AdditionalSocketDirs {
 			addUnveil(dir, "rwc")
 		}
+	}
+	if ns := strings.TrimSpace(cfg.NotifySocket); strings.HasPrefix(ns, "/") {
+		addUnveil(ns, "w")
 	}
 
 	promises := []string{"stdio", "unix"}
