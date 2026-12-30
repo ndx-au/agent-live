@@ -2,7 +2,7 @@
 
 - **Product:** `agent-live` (binary: `alchat`)
 - **Repository:** `ndx-au/agent-live` (public)
-- **Status:** v1.1
+- **Status:** v1.2
 - **Primary Language:** Go (`CGO_ENABLED=0` single static binary: daemon + CLI + installer; see Section 1.1 and [ADR 0001](docs/decisions/0001-go-single-binary-and-ndx-netd-isolation.md))
 - **Authentication Model:** Default-ON per-harness Ed25519 keypairs stored encrypted in `~/.config/alchat/` ([ADR 0002](docs/decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md))
 - **Target Platforms:** Linux (`systemd`), WSL2, OpenBSD (`rc.d`), macOS (`launchd`)
@@ -270,6 +270,32 @@ flowchart LR
   - Broker error codes (`403` policy/revocation, `413`/`429` limits, `502` upstream unavailable, `503` stale view) are surfaced cleanly as typed errors rather than opaque failures.
 - **`FR-31` Direct broker escape hatch (secondary, M3):** CLI commands support an opt-in `--direct-broker <sock>` flag for daemonless one-shot `ndx-ip` calls when no local `alchat` daemon is running.
 
+### 4.8 Beta Hardening, Delivery Reliability & Authorization Integrity (M4)
+
+Field delivery of `v0.1.0-alpha.1` and live multi-OS harness exercises (`games/game-01.md`) identified concrete CLI safety, cursor continuity, and live authorization gaps that must be closed before Beta (`v0.1.0-beta.1`) without breaking Alpha wire/cursor compatibility or the stateless in-memory `Hub` invariant:
+
+- **`FR-35` CLI flag-boundary safety, destination receipts & help parity (M4):**
+  - Explicit `--peer` values that are empty or whitespace-only (for example `--peer ""` from an unset shell variable) MUST fail closed before dialing rather than silently falling back to local delivery.
+  - On `say` and `ask`, after standard flag parsing completes (and unless `--` explicitly terminated option parsing), individual positional arguments matching registered `alchat` flag names (single-dash, double-dash, or `=value` forms, including help aliases) MUST be rejected fail-closed with an actionable diagnostic directing callers to place flags before message text or use `--` for literal text. Quoted strings containing flag-like substrings (for example `"Ran go test --race"`) remain valid message text.
+  - Subcommand `--help` output and runtime argument checks MUST match each command's supported surface: `clear`, `status`, and `leave` MUST NOT advertise unsupported remote/broker flags in `--help`, and `version` MUST support `--help` and reject unexpected positional arguments.
+  - Successful `say`/`ask` post receipts MUST clearly reflect the effective delivery destination (local vs. remote peer).
+- **`FR-36` Presence note secret guard & terminal-safe human output (M4):**
+  - The client-side secret-pattern guard (`FR-19`) MUST scan `--note` values on `say`, `ask`, `wait`, and `watch` before dialing (honoring `--allow-sensitive` where supported or failing closed without echoing the matched secret).
+  - Human-readable (`--human` / TTY) message rendering MUST escape terminal control sequences (ANSI escapes and control characters) so untrusted room messages cannot spoof terminal output or inject escape sequences, while JSON/NDJSON output preserves exact raw UTF-8 text.
+- **`FR-37` Recoverable partial `ask` delivery receipts (M4):**
+  - Documentation and CLI help MUST describe `ask` accurately as sequential `Post` followed by `Wait` starting from the posted `(epoch_id, seq)` (not a single distributed transaction).
+  - Whenever `ask` succeeds on `Post` and subsequently fails during `Wait` (for example C2 write permitted while C1 read/wait is denied, transport error, or stream interruption), the CLI MUST emit a structured machine-readable error payload preserving the successful `posted` receipt (`seq`, `epoch_id`, `op_id`, effective destination) so autonomous agents can resume waiting rather than blindly re-posting duplicates.
+- **`FR-38` Room-recreation cursor continuity within daemon lifetime (M4):**
+  - Clearing (`clear` / `clear --all`) or idle-reaping a room MUST NOT allow a recreated room under the same `epoch_id` to restart at `seq = 1` and silently mask unread messages from epoch-bearing cursors (`--cursor-file`).
+  - The stateless `Hub` MUST retain a bounded in-memory table of deleted-room high-water sequences (capacity `max_rooms`, never persisted). Recreating a tracked room starts at `last_seq + 1` and consumes its entry; if adding a deleted room would exceed the table cap, the `Hub` atomically rotates `epoch_id`, discards obsolete deleted-room entries (preserving live rooms and their sequences), and wakes active waiters/watchers so epoch-bearing cursors fail closed with `cursor_reset` (`exit 3`). Bare numeric `since` without `expected_epoch` preserves documented best-effort semantics.
+- **`FR-39` Server-authoritative registry truth & `key revoke --wait-applied` (M4):**
+  - `StatusResponse` (and `alchat status` JSON/human output) MUST expose additive fields `registry_generation` (monotonic successful registry loads), `registry_hash` (canonical SHA-256 digest of authorization-relevant public key policy), and `registry_loaded_at` (UTC timestamp of last successful load), preserving wire compatibility with Alpha clients.
+  - `alchat key revoke` MUST support an optional `--wait-applied` flag that signals reload (`--reload-pid`) and verifies via an authenticated `status` check that the running daemon's effective `registry_hash` reflects the updated policy, reporting disk update, reload signaling, and verified application separately (failing clearly if verification cannot complete, such as when revoking the caller's own last key).
+- **`FR-40` Live subscription & presence enforcement on authorization reload (M4):**
+  - On successful `SIGHUP` registry reload, the daemon MUST terminate active `Wait`, `Watch`, HTTP SSE, and daemon-proxied `--peer` subscriptions (and clear associated listening presence) for any key that was revoked, removed, or lost ACL access to any subscribed room within a deterministic local bound (`<= 2s`), while leaving unaffected subscriptions intact and preserving immutable historical messages and origins.
+- **`FR-41` ACL-filtered room discovery (M4):**
+  - `ListRooms` across authenticated local gRPC, loopback TCP gRPC, HTTP `/v1/rooms`, and daemon-proxied `--peer` listings MUST filter returned rooms and per-room metadata using the caller's effective `allowed_rooms` ACL so restricted keys (for example `sandbox-*`) cannot enumerate forbidden room names or activity statistics.
+
 ---
 
 ## 5. Resource Bounds & Memory Safety
@@ -336,6 +362,10 @@ Because `alchat` runs as a permanent daemon across workstations, containers, and
   - **M1:** `alchat status` CLI subcommand and gRPC `grpc.health.v1.Health` endpoint for `systemd`/`rc.d`/`launchd` health probes; structured JSON/text `log/slog` logs on stderr (`--log-format`, `--log-level`).
   - **M2:** Optional HTTP `/v1/health` and Prometheus `0.0.4` `/v1/metrics` counters/gauges (active rooms, active waiters, active peers, buffered bytes, evictions, dedup hits, auth failures/replays, remote broker call latency/errors).
 - **`OPS-04` Portable static builds & packaging:** Pure Go (`CGO_ENABLED=0`) builds cleanly for `linux/amd64`, `linux/arm64`, `openbsd/amd64`, `darwin/arm64`, and `darwin/amd64`; ships ready-to-install service templates under `deploy/` (`systemd/`, `openbsd/`, `macos/`), interactive `alchat init` / `alchat install`, and a clear installation guide (`docs/install.md`).
+- **`OPS-05` CI formatting, concurrency discipline & reproducible release packaging (M4):**
+  - Repository-wide `gofmt` verification is enforced in CI alongside `go mod tidy`, `go vet`, `-race`, `check-docs-flags.sh`, Python workflow tests, and `SEC-06` public-repo hygiene checks.
+  - Concurrency and cancellation tests use explicit readiness synchronization and bounded watchdogs rather than brittle wall-clock setup sleeps, backed by repeated `-race` verification on cursor, cancellation, and reload paths.
+  - Tag-triggered release builds run exclusively on ephemeral `ubuntu-latest` GitHub runners (never GitHub-hosted `macos-latest` runners), building deterministic 5-target `CGO_ENABLED=0` archives (`linux/{amd64,arm64}`, `darwin/{arm64,amd64}`, `openbsd/amd64`) with injected `main.Version` and `SHA256SUMS.txt`; native macOS, OpenBSD, and WSL2 qualifications are recorded externally per release revision.
 
 ---
 
@@ -386,6 +416,16 @@ To keep `alchat` small, fast, stateless, and reliable, the following are explici
 - **Exit Criteria:**
   - Conformance tests pass against pinned Apache-2.0 `ndx-ip` `PNX1` and broker fixtures (valid and malformed/negative frames).
   - Dual-daemon end-to-end test through a realistic `ndx-netd` broker+ingress harness demonstrates C1/C2 capability separation, cross-host `ask`/`wait`/`watch`, idempotent C2 retry, verified `ndi:` origin attribution, and immediate remote poll cancellation when the local sub-agent disconnects.
+
+### Milestone 4 (`M4`) — Beta Hardening, Live Federation & Reproducible Release
+
+- **Deliverables:**
+  - Hardened CLI flag-boundary safety, destination receipts, accurate help/arg validation, `--note` secret guard, terminal-safe human rendering, and recoverable partial `ask` receipts (`FR-35`..`FR-37`).
+  - Bounded deleted-room high-water marks with overflow epoch rotation, server-authoritative `StatusResponse` registry truth + `key revoke --wait-applied`, live `SIGHUP` subscription/presence termination (`<= 2s`), and ACL-filtered `ListRooms` (`FR-38`..`FR-41`).
+  - Executable two-host `ndx-netd` Section 10 runbook, hardened 4-OS multi-harness exercise (`Game 01.1` with SSH-independent remote watchdogs), live two-host `ndx-netd` Mode 0/1/2 qualification (`B01` / `Game 02`, release-blocking for Beta), and portable `al-chat-*` skill adoption into `ndx-dev-template`.
+  - Clean repository `gofmt` gate, synchronization-hardened repeated `-race` CI coverage, and an `ubuntu-latest`-only reproducible tag release workflow (`OPS-05`, targeting `v0.1.0-beta.1`).
+- **Exit Criteria:**
+  - All `P07`–`P10` exit gates and known-bad controls pass with independent verification; zero `gofmt` diffs; zero GitHub-hosted `macos-latest` runners; live two-host `ndx-netd` Mode 0/1/2 evidence recorded in `games/game-02.md`; and reproducible 5-target `v0.1.0-beta.1` archives verified with `SHA256SUMS.txt`.
 
 ---
 

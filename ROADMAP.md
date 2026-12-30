@@ -1,6 +1,6 @@
 # Roadmap — `agent-live` (`alchat`)
 
-Authoritative Product Requirements Document: [PRD.md](PRD.md) (v1.1).
+Authoritative Product Requirements Document: [PRD.md](PRD.md) (v1.2).
 Key Architecture Decisions:
 - [ADR 0001 — Pure-Go (`CGO_ENABLED=0`) Single Binary & `ndx-netd` Isolation](docs/decisions/0001-go-single-binary-and-ndx-netd-isolation.md)
 - [ADR 0002 — Default-ON Ed25519 Harness Authentication & Encrypted Keystore](docs/decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md)
@@ -34,6 +34,14 @@ Keep execution evidence, known-bad control logs, and tested revisions on the map
 - **Dependencies:** `M2` (`P04`), pinned `ndx-ip` `v3.0-draft` `PNX1` and `/broker/v1/*` wire contracts.
 - **Release criteria:** Pinned `PNX1` conformance suite (valid + malformed frames) passes 100%; dual-daemon integration tests verify C1/C2 separation, idempotent C2 replay, `ndi:` attribution, bounded wait clamp (`<= 20s` / `remaining_ms <= 2000` -> `0ms`), `0ms` `cursor_reset`, local-only `clear`, and immediate remote-poll abort on local client disconnect.
 - **External qualification:** Live two-host `ndx-netd` + `ndx-ip` Mode 0/1/2 overlay interoperability drill is recorded under `P06` if live `ndx-netd` daemons are not provisioned in the local sandbox.
+
+### M4 — Beta Hardening, Live Federation & Reproducible Release (`P07`–`P10`)
+
+- **User outcome:** Autonomous agents can participate reliably in authenticated local and federated `ndx-ip` conversations without accidentally misrouting traffic via misplaced CLI flags, losing messages across room recreation, leaking restricted room metadata, or duplicating consequential `ask` posts on partial failures — backed by live `SIGHUP` subscription enforcement, real two-host `ndx-netd` Mode 0/1/2 qualification (`B01` / `Game 02`), portable `ndx-dev-template` skill adoption, and reproducible `ubuntu-latest` Beta (`v0.1.0-beta.1`) release packaging.
+- **Contributing phases:** `P07`, `P08`, `P09`, `P10`
+- **Dependencies:** `M1`–`M3` (`P00`–`P06`, `v0.1.0-alpha.1`), enrolled `ndx-netd` / `ndxctl` hosts for live `B01` (`P09`), and `ndx-dev-template` repository for skill integration (`P09`).
+- **Release criteria:** All `P07`–`P10` exit gates and known-bad controls pass with independent verification; repository passes `gofmt -l`, `go mod tidy`, `CGO_ENABLED=0 go vet ./...`, full and focused repeated `-race` suites, `scripts/check-docs-flags.sh`, `python3 -m unittest discover -s tests`, and `SEC-06` hygiene; all GitHub-hosted CI and release jobs run exclusively on `ubuntu-latest`; `B01` live two-host `ndx-netd` Mode 0/1/2 drill (`games/game-02.md`) and `Game 01.1` 4-OS watchdog harness exercise pass; and reproducible 5-target `v0.1.0-beta.1` archives + `SHA256SUMS.txt` are verified.
+- **External qualification:** `B01` (live two-host `ndx-netd` Mode 0/1/2 interoperability) and native Darwin/OpenBSD/WSL2 package verification are mandatory release-blocking qualifications inside `P09`–`P10` (not waived by mocks or SSH tunnels).
 
 ---
 
@@ -156,3 +164,60 @@ Keep execution evidence, known-bad control logs, and tested revisions on the map
   - `P06-S01` — [#25](https://github.com/ndx-au/agent-live/issues/25) · **Deps:** `P05` complete (`P05-S03` [#24](https://github.com/ndx-au/agent-live/issues/24)), `P02` complete (`P02-S04` [#13](https://github.com/ndx-au/agent-live/issues/13)) · Pure-Go HTTP-over-UDS `ndx-netd` `/broker/v1/*` client (`internal/brokerclient`) with single-use nonce acquisition, C1/C2 validation, frame and body guards, typed errors, and the pinned Apache-2.0 `ndx-ip` protocol fixture suite. *(Owns Gate 1)*
   - `P06-S02` — [#26](https://github.com/ndx-au/agent-live/issues/26) · **Deps:** `P06-S01` ([#25](https://github.com/ndx-au/agent-live/issues/25)), `P05-S02` ([#23](https://github.com/ndx-au/agent-live/issues/23)), `P02-S02` ([#11](https://github.com/ndx-au/agent-live/issues/11)) · Local-daemon `--peer` transparent proxy, broker socket and peer alias config, CLI `--peer` and `--direct-broker`, bounded `<= 20s` C1 wait hopping, immediate broker-poll abort on local disconnect, dual-daemon mock-`ndx-netd` E2E, known-bad controls `3a`–`3f`, and the Gate 4 external qualification note. *(Owns Gates 2–4)*
   - `P06-S03` — [#27](https://github.com/ndx-au/agent-live/issues/27) · **Deps:** `P06-S01`, `P06-S02` · Independent `P06` phase-exit and `M3` gate review (reserved for `ndx-verify-phase P06`). *(Owns phase-exit and `M3` sign-off)*
+
+### P07 — CLI Flag-Boundary Safety, Content Guards & Recoverable `ask` Delivery
+
+- **Milestone and entry conditions** — Milestone `M4`. Entry requires `M1`–`M3` (`P06` complete, `v0.1.0-alpha.1` baseline) and updated [PRD.md](PRD.md) (v1.2).
+- **Outcome and scope** — Close the alpha CLI footguns discovered in source audit and Game 01 so autonomous agents cannot silently misroute traffic via empty or trailing flags, leak secrets through presence notes, suffer terminal-escape injection in `--human` output, or duplicate consequential `ask` messages when `Post` succeeds and `Wait` fails.
+  - **PRD requirements covered:** `FR-16`, `FR-18`, `FR-19`, `FR-35`, `FR-36`, `FR-37`.
+  - **Exclusions:** No automatic retries, new top-level commands (`doctor`), reply-correlation protocol changes, or general CLI parser replacement; Hub cursor/revocation changes belong to `P08`.
+- **Exit gates** —
+  1. **Destination safety:** Local and `--peer` delivery work cleanly with valid flags, and successful `say`/`ask` receipts report effective destination (local vs remote peer).
+  2. **Literal vs misplaced flag boundary:** Quoted strings containing flag-like substrings (for example `"Ran go test --race"`), explicit `--` literal separators, `--stdin`, and multiline messages round-trip cleanly; misplaced recognized `alchat` flags after positional text (`--peer`, `--room`, `--json`, `--timeout`, `-json`, `--room=other`) fail closed with actionable diagnostics.
+  3. **CLI help & argument parity:** `clear`, `status`, and `leave` `--help` omit unsupported remote/broker flags; `version` honors `--help` and rejects unexpected positional arguments; `scripts/check-docs-flags.sh` and `tests/test_docs_flags.py` pass across all docs and skills.
+  4. **Content & terminal safety:** `CheckSensitiveText` guards `--note` on `say`, `ask`, `wait`, and `watch` before dialing (without echoing secrets); `--human` message rendering escapes ANSI/control sequences while JSON/NDJSON preserves raw UTF-8 text.
+  5. **Partial `ask` recovery & known-bad controls:** (a) empty/whitespace `--peer ""` and trailing `--peer remote` produce zero posts and zero broker calls; (b) misplaced known flags fail closed without posting; (c) synthetic secrets in `--note` fail closed pre-dial and terminal escape payloads cannot alter `--human` output; (d) forcing `ask` `Post` success followed by `Wait` failure (including C2 write allowed + C1 wait denied) produces exactly one post and emits a machine-readable error containing the recoverable `posted` receipt (`seq`, `epoch_id`, `op_id`, destination); (e) `docs/cli-reference.md` and `deploy/skills/` document the non-transactional `Post`+`Wait` behavior and recovery flow accurately.
+- **Workslice mappings** — *(Pending composition via `ndx-compose-workslices P07`)*
+
+### P08 — Cursor Integrity, Live Revocation & Effective Authorization
+
+- **Milestone and entry conditions** — Milestone `M4`. Entry requires `P07` verified clean (`P07` exit gates passing).
+- **Outcome and scope** — Guarantee cursor safety across room deletion/recreation without breaking Alpha cursor files, expose server-authoritative effective registry state on `alchat status`, add `alchat key revoke --wait-applied`, terminate revoked or ACL-narrowed live subscriptions promptly on `SIGHUP` reload, and filter `ListRooms` by the caller's effective room ACL across all authenticated transports.
+  - **PRD requirements covered:** `FR-04`, `FR-11`, `FR-32`, `FR-38`, `FR-39`, `FR-40`, `FR-41`, `SEC-01`, `SEC-05`.
+  - **Exclusions:** No 5-state per-message historical trust badges, rewriting/deleting historical messages, per-room `room_epoch` wire breaks, concurrent multi-writer cursor locking, or persistent audit DBs.
+- **Exit gates** —
+  1. **Room-recreation continuity:** Bounded deleted-room high-water table (capacity `max_rooms`, never persisted) ensures recreating a cleared or idle-reaped room starts at `last_seq + 1`; an epoch-bearing cursor (`since=42`) receives all 50 subsequently posted messages after clear + recreation without silent gaps.
+  2. **Bounded retention & overflow reset:** Under sustained room churn exceeding `max_rooms`, the `Hub` atomically rotates `epoch_id`, discards obsolete deleted-room records while preserving live rooms/sequences, and wakes active waiters/watchers so stale epoch-bearing cursors fail closed (`exit 3`, cursor file untouched).
+  3. **Server-authoritative registry truth:** Additive `StatusResponse` fields (`registry_generation`, canonical `registry_hash`, `registry_loaded_at`) reflect effective loaded policy; `alchat key revoke --wait-applied` reports disk update, reload signal, and verified application separately.
+  4. **Live subscription enforcement:** On successful `SIGHUP` reload, active `Wait`, `Watch`, HTTP SSE, and daemon-proxied `--peer` subscriptions (plus listening presence) for revoked/removed keys or narrowed room ACLs terminate within `<= 2s` locally while unaffected clients stay connected and historical messages retain immutable origins.
+  5. **ACL-filtered room discovery:** Authenticated `ListRooms` across local gRPC, loopback TCP gRPC, HTTP `/v1/rooms`, and daemon-proxied `--peer` returns only rooms matching the caller's effective `allowed_rooms` ACL; direct-broker trust boundaries are explicitly documented.
+  6. **Known-bad controls:** (a) bypassing deleted-room high-water tracking reproduces silent message loss after clear + recreate; (b) malformed replacement `authorized_keys.json` retains previous policy and causes `key revoke --wait-applied` to report unverified/failed application; (c) revoking a connected subscriber or dropping one subscribed room terminates new delivery within `<= 2s`; (d) restricted `sandbox-*` keys see zero forbidden room names or per-room stats in `rooms`; (e) Alpha cursor fixtures remain compatible and old-epoch cursors exit `3` cleanly.
+- **Workslice mappings** — *(Planned; compose at `P08` entry)*
+
+### P09 — Live `ndx-netd` Federation (`B01` / `Game 02`), Multi-Harness Hardening & Template Adoption
+
+- **Milestone and entry conditions** — Milestone `M4`. Entry requires `P07`–`P08` verified clean (runbook and external host enrollment prerequisites may be prepared in parallel).
+- **Outcome and scope** — Close unwaived external Gate `B01` on real enrolled multi-host `ndx-netd` Mode 0/1/2 overlays, harden cross-OS war-game execution with SSH-independent remote watchdogs (`Game 01.1`), and integrate the updated portable `al-chat-*` skillset into `../ndx-dev-template`.
+  - **PRD requirements covered:** `FR-25`..`FR-31`, `FR-35`..`FR-41`, `SEC-04`, `SEC-06`, `OPS-04`.
+  - **Exclusions:** No mock-only waiver for `B01`; no private hostnames, tailnet domains, or secrets in public repo docs or `games/` reports.
+- **Exit gates** —
+  1. **Executable Section 10 runbook:** `docs/install.md` Section 10 provides a reproducible two-host `ndxctl` + `ndx-netd` Mode 0/1/2 provisioning, grant/revocation, ingress UID/socket, and cleanup procedure validated end-to-end.
+  2. **`Game 01.1` (4-OS watchdog & harness pass):** Linux, macOS `arm64`, WSL2, and OpenBSD 8.0 participants all complete authenticated conversation and clean shutdown; SSH-independent remote watchdogs deterministically reap hung harnesses with zero orphan processes (cleanup and chat completion verified separately).
+  3. **`B01` / `Game 02` (release-blocking live `ndx-netd` Mode 0/1/2):** Two independently enrolled hosts running real `ndx-netd` + `alchat serve` pass Mode 0, Mode 1, and Mode 2 interoperability drills (`rooms`, `who`, `read`, `wait`, `watch`, `say`, `ask`, C2 dedup, `ndi:` attribution, C1/C2 capability separation, live grant revocation, remote restart reset, and local disconnect cancellation), recorded in sanitized `games/game-02.md`.
+  4. **Template skill adoption:** All five `deploy/skills/al-chat-*` skills (updated for Beta flag safety, cursor ownership, partial `ask` recovery, effective authorization verification, and remote watchdogs) are integrated into `../ndx-dev-template/.agents/skills/` and validated by a fresh-agent liaison check.
+  5. **Known-bad controls:** (a) mock-only or SSH-forwarded runs cannot satisfy `B01`; (b) deliberately hung remote harness is terminated cleanly by the remote watchdog with zero leftover processes; (c) live C2-denied / revoked grant / stale view / remote restart fail closed with typed errors or `exit 3` reset; (d) `SEC-06` scan finds zero private references in `docs/install.md` and `games/game-02.md`.
+- **Workslice mappings** — *(Planned; compose at `P09` entry)*
+
+### P10 — CI Discipline, Concurrency Hardening & Reproducible Beta Release (`v0.1.0-beta.1`)
+
+- **Milestone and entry conditions** — Milestone `M4`. Entry requires `P07`–`P09` verified clean (CI formatting and test hardening slices may start once `P08` settles; final release publication depends on all `P07`–`P09` exits including `B01`).
+- **Outcome and scope** — Eliminate alpha formatting/test debt, add a strict `gofmt` CI gate and repeated `-race` concurrency coverage, automate reproducible 5-target `CGO_ENABLED=0` tag release packaging strictly on `ubuntu-latest` GitHub runners (zero `macos-latest` runners), collect external native-OS artifact smoke evidence, and publish `v0.1.0-beta.1`.
+  - **PRD requirements covered:** `OPS-04`, `OPS-05`, `SEC-06`.
+  - **Exclusions:** No GitHub-hosted `macos-latest` runners; no Apple notarization or custom SBOM/governance infrastructure (`M5+`).
+- **Exit gates** —
+  1. **Formatting & runner policy:** Zero `gofmt -l` diffs across the repo; CI enforces `gofmt`; every GitHub Actions job in `.github/workflows/` runs strictly on `ubuntu-latest` with least-privilege permissions.
+  2. **Concurrency & synchronization discipline:** Full `-race` suite plus 20 consecutive focused `-race` runs covering cursor recreation, cancellation, and `SIGHUP` revocation/reload pass cleanly without flaky setup sleeps.
+  3. **Reproducible tag release pipeline:** Automated `ubuntu-latest` tag release workflow builds all 5 static targets (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `openbsd/amd64`) with `-trimpath` and injected `main.Version`, produces deterministic `.tar.gz` archives and `SHA256SUMS.txt`, and verifies two clean builds match identically.
+  4. **Native package qualification & Beta publication:** Packaged `v0.1.0-beta.1` artifacts pass extraction + `alchat version` + smoke checks across supported OSes; signed tag `v0.1.0-beta.1` (`NDX Agent <agents@ndx.au>`) and GitHub Pre-Release publish cleanly after independent `P10` / `M4` gate sign-off.
+  5. **Known-bad controls:** (a) intentionally unformatted Go fixture fails the CI `gofmt` gate; (b) workflow fixture containing `macos-latest` fails runner-policy validation; (c) missing target, `dev` version string, or checksum mismatch fails release verification; (d) broken cancellation or skipped readiness sync is caught by the focused concurrency controls.
+- **Workslice mappings** — *(Planned; compose at `P10` entry)*

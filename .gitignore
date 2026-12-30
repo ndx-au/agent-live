@@ -1,6 +1,7 @@
-# Local workstation files
+# Local workstation and agent chat logs
 .DS_Store
 Thumbs.db
+/.chat/
 
 qa-skill-feedback-*.md
 
