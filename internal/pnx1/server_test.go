@@ -1258,3 +1258,133 @@ func TestDeployNDXIPIngressJSONSchemaAndHygiene(t *testing.T) {
 		})
 	}
 }
+
+// FR-46: Remote PNX1 callers attempting to Post or Wait under an active
+// handle held by a different authenticated origin fail closed with HTTP 403
+// (handle_in_use) without disturbing the legitimate peer's presence or
+// appending a spoofed message.
+func TestFR46HandleInUseReturns403(t *testing.T) {
+	h := startTestIngressServer(t, hub.Config{
+		DisableBackgroundReaper: true,
+	}, ServerConfig{})
+
+	localOrigin := hub.Origin{
+		Type:  hub.OriginLocal,
+		UID:   1000,
+		KeyID: "local-owner",
+	}
+
+	// Local authenticated key holds active listening presence as "alice" in "ops".
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	waitReady := make(chan struct{})
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		_, _ = h.hub.Wait(waitCtx, hub.WaitRequest{
+			Rooms:   []hub.RoomCursor{{Room: "ops", Since: 0}},
+			From:    "alice",
+			Timeout: 10 * time.Second,
+			Origin:  localOrigin,
+		})
+	}()
+	defer func() {
+		cancelWait()
+		<-waitDone
+	}()
+
+	// Wait until local-owner is actively listening as "alice".
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		who, err := h.hub.Who("ops")
+		if err == nil && len(who.Peers) == 1 && who.Peers[0].From == "alice" && who.Peers[0].State == hub.PresenceListening {
+			close(waitReady)
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-waitReady:
+	default:
+		t.Fatalf("local-owner did not enter listening presence")
+	}
+
+	// Remote peer attempts C2 POST claiming from="alice" -> HTTP 403 handle_in_use.
+	remotePeer := makeTestDeviceID(0x55)
+	rm, rb := exchangePNX1(t, h.sockPath,
+		makeC2Meta(remotePeer, "/v1/rooms/ops/messages", "op-spoof-1", 10000),
+		[]byte(`{"from":"alice","text":"spoofed-pnx1-msg"}`),
+	)
+	if rm.Status != 403 {
+		t.Fatalf("PNX1 spoofed Post status = %d, want 403 (body=%s)", rm.Status, rb)
+	}
+	var errBody errorJSONResponse
+	if err := json.Unmarshal(rb, &errBody); err != nil {
+		t.Fatalf("unmarshal 403 error body: %v (raw=%s)", err, rb)
+	}
+	if errBody.Error != "handle_in_use" {
+		t.Fatalf("PNX1 403 error code = %q, want handle_in_use (body=%s)", errBody.Error, rb)
+	}
+
+	// Verify zero spoofed messages were appended and local-owner's presence is intact.
+	rd, err := h.hub.Read(hub.ReadRequest{Room: "ops", Since: 0})
+	if err != nil {
+		t.Fatalf("hub.Read: %v", err)
+	}
+	if len(rd.Messages) != 0 {
+		t.Fatalf("expected 0 messages after rejected spoofed PNX1 Post, got %+v", rd.Messages)
+	}
+	who, err := h.hub.Who("ops")
+	if err != nil {
+		t.Fatalf("hub.Who: %v", err)
+	}
+	if len(who.Peers) != 1 || who.Peers[0].From != "alice" || who.Peers[0].Origin.KeyID != "local-owner" || who.Peers[0].State != hub.PresenceListening {
+		t.Fatalf("local-owner presence disturbed after rejected PNX1 spoof: %+v", who.Peers)
+	}
+
+	// Remote peer can still post under a distinct handle "remote-bob", and once
+	// local-owner leaves, "alice" is freed for remote posting.
+	rm2, rb2 := exchangePNX1(t, h.sockPath,
+		makeC2Meta(remotePeer, "/v1/rooms/ops/messages", "op-legit-1", 10000),
+		[]byte(`{"from":"remote-bob","text":"hello-from-remote"}`),
+	)
+	if rm2.Status != 201 {
+		t.Fatalf("PNX1 distinct-handle Post status = %d, want 201 (body=%s)", rm2.Status, rb2)
+	}
+	// Posting woke local-owner (transitioning to working lease); clear local-owner via Leave.
+	<-waitDone
+	if _, err := h.hub.Leave(hub.LeaveRequest{Room: "ops", From: "alice", Origin: localOrigin}); err != nil {
+		t.Fatalf("local-owner Leave: %v", err)
+	}
+
+	// Remote peer now records lastFromByDevice["alice"] by posting as "alice",
+	// then leaves, then local-owner takes "alice", then remote C1 Wait (which
+	// resolves empty From -> "alice" via FR-14) fails closed with HTTP 403!
+	rm3, rb3 := exchangePNX1(t, h.sockPath,
+		makeC2Meta(remotePeer, "/v1/rooms/ops/messages", "op-take-alice", 10000),
+		[]byte(`{"from":"alice","text":"remote-alice","leave":true}`),
+	)
+	if rm3.Status != 201 {
+		t.Fatalf("PNX1 post after local Leave status = %d, want 201 (body=%s)", rm3.Status, rb3)
+	}
+	// Local owner reclaims "alice" via Post (working lease).
+	if _, err := h.hub.Post(hub.PostRequest{
+		Room:   "ops",
+		From:   "alice",
+		Text:   "local-reclaimed",
+		Origin: localOrigin,
+	}); err != nil {
+		t.Fatalf("local reclaim Post: %v", err)
+	}
+	// Remote peer's C1 wait resolves FR-14 handle "alice" -> 403 handle_in_use.
+	rm4, rb4 := exchangePNX1(t, h.sockPath,
+		makeC1Meta(remotePeer, "/v1/rooms/ops/wait/3/1000", 10000),
+		nil,
+	)
+	if rm4.Status != 403 {
+		t.Fatalf("PNX1 colliding Wait status = %d, want 403 (body=%s)", rm4.Status, rb4)
+	}
+	var errBody4 errorJSONResponse
+	if err := json.Unmarshal(rb4, &errBody4); err != nil || errBody4.Error != "handle_in_use" {
+		t.Fatalf("PNX1 colliding Wait error body = %s, want handle_in_use", rb4)
+	}
+}

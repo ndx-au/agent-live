@@ -201,6 +201,8 @@ func hubErrToStatus(err error) error {
 	switch {
 	case errors.Is(err, hub.ErrInvalidArgument), errors.Is(err, hub.ErrMessageTooLarge):
 		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, hub.ErrHandleInUse):
+		return status.Error(codes.PermissionDenied, err.Error())
 	case errors.Is(err, hub.ErrResourceExhausted):
 		return status.Error(codes.ResourceExhausted, err.Error())
 	case errors.Is(err, hub.ErrShuttingDown):

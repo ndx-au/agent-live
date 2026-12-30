@@ -81,7 +81,7 @@ Server verification enforces:
 
 ---
 
-## 5. Room ACL Globs (`allowed_rooms`) & `Status` Disclosure Policy
+## 5. Room ACL Globs (`allowed_rooms`), Filtered Room Discovery (`FR-41`) & `Status` Disclosure Policy
 
 Each key in `authorized_keys.json` carries an `allowed_rooms` list of glob patterns (default `["*"]`). Set room restrictions at key creation time:
 
@@ -90,12 +90,14 @@ alchat key gen --name docs-liaison --harness custom --rooms 'docs-*,general'
 ```
 
 - **Room-scoped operations:** `allowed_rooms` governs every room-scoped operation (`say`, `ask`, `wait`, `watch`, `read`, `who`, `leave`, `rooms` filtering, and single-room `clear --room <room>`). Targeting a room outside the key's `allowed_rooms` globs is rejected server-side with `PermissionDenied` (`exit 1`).
+- **ACL-filtered `ListRooms` across all authenticated transports (`FR-41`):** `ListRooms` (`alchat rooms` and HTTP `GET /v1/rooms`) filters returned rooms and per-room activity statistics (`count`, `oldest_seq`, `latest_seq`, `peer_count`, `idle_ms`, `buffered_bytes`) against the caller's effective `allowed_rooms` ACL across local `AF_UNIX` gRPC, opt-in loopback TCP gRPC, opt-in HTTP `GET /v1/rooms` (loopback TCP and UDS), and daemon-proxied `--peer` `ListRooms`. Restricted keys (for example `allowed_rooms: ["sandbox-*"]`) see only permitted rooms and learn zero forbidden room names or statistics.
+- **Direct-broker (`--direct-broker`) trust boundary:** `--direct-broker` is a secondary daemonless escape hatch that talks directly to the `ndx-netd` `/broker/v1/*` socket. Because it bypasses the local `alchat` daemon entirely, local `authorized_keys.json` room ACLs (including `ListRooms` filtering and live `SIGHUP` revocation) do **not** apply to `--direct-broker` calls; authorization relies instead on OS permissions to the `ndx-netd` broker socket plus remote `ndx-ip` `ServiceGrant` (C1/C2 capability grants) and `--allow-peer` enforcement on the remote daemon.
 - **Global `clear --all`:** Requires an explicit literal `"*"` entry in `allowed_rooms` (`AllowsAllRooms`). Scoped globs or character classes (such as `proj-*` or `[0az_*]*`) do **not** authorize `clear --all`.
 - **`alchat status` metadata disclosure policy:** Authenticated `alchat status` returns daemon-wide operational metadata (version, `epoch_id`, auth mode, active endpoints, aggregate room/message/byte/waiter/peer/eviction/dedup counts, uptime, heap allocation, and loaded registry metadata `registry_generation`, `registry_hash`, `registry_loaded_at`). It discloses **zero room names, handles, message bodies, private keys, or passphrases** (`SEC-05`).
 
 ---
 
-## 6. Live Key Revocation (`SIGHUP`) & Server-Authoritative Registry Truth (`FR-39`)
+## 6. Live Key Revocation (`SIGHUP`), Active Subscription Enforcement (`FR-40`) & Server-Authoritative Registry Truth (`FR-39`)
 
 The daemon tracks its currently active `authorized_keys.json` policy via three additive fields on `StatusResponse` (`alchat status`):
 
@@ -106,8 +108,9 @@ The daemon tracks its currently active `authorized_keys.json` policy via three a
 Revoking a key marks `revoked: true` in `authorized_keys.json`. Signaling `SIGHUP` to `alchat serve` (via `alchat key revoke --name <id> --reload-pid <pid>` or `systemctl reload` / `rcctl reload` / `launchctl kill SIGHUP`) atomically swaps the in-memory verifier table without restarting the daemon or dropping active rooms:
 
 - Subsequent requests signed by the revoked key fail immediately with `Unauthenticated` (`exit 1`).
+- **Live active subscription & presence termination (`FR-40`):** Every successful `SIGHUP` reload immediately notifies active authenticated subscriptions across local `AF_UNIX` gRPC `Wait`/`Watch`, loopback TCP gRPC `Wait`/`Watch`, HTTP `/v1/rooms/{room}/wait` and SSE `/v1/rooms/{room}/stream` (TCP and UDS), and daemon-proxied `--peer` `Wait`/`Watch`. Any active subscription whose key was revoked or removed terminates promptly (`<= 2s` locally) with `Unauthenticated` / HTTP `401` / SSE `error` event + stream close; any subscription whose `allowed_rooms` ACL was narrowed so at least one subscribed room is no longer permitted terminates promptly (`<= 2s` locally) with `PermissionDenied` / HTTP `403` / SSE `error` event + stream close. Terminated subscriptions immediately clear their `listening` presence in the Hub (no `working` lease) and immediately abort in-flight remote `--peer` broker poll loops, while unaffected active subscribers remain connected uninterrupted and historical messages retain their immutable `origin.key_id`.
 - Pass `--wait-applied` alongside `--reload-pid <pid>` and an active admin `--key <admin>` (`alchat key revoke --name <target> --reload-pid <pid> --wait-applied --key <admin>`) to poll authenticated local `Status` until the daemon confirms `registry_hash == expected_registry_hash` with monotonic `registry_generation`. Output reports disk update (`disk_updated`), reload signaling (`reload_signaled`), and verified application (`applied`) separately.
-- **Malformed reload retention:** If `authorized_keys.json` is malformed, symlinked, or has insecure permissions during a `SIGHUP` reload, `alchat serve` logs the error and retains the previous valid key table with `(registry_generation, registry_hash, registry_loaded_at)` unchanged; `alchat key revoke --wait-applied` reports `applied: false` and exits `1`.
+- **Malformed reload retention:** If `authorized_keys.json` is malformed, symlinked, or has insecure permissions during a `SIGHUP` reload, `alchat serve` logs the error and retains the previous valid key table with `(registry_generation, registry_hash, registry_loaded_at)` unchanged (leaving existing active subscriptions undisturbed); `alchat key revoke --wait-applied` reports `applied: false` and exits `1`.
 - **Self-revocation verification limit:** Revoking the same key passed in `--key` causes the daemon to reject subsequent `Status` probes with `Unauthenticated` once the reload applies; `key revoke --wait-applied` reports `disk_updated: true`, `reload_signaled: true`, and `applied: false` with a clear diagnostic and exits `1` so the operator can verify using another active key via `alchat status`.
 
 ---
@@ -144,6 +147,7 @@ When rendering human-readable output (`--human` or interactive TTY), the CLI esc
 - **Kernel peer credentials:** Verified on every connection (`SO_PEERCRED` on Linux/OpenBSD, `LOCAL_PEERCRED` + `LOCAL_PEERPID` on macOS) against `--allow-uid` / `--allow-gid` policies.
 - **Safe lifecycle:** Advisory directory `flock`, connect-probe stale socket recovery (`ECONNREFUSED`), and inode-verified socket `unlink` on shutdown (externally managed `LISTEN_FDS` / `launchd` sockets are never unlinked).
 - **WSL2 DrvFs refusal:** Socket paths under `/mnt/*` are refused fail-closed on WSL2.
+- **Loopback HTTP browser / DNS-rebinding guard (`--http-listen`):** On opt-in loopback TCP HTTP listeners (`--http-listen`), the server rejects requests whose `Host` header is missing or not a valid loopback authority (`127.0.0.0/8[:port]`, `[::1][:port]`, or case-insensitive `localhost[:port]` with strict port validation) and rejects requests carrying any HTTP `Origin` header with HTTP `403 Forbidden` (emitting zero permissive CORS headers) alongside default-ON Ed25519 authentication. Hardened `AF_UNIX` HTTP sockets (`--http-socket`) preserve normal UDS callers.
 - **OS service hardening:** Hardened `systemd` units (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, empty capability set) and OpenBSD post-bind `unveil(2)` + `pledge(2)` explicitly denying `<config-dir>/keys` to the daemon. See [Installation & Service Packaging](install.md).
 
 ---

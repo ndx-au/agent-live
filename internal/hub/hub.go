@@ -1239,12 +1239,19 @@ func (h *Hub) Watch(ctx context.Context, req WatchRequest, emit func(WatchEvent)
 		return err
 	}
 
+	notifyReady := func() {
+		if req.OnReady != nil {
+			req.OnReady()
+		}
+	}
+
 	h.mu.Lock()
 	now := h.cfg.Clock.Now()
 
 	if h.shuttingDown {
 		epochID := h.epochID
 		h.mu.Unlock()
+		notifyReady()
 		return emit(WatchEvent{
 			Status:  StatusShuttingDown,
 			EpochID: epochID,
@@ -1281,6 +1288,7 @@ func (h *Hub) Watch(ctx context.Context, req WatchRequest, emit func(WatchEvent)
 		epochID := h.epochID
 		cursors, _ := h.buildResetCursorsLocked(roomNames, curSince, true, now)
 		h.mu.Unlock()
+		notifyReady()
 		cs := cursors[roomNames[0]]
 		return emit(WatchEvent{
 			Status:      StatusReset,
@@ -1292,6 +1300,7 @@ func (h *Hub) Watch(ctx context.Context, req WatchRequest, emit func(WatchEvent)
 	if cursors, anyReset := h.buildResetCursorsLocked(roomNames, curSince, false, now); anyReset {
 		epochID := h.epochID
 		h.mu.Unlock()
+		notifyReady()
 		var resetCursor RoomCursorState
 		for _, name := range roomNames {
 			if cursors[name].CursorReset {
@@ -1343,6 +1352,7 @@ func (h *Hub) Watch(ctx context.Context, req WatchRequest, emit func(WatchEvent)
 		h.mu.Unlock()
 	}
 	defer cleanup()
+	notifyReady()
 
 	drainAndEmit := func() (done bool, err error) {
 		for {

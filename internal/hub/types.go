@@ -367,6 +367,13 @@ type WatchRequest struct {
 	IncludeBroadcast bool
 	Note             string
 	Origin           Origin
+	// OnReady, if non-nil, is invoked once synchronous setup validation,
+	// active-handle ownership checks, and waiter/presence registration have
+	// succeeded (or immediately before emitting a terminal StatusReset or
+	// StatusShuttingDown event). Transports such as HTTP SSE use it to delay
+	// committing 200 streaming headers until pre-stream errors (for example
+	// ErrHandleInUse -> 403 or ErrResourceExhausted -> 429) are ruled out.
+	OnReady func()
 }
 
 // WatchEvent is emitted by Hub.Watch for each matching message or control transition.

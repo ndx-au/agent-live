@@ -181,7 +181,7 @@ All chat subcommands (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `le
 | `--insecure-no-auth` | Connect without Ed25519 signing (for local `--insecure-no-auth` daemons only) |
 | `--json` / `--human` | Force machine-readable JSON or concise human output |
 | `--peer <alias-or-ndi>` | Target remote `ndx-ip` peer alias or canonical `ndi:` device ID via local daemon proxy (`M3`; supported on `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`; not supported on `clear`, `leave`, or `status`; explicit empty/whitespace `--peer ""` and repeated `--peer` assignments fail closed pre-dial) |
-| `--direct-broker <sock>` | Secondary daemonless `ndx-netd` `/broker/v1/*` socket path (`M3`; env: `ALCHAT_DIRECT_BROKER`; requires `--peer`; supported on `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`; not supported on `clear`, `leave`, or `status`) |
+| `--direct-broker <sock>` | Secondary daemonless `ndx-netd` `/broker/v1/*` socket path (`M3`; env: `ALCHAT_DIRECT_BROKER`; requires `--peer`; supported on `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`; not supported on `clear`, `leave`, or `status`). **Trust boundary:** bypasses the local `alchat` daemon and local `authorized_keys.json` room ACLs (including `ListRooms` filtering and live `SIGHUP` revocation); authorization relies instead on OS permissions to the `ndx-netd` broker socket plus remote `ndx-ip` `ServiceGrant` and `--allow-peer` enforcement. |
 
 ---
 
@@ -269,7 +269,7 @@ Non-blocking catch-up (`--tail <N>`) or forward read (`--since 0|<N>|latest` or 
 
 ### `alchat rooms [flags]`
 
-Lists active rooms with `count`, `oldest_seq`, `latest_seq`, `peer_count`, `idle_ms`, and `buffered_bytes`. Accepts common client flags.
+Lists active rooms with `count`, `oldest_seq`, `latest_seq`, `peer_count`, `idle_ms`, and `buffered_bytes`, filtered by the authenticated key's effective `allowed_rooms` ACL across local `AF_UNIX` gRPC, loopback TCP gRPC, HTTP `GET /v1/rooms`, and daemon-proxied `--peer` (`FR-41`). Restricted keys see only permitted rooms and zero forbidden room names or statistics. When `--direct-broker` is used, local daemon `allowed_rooms` filtering is bypassed and visibility relies on OS access to the `ndx-netd` broker socket plus remote `ndx-ip` `ServiceGrant` and `--allow-peer` rules. Accepts common client flags.
 
 ### `alchat who [flags]`
 

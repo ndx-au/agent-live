@@ -91,6 +91,8 @@ func mapHubError(err error) (statusCode int, code, message string) {
 		return http.StatusRequestEntityTooLarge, "payload_too_large", "message exceeds max_msg_bytes"
 	case errors.Is(err, hub.ErrInvalidArgument):
 		return http.StatusBadRequest, "invalid_argument", err.Error()
+	case errors.Is(err, hub.ErrHandleInUse):
+		return http.StatusForbidden, "handle_in_use", err.Error()
 	case errors.Is(err, hub.ErrResourceExhausted):
 		return http.StatusTooManyRequests, "resource_exhausted", err.Error()
 	case errors.Is(err, hub.ErrShuttingDown):

@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ndx-au/agent-live/internal/auth"
@@ -143,6 +145,24 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		)
 		writeError(w, statusCode, code, msg)
 		return
+	}
+
+	// Defense-in-depth browser / DNS-rebinding guard on loopback TCP
+	// (--http-listen) listeners only; AF_UNIX (--http-socket) preserves normal
+	// UDS callers. Checked before route dispatch so /v1/health, /v1/metrics,
+	// OPTIONS preflights, and all /v1/rooms* endpoints are protected uniformly.
+	if peer.originType == hub.OriginLoopback {
+		if code, msg, ok := validateLoopbackBrowserGuard(r); !ok {
+			s.logger.Warn("http request rejected: loopback browser guard",
+				"method", r.Method,
+				"transport", string(peer.originType),
+				"reason", code,
+				"status_code", http.StatusForbidden,
+				"duration_ms", time.Since(start).Milliseconds(),
+			)
+			writeError(w, http.StatusForbidden, code, msg)
+			return
+		}
 	}
 
 	route := matchRoute(r)
@@ -382,8 +402,94 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	s.cfg.MetricsHandler.ServeHTTP(w, r)
 }
 
+func (s *Server) watchSubscriptionAuth(parent context.Context, keyID string, rooms []string) (subCtx context.Context, stop func(), authErr func() error) {
+	if !s.AuthRequired() || s.verifier == nil {
+		return parent, func() {}, func() error { return nil }
+	}
+	if keyID == "" {
+		ctx, cancel := context.WithCancel(parent)
+		cancel()
+		err := fmt.Errorf("%w: missing authenticated principal", auth.ErrUnauthenticated)
+		return ctx, func() {}, func() error { return err }
+	}
+
+	roomScope := append([]string(nil), rooms...)
+	reloadCh := s.verifier.ReloadChan()
+	if err := s.verifier.CheckKeyRooms(keyID, roomScope); err != nil {
+		ctx, cancel := context.WithCancel(parent)
+		cancel()
+		return ctx, func() {}, func() error { return err }
+	}
+
+	ctx, cancel := context.WithCancel(parent)
+	var revokedErr atomic.Pointer[error]
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		ch := reloadCh
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ch:
+				ch = s.verifier.ReloadChan()
+				if err := s.verifier.CheckKeyRooms(keyID, roomScope); err != nil {
+					e := err
+					revokedErr.CompareAndSwap(nil, &e)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	stop = func() {
+		cancel()
+		<-done
+	}
+	authErr = func() error {
+		if ep := revokedErr.Load(); ep != nil {
+			return *ep
+		}
+		return nil
+	}
+	return ctx, stop, authErr
+}
+
 func (s *Server) handleListRooms(w http.ResponseWriter, r *http.Request, route matchedRoute, peer connPeer, keyID string, start time.Time) {
 	resp := s.hub.ListRooms()
+	if s.AuthRequired() {
+		if s.verifier == nil || keyID == "" {
+			s.logAuthRejection(route, r.Method, "", peer, keyID, http.StatusUnauthorized, "unauthenticated", start)
+			writeError(w, http.StatusUnauthorized, "unauthenticated", "valid Ed25519 request authentication required")
+			return
+		}
+		if err := s.verifier.CheckKeyRooms(keyID, nil); err != nil {
+			statusCode, code, msg := mapAuthError(err)
+			s.logAuthRejection(route, r.Method, "", peer, keyID, statusCode, code, start)
+			writeError(w, statusCode, code, msg)
+			return
+		}
+		names := make([]string, len(resp.Rooms))
+		for i, rm := range resp.Rooms {
+			names[i] = rm.Room
+		}
+		allowed := s.verifier.FilterPermittedRooms(keyID, names)
+		filtered := make([]hub.RoomSummary, 0, len(allowed))
+		if len(allowed) > 0 {
+			allowedSet := make(map[string]struct{}, len(allowed))
+			for _, name := range allowed {
+				allowedSet[name] = struct{}{}
+			}
+			for _, rm := range resp.Rooms {
+				if _, ok := allowedSet[rm.Room]; ok {
+					filtered = append(filtered, rm)
+				}
+			}
+		}
+		resp.Rooms = filtered
+	}
 	s.logRequest(route, r.Method, "", peer, keyID, http.StatusOK, "", start, "rooms", len(resp.Rooms))
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -545,13 +651,15 @@ func (s *Server) handleWait(w http.ResponseWriter, r *http.Request, origin hub.O
 		return
 	}
 
-	resp, err := s.hub.Wait(r.Context(), hub.WaitRequest{
+	from := strings.TrimSpace(q.Get("from"))
+	subCtx, stopAuth, authErr := s.watchSubscriptionAuth(r.Context(), keyID, []string{route.room})
+	resp, err := s.hub.Wait(subCtx, hub.WaitRequest{
 		Rooms: []hub.RoomCursor{{
 			Room:       route.room,
 			Since:      since,
 			FromLatest: fromLatest,
 		}},
-		From:             strings.TrimSpace(q.Get("from")),
+		From:             from,
 		ExpectedEpoch:    strings.TrimSpace(q.Get("expected_epoch")),
 		Timeout:          timeout,
 		Limit:            limit,
@@ -561,6 +669,20 @@ func (s *Server) handleWait(w http.ResponseWriter, r *http.Request, origin hub.O
 		Note:             q.Get("note"),
 		Origin:           origin,
 	})
+	stopAuth()
+	if revErr := authErr(); revErr != nil {
+		if err == nil && from != "" {
+			_, _ = s.hub.Leave(hub.LeaveRequest{
+				Room:   route.room,
+				From:   from,
+				Origin: origin,
+			})
+		}
+		statusCode, code, msg := mapAuthError(revErr)
+		s.logAuthRejection(route, r.Method, route.room, peer, keyID, statusCode, code, start)
+		writeError(w, statusCode, code, msg)
+		return
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || r.Context().Err() != nil {
 			s.logRequest(route, r.Method, route.room, peer, keyID, 499, "client_disconnected", start)
@@ -676,22 +798,31 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, origin hub
 		Origin:           origin,
 	}
 
-	// Write SSE headers and flush immediately so clients see 200 text/event-stream
-	// even when the room is currently quiet.
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	authCtx, stopAuth, authErr := s.watchSubscriptionAuth(r.Context(), keyID, []string{route.room})
+	defer stopAuth()
+	if revErr := authErr(); revErr != nil {
+		statusCode, code, msg := mapAuthError(revErr)
+		s.logAuthRejection(route, r.Method, route.room, peer, keyID, statusCode, code, start)
+		writeError(w, statusCode, code, msg)
+		return
+	}
 
-	watchCtx, cancelWatch := context.WithCancel(r.Context())
+	watchCtx, cancelWatch := context.WithCancel(authCtx)
 	defer cancelWatch()
+
+	readyCh := make(chan struct{})
+	var readyOnce sync.Once
+	watchReq.OnReady = func() {
+		readyOnce.Do(func() { close(readyCh) })
+	}
 
 	evCh := make(chan hub.WatchEvent)
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- s.hub.Watch(watchCtx, watchReq, func(ev hub.WatchEvent) error {
+			if revErr := authErr(); revErr != nil {
+				return revErr
+			}
 			select {
 			case evCh <- ev:
 				return nil
@@ -701,6 +832,47 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, origin hub
 		})
 		close(evCh)
 	}()
+
+	// Wait until Hub.Watch has validated active-handle ownership (FR-46) and
+	// registered listening presence before writing 200 text/event-stream so
+	// pre-stream rejections (e.g. ErrHandleInUse -> 403, max_peers -> 429)
+	// return clean JSON HTTP error statuses.
+	select {
+	case <-readyCh:
+	case watchErr := <-errCh:
+		stopAuth()
+		if revErr := authErr(); revErr != nil {
+			statusCode, code, msg := mapAuthError(revErr)
+			s.logAuthRejection(route, r.Method, route.room, peer, keyID, statusCode, code, start)
+			writeError(w, statusCode, code, msg)
+			return
+		}
+		if watchErr != nil {
+			if errors.Is(watchErr, context.Canceled) || errors.Is(watchErr, context.DeadlineExceeded) || r.Context().Err() != nil {
+				s.logRequest(route, r.Method, route.room, peer, keyID, 499, "client_disconnected", start)
+				return
+			}
+			statusCode, code, msg := mapHubError(watchErr)
+			s.logRequest(route, r.Method, route.room, peer, keyID, statusCode, code, start)
+			writeError(w, statusCode, code, msg)
+			return
+		}
+		return
+	case <-r.Context().Done():
+		cancelWatch()
+		<-errCh
+		s.logRequest(route, r.Method, route.room, peer, keyID, 499, "client_disconnected", start)
+		return
+	}
+
+	// Write SSE headers and flush immediately so clients see 200 text/event-stream
+	// even when the room is currently quiet.
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
 
 	ticker := time.NewTicker(s.cfg.KeepaliveInterval)
 	defer ticker.Stop()
@@ -730,13 +902,37 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, origin hub
 		case ev, open := <-evCh:
 			if !open {
 				watchErr := <-errCh
-				if watchErr != nil && !errors.Is(watchErr, context.Canceled) && !errors.Is(watchErr, context.DeadlineExceeded) {
+				stopAuth()
+				if revErr := authErr(); revErr != nil {
+					statusCode, code, msg := mapAuthError(revErr)
+					s.logAuthRejection(route, r.Method, route.room, peer, keyID, statusCode, code, start)
+					_ = writeSSEEvent(w, flusher, "", SSEEventError, ErrorResponse{
+						Error: ErrorDetail{Code: code, Message: msg},
+					})
+					endReason = code
+				} else if watchErr != nil && !errors.Is(watchErr, context.Canceled) && !errors.Is(watchErr, context.DeadlineExceeded) {
 					_, code, msg := mapHubError(watchErr)
 					_ = writeSSEEvent(w, flusher, "", SSEEventError, ErrorResponse{
 						Error: ErrorDetail{Code: code, Message: msg},
 					})
 					endReason = code
 				}
+				s.logRequest(route, r.Method, route.room, peer, keyID, http.StatusOK, endReason, start, "events", sentEvents)
+				return
+			}
+
+			if revErr := authErr(); revErr != nil {
+				cancelWatch()
+				for range evCh {
+				}
+				<-errCh
+				stopAuth()
+				statusCode, code, msg := mapAuthError(revErr)
+				s.logAuthRejection(route, r.Method, route.room, peer, keyID, statusCode, code, start)
+				_ = writeSSEEvent(w, flusher, "", SSEEventError, ErrorResponse{
+					Error: ErrorDetail{Code: code, Message: msg},
+				})
+				endReason = code
 				s.logRequest(route, r.Method, route.room, peer, keyID, http.StatusOK, endReason, start, "events", sentEvents)
 				return
 			}

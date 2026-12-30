@@ -185,6 +185,8 @@ func mapUpstreamHTTPErrToGRPC(httpStatus int, body []byte) error {
 	switch httpStatus {
 	case http.StatusBadRequest, http.StatusUnsupportedMediaType:
 		return status.Error(codes.InvalidArgument, msg)
+	case http.StatusForbidden:
+		return status.Error(codes.PermissionDenied, msg)
 	case http.StatusNotFound:
 		return status.Error(codes.NotFound, msg)
 	case http.StatusMethodNotAllowed:

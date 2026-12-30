@@ -158,18 +158,27 @@ func (c *chatService) Tail(ctx context.Context, req *agentlivev1.TailRequest) (*
 }
 
 func (c *chatService) Wait(ctx context.Context, req *agentlivev1.WaitRequest) (*agentlivev1.WaitResponse, error) {
+	rooms := extractCursorRooms(req.GetRooms())
 	if strings.TrimSpace(req.GetPeer()) != "" {
 		proxy, err := c.requireBrokerProxy()
 		if err != nil {
 			return nil, err
 		}
-		return proxy.Wait(ctx, req)
+		subCtx, stopAuth, authErr := c.server.watchSubscriptionAuth(ctx, rooms)
+		resp, err := proxy.Wait(subCtx, req)
+		stopAuth()
+		if revErr := authErr(); revErr != nil {
+			c.server.logSubscriptionRevoked(ctx, "/agentlive.v1.ChatService/Wait", rooms, revErr)
+			return nil, authErrToStatus(revErr)
+		}
+		return resp, err
 	}
 	origin, err := c.originFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.server.hub.Wait(ctx, hub.WaitRequest{
+	subCtx, stopAuth, authErr := c.server.watchSubscriptionAuth(ctx, rooms)
+	resp, err := c.server.hub.Wait(subCtx, hub.WaitRequest{
 		Rooms:            protoCursorsToHub(req.GetRooms()),
 		From:             req.GetFrom(),
 		ExpectedEpoch:    req.GetExpectedEpoch(),
@@ -181,6 +190,20 @@ func (c *chatService) Wait(ctx context.Context, req *agentlivev1.WaitRequest) (*
 		Note:             req.GetNote(),
 		Origin:           origin,
 	})
+	stopAuth()
+	if revErr := authErr(); revErr != nil {
+		if err == nil && req.GetFrom() != "" {
+			for _, room := range rooms {
+				_, _ = c.server.hub.Leave(hub.LeaveRequest{
+					Room:   room,
+					From:   req.GetFrom(),
+					Origin: origin,
+				})
+			}
+		}
+		c.server.logSubscriptionRevoked(ctx, "/agentlive.v1.ChatService/Wait", rooms, revErr)
+		return nil, authErrToStatus(revErr)
+	}
 	if err != nil {
 		return nil, hubErrToStatus(err)
 	}
@@ -205,19 +228,33 @@ func (c *chatService) Wait(ctx context.Context, req *agentlivev1.WaitRequest) (*
 }
 
 func (c *chatService) Watch(req *agentlivev1.WatchRequest, stream grpc.ServerStreamingServer[agentlivev1.WatchEvent]) error {
+	ctx := stream.Context()
+	rooms := extractCursorRooms(req.GetRooms())
 	if strings.TrimSpace(req.GetPeer()) != "" {
 		proxy, err := c.requireBrokerProxy()
 		if err != nil {
 			return err
 		}
-		return proxy.Watch(stream.Context(), req, stream.Send)
+		subCtx, stopAuth, authErr := c.server.watchSubscriptionAuth(ctx, rooms)
+		err = proxy.Watch(subCtx, req, func(ev *agentlivev1.WatchEvent) error {
+			if revErr := authErr(); revErr != nil {
+				return revErr
+			}
+			return stream.Send(ev)
+		})
+		stopAuth()
+		if revErr := authErr(); revErr != nil {
+			c.server.logSubscriptionRevoked(ctx, "/agentlive.v1.ChatService/Watch", rooms, revErr)
+			return authErrToStatus(revErr)
+		}
+		return err
 	}
-	ctx := stream.Context()
 	origin, err := c.originFromContext(ctx)
 	if err != nil {
 		return err
 	}
-	err = c.server.hub.Watch(ctx, hub.WatchRequest{
+	subCtx, stopAuth, authErr := c.server.watchSubscriptionAuth(ctx, rooms)
+	err = c.server.hub.Watch(subCtx, hub.WatchRequest{
 		Rooms:            protoCursorsToHub(req.GetRooms()),
 		From:             req.GetFrom(),
 		ExpectedEpoch:    req.GetExpectedEpoch(),
@@ -227,8 +264,16 @@ func (c *chatService) Watch(req *agentlivev1.WatchRequest, stream grpc.ServerStr
 		Note:             req.GetNote(),
 		Origin:           origin,
 	}, func(ev hub.WatchEvent) error {
+		if revErr := authErr(); revErr != nil {
+			return revErr
+		}
 		return stream.Send(hubWatchEventToProto(ev))
 	})
+	stopAuth()
+	if revErr := authErr(); revErr != nil {
+		c.server.logSubscriptionRevoked(ctx, "/agentlive.v1.ChatService/Watch", rooms, revErr)
+		return authErrToStatus(revErr)
+	}
 	return hubErrToStatus(err)
 }
 
@@ -238,7 +283,16 @@ func (c *chatService) ListRooms(ctx context.Context, req *agentlivev1.ListRoomsR
 		if err != nil {
 			return nil, err
 		}
-		return proxy.ListRooms(ctx, req)
+		resp, err := proxy.ListRooms(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		filtered, err := c.server.filterProtoRoomSummaries(ctx, resp.GetRooms())
+		if err != nil {
+			return nil, err
+		}
+		resp.Rooms = filtered
+		return resp, nil
 	}
 	resp := c.server.hub.ListRooms()
 	rooms := make([]*agentlivev1.RoomSummary, len(resp.Rooms))
@@ -253,9 +307,13 @@ func (c *chatService) ListRooms(ctx context.Context, req *agentlivev1.ListRoomsR
 			BufferedBytes: uint64(r.BufferedBytes),
 		}
 	}
+	filtered, err := c.server.filterProtoRoomSummaries(ctx, rooms)
+	if err != nil {
+		return nil, err
+	}
 	return &agentlivev1.ListRoomsResponse{
 		EpochId: resp.EpochID,
-		Rooms:   rooms,
+		Rooms:   filtered,
 	}, nil
 }
 

@@ -387,9 +387,12 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 				)
 				continue
 			}
+			st := verifier.RegistryState()
 			logger.Info("reloaded authorized_keys.json",
 				"config_dir", cfg.ConfigDir,
 				"active_keys", verifier.ActiveKeyCount(),
+				"registry_generation", st.Generation,
+				"registry_hash", st.Hash,
 				"transports", len(servers),
 			)
 

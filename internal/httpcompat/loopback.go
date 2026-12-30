@@ -195,3 +195,114 @@ func isLoopbackRemoteAddr(remoteAddr string) bool {
 	}
 	return isStrictLoopbackIP(ip)
 }
+
+// validateLoopbackBrowserGuard enforces defense-in-depth browser and
+// DNS-rebinding protections on loopback TCP (--http-listen) requests while
+// leaving AF_UNIX (--http-socket) callers untouched (ADR 0002 / SEC-01):
+//  1. Reject any request carrying an HTTP Origin header with 403 Forbidden
+//     (and never emit permissive CORS headers).
+//  2. Reject any request whose Host authority is missing, duplicated,
+//     conflicting, or not a valid loopback authority (127.0.0.0/8[:port],
+//     [::1][:port], or case-insensitive localhost[:port] with strict port
+//     1..65535 validation) with 403 Forbidden.
+func validateLoopbackBrowserGuard(r *http.Request) (code, msg string, ok bool) {
+	for k, vals := range r.Header {
+		if strings.EqualFold(k, "Origin") && len(vals) > 0 {
+			return "browser_origin_rejected", "browser Origin header rejected on loopback HTTP listener", false
+		}
+	}
+
+	var hostHdrs []string
+	for k, vals := range r.Header {
+		if strings.EqualFold(k, "Host") {
+			hostHdrs = append(hostHdrs, vals...)
+		}
+	}
+	if len(hostHdrs) > 1 || (len(hostHdrs) == 1 && r.Host != "" && hostHdrs[0] != r.Host) {
+		return "invalid_host", "duplicate or conflicting Host header rejected", false
+	}
+	host := r.Host
+	if host == "" && len(hostHdrs) == 1 {
+		host = hostHdrs[0]
+	}
+	if !isValidLoopbackHost(host) {
+		return "invalid_host", "missing or non-loopback Host header rejected", false
+	}
+	return "", "", true
+}
+
+// isValidLoopbackHost validates that host is strictly one of:
+//   - IPv4 loopback literal (127.x.x.x[:port], strict dotted quad)
+//   - Bracketed pure IPv6 loopback literal ([::1][:port], no zone/v4-in-v6)
+//   - Case-insensitive "localhost"[:port] (rejecting evil.localhost, etc.)
+//
+// When a port is present, it must be a canonical decimal TCP port 1..65535.
+func isValidLoopbackHost(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' {
+			return false
+		}
+	}
+
+	if raw[0] == '[' {
+		closeIdx := strings.IndexByte(raw, ']')
+		if closeIdx <= 1 {
+			return false
+		}
+		ipLit := raw[1:closeIdx]
+		rest := raw[closeIdx+1:]
+		if rest != "" {
+			if rest[0] != ':' || !isValidTCPPort(rest[1:]) {
+				return false
+			}
+		}
+		ip, err := netip.ParseAddr(ipLit)
+		if err != nil {
+			return false
+		}
+		return ip.Is6() && isStrictLoopbackIP(ip)
+	}
+
+	if strings.ContainsAny(raw, "[]") {
+		return false
+	}
+
+	host := raw
+	if colonIdx := strings.IndexByte(raw, ':'); colonIdx >= 0 {
+		// Unbracketed Host must have at most one ':' (reject bare "::1").
+		if strings.IndexByte(raw[colonIdx+1:], ':') >= 0 {
+			return false
+		}
+		portStr := raw[colonIdx+1:]
+		if !isValidTCPPort(portStr) {
+			return false
+		}
+		host = raw[:colonIdx]
+	}
+
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return ip.Is4() && isStrictLoopbackIP(ip)
+}
+
+func isValidTCPPort(portStr string) bool {
+	if len(portStr) == 0 || len(portStr) > 5 || portStr[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port >= 1 && port <= 65535
+}

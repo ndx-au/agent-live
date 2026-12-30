@@ -628,6 +628,9 @@ func (s *Server) mapHubError(meta RequestMeta, room string, err error) (Response
 	case errors.Is(err, hub.ErrInvalidArgument):
 		rm, rb := s.buildErrorResponse(meta, 400, "invalid_argument", err.Error())
 		return rm, rb, dispatchLogInfo{room: room, errorCode: "invalid_argument"}, false
+	case errors.Is(err, hub.ErrHandleInUse):
+		rm, rb := s.buildErrorResponse(meta, 403, "handle_in_use", err.Error())
+		return rm, rb, dispatchLogInfo{room: room, errorCode: "handle_in_use"}, false
 	case errors.Is(err, hub.ErrMessageTooLarge):
 		rm, rb := s.buildErrorResponse(meta, 413, "message_too_large", err.Error())
 		return rm, rb, dispatchLogInfo{room: room, errorCode: "message_too_large"}, false
