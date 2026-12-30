@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS launchd LaunchAgent for agent-live (alchat).
+  Install to ~/Library/LaunchAgents/io.ndx.alchat.plist.
+
+  Socket path policy (PRD Section 7):
+    macOS sockaddr_un.sun_path is limited to 104 bytes (including NUL).
+    When no explicit socket flag is passed below, alchat serve automatically
+    binds the short per-user path /tmp/alchat-<uid>/live.sock (mode 0700 dir /
+    0600 socket), avoiding deep /var/folders/.../$TMPDIR paths while matching
+    the alchat CLI default without hardcoding a UID. To pin an explicit path
+    instead, append the socket flag and a short path (< 104 bytes) such as
+    /tmp/alchat-501/live.sock to ProgramArguments.
+
+  Load and manage:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.ndx.alchat.plist
+    launchctl kickstart -k gui/$(id -u)/io.ndx.alchat
+    launchctl kill SIGHUP gui/$(id -u)/io.ndx.alchat
+    launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/io.ndx.alchat.plist
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.ndx.alchat</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/alchat</string>
+		<string>serve</string>
+		<string>--log-format</string>
+		<string>json</string>
+	</array>
+
+	<key>RunAtLoad</key>
+	<true/>
+
+	<key>KeepAlive</key>
+	<true/>
+
+	<key>ProcessType</key>
+	<string>Background</string>
+
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+
+	<!--
+	  Optional: override the config directory (~/.config/alchat by default).
+	  launchd does not expand "~"; supply an absolute path if overriding.
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>ALCHAT_CONFIG_DIR</key>
+		<string>/Users/YOUR_USER/.config/alchat</string>
+	</dict>
+	-->
+
+	<!--
+	  Optional: redirect daemon structured logs to your user Logs directory
+	  (never write logs to a fixed path inside shared /tmp).
+	<key>StandardOutPath</key>
+	<string>/Users/YOUR_USER/Library/Logs/alchat.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/YOUR_USER/Library/Logs/alchat.err.log</string>
+	-->
+
+	<!--
+	  Optional launchd socket activation reference (for wrapper shims that call
+	  launch_activate_socket(3) and exec alchat serve with LISTEN_FDS=1 or
+	  ALCHAT_LAUNCHD_FD; pure-Go CGO_ENABLED=0 builds do not link libSystem's
+	  C launch_activate_socket directly):
+	<key>Sockets</key>
+	<dict>
+		<key>Listeners</key>
+		<dict>
+			<key>SockPathName</key>
+			<string>/tmp/alchat-501/live.sock</string>
+			<key>SockPathMode</key>
+			<integer>384</integer>
+		</dict>
+	</dict>
+	-->
+</dict>
+</plist>

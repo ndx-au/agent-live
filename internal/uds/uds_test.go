@@ -154,6 +154,63 @@ func TestValidateSocketPathAndSunPathLimits(t *testing.T) {
 		if err != nil || p != "/tmp/alchat-42/live.sock" {
 			t.Fatalf("overlong fallback got (%q, %v), want /tmp/alchat-42/live.sock", p, err)
 		}
+
+		// Relative XDG_RUNTIME_DIR and macOS /var/folders/* are ignored cleanly.
+		for _, ignored := range []string{"mnt/c/run", "./relative", "/var/folders/ab/cdef1234/T"} {
+			p, err = DefaultSocketPath(DefaultPathOptions{
+				Getenv: func(k string) string {
+					if k == "XDG_RUNTIME_DIR" {
+						return ignored
+					}
+					return ""
+				},
+				Geteuid: func() int { return 501 },
+				IsWSL2:  yesWSL,
+			})
+			if err != nil || p != "/tmp/alchat-501/live.sock" {
+				t.Fatalf("XDG_RUNTIME_DIR=%q fallback got (%q, %v), want /tmp/alchat-501/live.sock", ignored, p, err)
+			}
+			if len(p) >= MaxSunPathLen {
+				t.Fatalf("fallback path too long: %d", len(p))
+			}
+		}
+
+		// WSL2 symlink resolving under /mnt/* is refused fail-closed.
+		linkBase := shortTempDir(t)
+		mntLink := filepath.Join(linkBase, "to-mnt")
+		if err := os.Symlink("/mnt", mntLink); err == nil {
+			if _, err := ValidateSocketPath(filepath.Join(mntLink, "c", "live.sock"), yesWSL); !errors.Is(err, ErrWSLDrvFS) {
+				t.Fatalf("WSL2 symlink under /mnt/*: expected ErrWSLDrvFS, got %v", err)
+			}
+		}
+	})
+
+	t.Run("WrapActivatedUnixListener never unlinks externally managed socket on Close", func(t *testing.T) {
+		dir := shortTempDir(t)
+		sock := filepath.Join(dir, "managed.sock")
+		rawLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+		if err != nil {
+			t.Fatalf("ListenUnix: %v", err)
+		}
+		defer os.Remove(sock)
+
+		wrapped, err := WrapActivatedUnixListener(rawLn, sock)
+		if err != nil {
+			_ = rawLn.Close()
+			t.Fatalf("WrapActivatedUnixListener: %v", err)
+		}
+		if !wrapped.ExternallyManaged() || wrapped.Path() != sock {
+			t.Fatalf("unexpected wrapped state: external=%v path=%q", wrapped.ExternallyManaged(), wrapped.Path())
+		}
+		if err := wrapped.Close(); err != nil {
+			t.Fatalf("wrapped.Close: %v", err)
+		}
+		if _, statErr := os.Lstat(sock); statErr != nil {
+			t.Fatalf("WrapActivatedUnixListener.Close unlinked externally managed socket! statErr=%v", statErr)
+		}
+		if _, err := WrapActivatedUnixListener(nil, sock); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("nil listener: expected ErrInvalidPath, got %v", err)
+		}
 	})
 }
 

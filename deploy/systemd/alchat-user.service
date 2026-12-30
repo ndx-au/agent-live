@@ -1,0 +1,41 @@
+# Hardened systemd --user unit for agent-live (alchat).
+# Install to ~/.config/systemd/user/alchat-user.service (or alchat.service).
+#
+# Prerequisites:
+#   1. Initialize ~/.config/alchat/authorized_keys.json (mode 0600 inside 0700 dir):
+#        alchat init
+#      or:
+#        alchat key gen --name my-harness
+#   2. Reload and enable:
+#        systemctl --user daemon-reload
+#        systemctl --user enable --now alchat-user.service
+#
+# Adjust ExecStart if alchat is installed under ~/.local/bin/alchat instead of
+# /usr/local/bin/alchat.
+
+[Unit]
+Description=agent-live (alchat) stateless inter-agent chat daemon (user)
+Documentation=https://github.com/ndx-au/agent-live
+After=default.target
+
+[Service]
+Type=notify
+RuntimeDirectory=alchat
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/alchat serve --config-dir %h/.config/alchat --socket %t/alchat/live.sock --log-format json
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+
+# Hardening directives (PRD Section 7)
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=default.target

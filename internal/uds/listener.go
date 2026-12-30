@@ -31,16 +31,47 @@ type ListenOptions struct {
 }
 
 // Listener wraps a hardened *net.UnixListener with directory flock ownership
-// and inode-verified unlink on Close().
+// and inode-verified unlink on Close(). When created via WrapActivatedUnixListener
+// (e.g., systemd LISTEN_FDS or launchd handoff), externallyManaged is true and
+// Close() closes only this process's FD without ever unlinking the socket path.
 type Listener struct {
-	unixLn    *net.UnixListener
-	path      string
-	lockPath  string
-	lockFD    int
-	dev       uint64
-	ino       uint64
-	closeOnce sync.Once
-	closeErr  error
+	unixLn            *net.UnixListener
+	path              string
+	lockPath          string
+	lockFD            int
+	dev               uint64
+	ino               uint64
+	externallyManaged bool
+	closeOnce         sync.Once
+	closeErr          error
+}
+
+// WrapActivatedUnixListener wraps an externally activated *net.UnixListener
+// (such as one inherited from systemd LISTEN_FDS or macOS launchd). It disables
+// Go's stdlib unlink-on-close and ensures Close() NEVER unlinks the service
+// manager's socket path.
+func WrapActivatedUnixListener(unixLn *net.UnixListener, displayPath string) (*Listener, error) {
+	if unixLn == nil {
+		return nil, fmt.Errorf("%w: activated unix listener is nil", ErrInvalidPath)
+	}
+	unixLn.SetUnlinkOnClose(false)
+
+	path := displayPath
+	if path == "" {
+		if addr := unixLn.Addr(); addr != nil {
+			path = addr.String()
+		}
+	}
+	if path == "" {
+		path = "<activated-unix-socket>"
+	}
+
+	return &Listener{
+		unixLn:            unixLn,
+		path:              path,
+		lockFD:            -1,
+		externallyManaged: true,
+	}, nil
 }
 
 // Listen validates socketPath and its parent directory, acquires an exclusive
@@ -353,17 +384,26 @@ func (l *Listener) Inode() (dev uint64, ino uint64) {
 	return l.dev, l.ino
 }
 
-// Close closes the listening socket, unlinks the socket path ONLY if its
-// on-disk (dev, ino) still matches the bound socket inode, and releases the
-// directory flock. Safe to call multiple times.
+// ExternallyManaged reports whether the listener socket was inherited from a
+// service manager (systemd LISTEN_FDS / launchd) and therefore must NOT be
+// unlinked by alchat on shutdown.
+func (l *Listener) ExternallyManaged() bool {
+	return l.externallyManaged
+}
+
+// Close closes the listening socket, unlinks the socket path ONLY if the
+// listener is daemon-managed and its on-disk (dev, ino) still matches the bound
+// socket inode, and releases any held directory flock. Safe to call multiple times.
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
 		l.closeErr = l.unixLn.Close()
 
-		var cur unix.Stat_t
-		if err := unix.Lstat(l.path, &cur); err == nil {
-			if uint64(cur.Dev) == l.dev && uint64(cur.Ino) == l.ino {
-				_ = unix.Unlink(l.path)
+		if !l.externallyManaged && l.ino != 0 {
+			var cur unix.Stat_t
+			if err := unix.Lstat(l.path, &cur); err == nil {
+				if uint64(cur.Dev) == l.dev && uint64(cur.Ino) == l.ino {
+					_ = unix.Unlink(l.path)
+				}
 			}
 		}
 

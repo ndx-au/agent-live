@@ -1,0 +1,54 @@
+# Hardened systemd system unit for agent-live (alchat).
+# Install to /etc/systemd/system/alchat.service.
+#
+# Prerequisites:
+#   1. Create dedicated service account:
+#        useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin alchat
+#   2. Provision public-only authorized_keys.json (mode 0600 inside 0700 dir):
+#        install -d -o alchat -g alchat -m 0700 /etc/alchat
+#        install -o alchat -g alchat -m 0600 authorized_keys.json /etc/alchat/authorized_keys.json
+#   3. For shared-group clients (socket-mode 0660), add allow_gids in
+#      /etc/alchat/config.json (or pass --allow-gid <gid> in a drop-in override)
+#      and add authorized local accounts to the alchat group.
+#   4. Optional socket activation: install alchat.socket alongside this unit and
+#      enable alchat.socket; alchat serve adopts LISTEN_FDS automatically.
+
+[Unit]
+Description=agent-live (alchat) stateless inter-agent chat daemon
+Documentation=https://github.com/ndx-au/agent-live
+After=local-fs.target network.target
+
+[Service]
+Type=notify
+User=alchat
+Group=alchat
+RuntimeDirectory=alchat
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=/usr/local/bin/alchat serve --config-dir /etc/alchat --socket /run/alchat/live.sock --socket-mode 0660 --log-format json
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+
+# Hardening directives (PRD Section 7)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

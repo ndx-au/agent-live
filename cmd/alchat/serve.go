@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"syscall"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/ndx-au/agent-live/internal/config"
 	"github.com/ndx-au/agent-live/internal/grpcserver"
 	"github.com/ndx-au/agent-live/internal/hub"
+	"github.com/ndx-au/agent-live/internal/platform"
 	"github.com/ndx-au/agent-live/internal/uds"
 )
 
@@ -75,6 +77,41 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	// Acquire AF_UNIX listener: honor service-manager socket activation
+	// (systemd LISTEN_FDS or macOS launchd FD handoff) before self-binding.
+	var (
+		ln               *uds.Listener
+		activationSource = "self"
+		activationName   string
+	)
+	activated, err := platform.ActivateSocket(platform.ActivateOptions{})
+	if err != nil {
+		h.Shutdown()
+		logger.Error("socket activation failed", "error", err.Error())
+		fmt.Fprintf(stderr, "alchat serve: socket activation failed: %v\n", err)
+		return 1
+	}
+	if activated != nil {
+		ln = activated.Listener
+		activationSource = activated.Source
+		activationName = activated.Name
+	} else {
+		ln, err = uds.Listen(uds.ListenOptions{
+			SocketPath:  cfg.SocketPath,
+			SharedGroup: cfg.SharedGroup,
+			SocketMode:  cfg.SocketMode,
+		})
+		if err != nil {
+			h.Shutdown()
+			logger.Error("failed to bind hardened AF_UNIX socket",
+				"socket", cfg.SocketPath,
+				"error", err.Error(),
+			)
+			fmt.Fprintf(stderr, "alchat serve: bind %s failed: %v\n", cfg.SocketPath, err)
+			return 1
+		}
+	}
+
 	srv, err := grpcserver.New(grpcserver.Config{
 		Hub:            h,
 		Verifier:       verifier,
@@ -85,29 +122,39 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		},
 		MaxConnections: cfg.MaxConnections,
 		Version:        Version,
-		Endpoints:      []string{"unix://" + cfg.SocketPath},
+		Endpoints:      []string{"unix://" + ln.Path()},
 		Logger:         logger,
 	})
 	if err != nil {
+		_ = ln.Close()
 		h.Shutdown()
 		logger.Error("failed to initialize grpc server", "error", err.Error())
 		fmt.Fprintf(stderr, "alchat serve: server init failed: %v\n", err)
 		return 1
 	}
 
-	ln, err := uds.Listen(uds.ListenOptions{
-		SocketPath:  cfg.SocketPath,
-		SharedGroup: cfg.SharedGroup,
-		SocketMode:  cfg.SocketMode,
+	// OpenBSD post-bind sandboxing (unveil + UnveilBlock + pledge). No-op on
+	// non-OpenBSD hosts; fails closed if sandboxing fails on OpenBSD.
+	sandboxRes, err := platform.ApplyPostBindSandbox(platform.SandboxConfig{
+		AuthReloadEnabled:   !cfg.InsecureNoAuth,
+		ConfigDir:           cfg.ConfigDir,
+		AuthorizedKeysPath:  auth.RegistryPath(cfg.ConfigDir),
+		DenyKeysDir:         filepath.Join(cfg.ConfigDir, auth.KeysSubdir),
+		DaemonManagedSocket: !ln.ExternallyManaged(),
+		SocketDir:           filepath.Dir(ln.Path()),
 	})
 	if err != nil {
+		_ = ln.Close()
 		h.Shutdown()
-		logger.Error("failed to bind hardened AF_UNIX socket",
-			"socket", cfg.SocketPath,
-			"error", err.Error(),
-		)
-		fmt.Fprintf(stderr, "alchat serve: bind %s failed: %v\n", cfg.SocketPath, err)
+		logger.Error("post-bind sandbox failed", "error", err.Error())
+		fmt.Fprintf(stderr, "alchat serve: post-bind sandbox failed: %v\n", err)
 		return 1
+	}
+	if sandboxRes.Applied {
+		logger.Info("applied OpenBSD post-bind sandbox",
+			"promises", sandboxRes.Plan.Promises,
+			"unveil_rules", len(sandboxRes.Plan.Unveils),
+		)
 	}
 
 	activeKeys := 0
@@ -119,6 +166,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		"epoch_id", h.EpochID(),
 		"socket", ln.Path(),
 		"socket_mode", fmt.Sprintf("%04o", cfg.SocketMode),
+		"activation", activationSource,
+		"activation_name", activationName,
+		"externally_managed", ln.ExternallyManaged(),
 		"auth_mode", cfg.AuthMode,
 		"active_keys", activeKeys,
 		"max_connections", cfg.MaxConnections,
@@ -130,6 +180,14 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	go func() {
 		serveErrCh <- srv.Serve(ln)
 	}()
+
+	// OPS-01: Notify systemd (READY=1) once bound/activated and accepting.
+	// Notification errors log a warning without aborting daemon operation.
+	if sent, notifyErr := platform.SendReady(); notifyErr != nil {
+		logger.Warn("sd_notify READY=1 failed", "error", notifyErr.Error())
+	} else if sent {
+		logger.Debug("sent sd_notify READY=1")
+	}
 
 	sighupCh := make(chan os.Signal, 4)
 	signal.Notify(sighupCh, syscall.SIGHUP)
@@ -163,6 +221,13 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 				"signal", sig.String(),
 				"drain_timeout_ms", cfg.DrainTimeout.Milliseconds(),
 			)
+			// OPS-01: Notify systemd (STOPPING=1) before draining active waiters.
+			if sent, notifyErr := platform.SendStopping(); notifyErr != nil {
+				logger.Warn("sd_notify STOPPING=1 failed", "error", notifyErr.Error())
+			} else if sent {
+				logger.Debug("sent sd_notify STOPPING=1")
+			}
+
 			drainCtx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
 			_ = srv.Shutdown(drainCtx)
 			cancel()

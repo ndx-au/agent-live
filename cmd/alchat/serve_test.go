@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -599,4 +602,352 @@ func TestServeRealBinaryInsecureOptOutAndSIGINT(t *testing.T) {
 	if _, statErr := os.Lstat(sock); !os.IsNotExist(statErr) {
 		t.Fatalf("socket not unlinked after SIGINT; statErr=%v", statErr)
 	}
+}
+
+func filteredBaseEnv(extra ...string) []string {
+	dropPrefixes := []string{
+		"LISTEN_PID=",
+		"LISTEN_FDS=",
+		"LISTEN_FDNAMES=",
+		"NOTIFY_SOCKET=",
+		"WSL_DISTRO_NAME=",
+		"WSL_INTEROP=",
+		"ALCHAT_",
+	}
+	var env []string
+	for _, kv := range os.Environ() {
+		skip := false
+		for _, p := range dropPrefixes {
+			if strings.HasPrefix(kv, p) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			env = append(env, kv)
+		}
+	}
+	return append(env, extra...)
+}
+
+func TestServeSystemdActivationAndNotifyE2E(t *testing.T) {
+	bin := buildAlchatBinary(t)
+
+	modes := []struct {
+		name     string
+		abstract bool
+	}{
+		{name: "filesystem_notify_socket", abstract: false},
+	}
+	if runtime.GOOS == "linux" {
+		modes = append(modes, struct {
+			name     string
+			abstract bool
+		}{name: "abstract_notify_socket", abstract: true})
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := shortTestDir(t)
+			cfgDir := filepath.Join(dir, "cfg")
+			actSock := filepath.Join(dir, "act.sock")
+
+			alice, err := auth.GenerateKeyPair("alice", time.Now().UTC())
+			if err != nil {
+				t.Fatalf("GenerateKeyPair: %v", err)
+			}
+			reg := auth.NewRegistry()
+			if _, err := reg.Add("alice", "claude-code", alice.PublicKey, []string{"*"}, time.Now().UTC()); err != nil {
+				t.Fatalf("reg.Add: %v", err)
+			}
+			if _, err := auth.SaveRegistry(cfgDir, reg); err != nil {
+				t.Fatalf("SaveRegistry: %v", err)
+			}
+
+			// Start mock systemd NOTIFY_SOCKET datagram receiver.
+			notifyAddr := filepath.Join(dir, "notify.sock")
+			if tc.abstract {
+				notifyAddr = fmt.Sprintf("@alchat-e2e-notify-%d-%d", os.Getpid(), time.Now().UnixNano())
+			}
+			notifyConn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: notifyAddr, Net: "unixgram"})
+			if err != nil {
+				t.Fatalf("ListenUnixgram(%q): %v", notifyAddr, err)
+			}
+			defer notifyConn.Close()
+
+			notifyMsgs := make(chan string, 16)
+			go func() {
+				buf := make([]byte, 512)
+				for {
+					n, _, err := notifyConn.ReadFromUnix(buf)
+					if err != nil {
+						return
+					}
+					notifyMsgs <- string(buf[:n])
+				}
+			}()
+
+			// Create externally-managed listening AF_UNIX socket simulating systemd alchat.socket.
+			extLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: actSock, Net: "unix"})
+			if err != nil {
+				t.Fatalf("ListenUnix(%q): %v", actSock, err)
+			}
+			extLn.SetUnlinkOnClose(false)
+			if err := os.Chmod(actSock, 0o600); err != nil {
+				_ = extLn.Close()
+				t.Fatalf("Chmod actSock: %v", err)
+			}
+			listenFile, err := extLn.File()
+			if err != nil {
+				_ = extLn.Close()
+				t.Fatalf("extLn.File: %v", err)
+			}
+			_ = extLn.Close()
+			defer listenFile.Close()
+			defer os.Remove(actSock)
+
+			// Launch real alchat binary with LISTEN_PID == child PID via POSIX exec.
+			stderrBuf := &lockedBuffer{}
+			cmd := exec.Command(
+				"/bin/sh", "-c", `LISTEN_PID=$$ exec "$0" "$@"`,
+				bin, "serve",
+				"--config-dir", cfgDir,
+				"--log-format", "json",
+				"--log-level", "debug",
+				"--drain-timeout", "2s",
+			)
+			cmd.ExtraFiles = []*os.File{listenFile} // becomes FD 3 in child
+			cmd.Env = filteredBaseEnv(
+				"LISTEN_FDS=1",
+				"LISTEN_FDNAMES=alchat-ipc",
+				"NOTIFY_SOCKET="+notifyAddr,
+			)
+			cmd.Stderr = stderrBuf
+
+			if err := cmd.Start(); err != nil {
+				t.Fatalf("start activated alchat serve: %v", err)
+			}
+			_ = listenFile.Close()
+
+			exited := make(chan error, 1)
+			go func() { exited <- cmd.Wait() }()
+			t.Cleanup(func() {
+				if cmd.Process != nil {
+					_ = cmd.Process.Signal(syscall.SIGKILL)
+				}
+			})
+
+			// 1. Confirm sd_notify READY=1 arrives over mock NOTIFY_SOCKET.
+			select {
+			case msg := <-notifyMsgs:
+				if msg != "READY=1" {
+					t.Fatalf("first sd_notify message = %q, want READY=1\nstderr:\n%s", msg, stderrBuf.String())
+				}
+			case err := <-exited:
+				t.Fatalf("alchat serve exited before READY=1: %v\nstderr:\n%s", err, stderrBuf.String())
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for sd_notify READY=1\nstderr:\n%s", stderrBuf.String())
+			}
+
+			// 2. Confirm authenticated gRPC RPC works over the activated FD 3 (and unsigned still rejected).
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			ccUnsigned, err := grpcserver.DialUnix(actSock, nil)
+			if err != nil {
+				t.Fatalf("DialUnix unsigned: %v", err)
+			}
+			defer ccUnsigned.Close()
+			if _, err := agentlivev1.NewChatServiceClient(ccUnsigned).Post(ctx, &agentlivev1.PostRequest{
+				Room: "systemd-room", From: "anon", Text: "must fail",
+			}); status.Code(err) != codes.Unauthenticated {
+				t.Fatalf("unsigned Post over activated FD: expected Unauthenticated, got %v", err)
+			}
+
+			ccAlice, err := grpcserver.DialUnix(actSock, alice)
+			if err != nil {
+				t.Fatalf("DialUnix alice: %v", err)
+			}
+			defer ccAlice.Close()
+			clientA := agentlivev1.NewChatServiceClient(ccAlice)
+
+			stResp, err := clientA.Status(ctx, &agentlivev1.StatusRequest{})
+			if err != nil {
+				t.Fatalf("Status over activated FD: %v", err)
+			}
+			wantEndpoint := "unix://" + actSock
+			if len(stResp.GetEndpoints()) == 0 || stResp.GetEndpoints()[0] != wantEndpoint {
+				t.Fatalf("Status endpoints = %v, want [%q]", stResp.GetEndpoints(), wantEndpoint)
+			}
+
+			postResp, err := clientA.Post(ctx, &agentlivev1.PostRequest{
+				Room: "systemd-room", From: "alice-agent", Text: "hello over LISTEN_FDS",
+			})
+			if err != nil {
+				t.Fatalf("signed Post over activated FD: %v", err)
+			}
+			if postResp.GetMessage().GetOrigin().GetLocal().GetKeyId() != "alice" ||
+				postResp.GetMessage().GetOrigin().GetLocal().GetUid() != uint32(os.Geteuid()) {
+				t.Fatalf("unexpected origin over activated FD: %+v", postResp.GetMessage().GetOrigin())
+			}
+
+			// 3. Start a blocked Wait, send SIGTERM, verify STOPPING=1 + shutting_down + socket NOT unlinked.
+			waitRespCh := make(chan *agentlivev1.WaitResponse, 1)
+			waitErrCh := make(chan error, 1)
+			go func() {
+				r, err := clientA.Wait(ctx, &agentlivev1.WaitRequest{
+					Rooms:     []*agentlivev1.RoomCursor{{Room: "systemd-room", Since: 1}},
+					From:      "alice-waiter",
+					TimeoutMs: 30000,
+				})
+				waitRespCh <- r
+				waitErrCh <- err
+			}()
+
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				st, err := clientA.Status(ctx, &agentlivev1.StatusRequest{})
+				if err != nil {
+					t.Fatalf("Status waiting for active waiter: %v", err)
+				}
+				if st.GetActiveWaiters() >= 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for active waiter on activated FD")
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatalf("signal SIGTERM: %v", err)
+			}
+
+			select {
+			case msg := <-notifyMsgs:
+				if msg != "STOPPING=1" {
+					t.Fatalf("shutdown sd_notify message = %q, want STOPPING=1", msg)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for sd_notify STOPPING=1\nstderr:\n%s", stderrBuf.String())
+			}
+
+			if wErr := <-waitErrCh; wErr != nil {
+				t.Fatalf("Wait returned error on SIGTERM: %v", wErr)
+			}
+			if wResp := <-waitRespCh; wResp.GetStatus() != agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN {
+				t.Fatalf("Wait status = %v, want RESPONSE_STATUS_SHUTTING_DOWN", wResp.GetStatus())
+			}
+
+			select {
+			case exitErr := <-exited:
+				if exitErr != nil {
+					t.Fatalf("activated alchat serve did not exit 0: %v\nstderr:\n%s", exitErr, stderrBuf.String())
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("activated alchat serve did not exit within drain timeout\nstderr:\n%s", stderrBuf.String())
+			}
+
+			// CRITICAL: systemd-owned activated socket MUST remain intact on disk!
+			fi, statErr := os.Lstat(actSock)
+			if statErr != nil {
+				t.Fatalf("activated socket %q was unlinked on SIGTERM! statErr=%v", actSock, statErr)
+			}
+			if fi.Mode()&os.ModeSocket == 0 {
+				t.Fatalf("expected socket at %q, got mode %s", actSock, fi.Mode())
+			}
+
+			logs := stderrBuf.String()
+			for _, wantLog := range []string{`"activation":"systemd"`, `"activation_name":"alchat-ipc"`, `"externally_managed":true`} {
+				if !strings.Contains(logs, wantLog) {
+					t.Fatalf("expected %s in startup log, got:\n%s", wantLog, logs)
+				}
+			}
+		})
+	}
+}
+
+func TestServeActivationAndWSL2KnownBadControls(t *testing.T) {
+	bin := buildAlchatBinary(t)
+
+	t.Run("known-bad control: LISTEN_FDS=2 fails closed", func(t *testing.T) {
+		dir := shortTestDir(t)
+		sock := filepath.Join(dir, "unused.sock")
+		cmd := exec.Command(
+			"/bin/sh", "-c", `LISTEN_PID=$$ exec "$0" "$@"`,
+			bin, "serve", "--socket", sock, "--insecure-no-auth",
+		)
+		cmd.Env = filteredBaseEnv("LISTEN_FDS=2")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected LISTEN_FDS=2 to fail closed (exit 1); output:\n%s", string(out))
+		}
+		if !strings.Contains(string(out), "LISTEN_FDS=2") {
+			t.Fatalf("expected clear diagnostic mentioning LISTEN_FDS=2, got:\n%s", string(out))
+		}
+		if _, statErr := os.Lstat(sock); !os.IsNotExist(statErr) {
+			t.Fatalf("socket must not be created when activation fails; statErr=%v", statErr)
+		}
+	})
+
+	t.Run("known-bad control: LISTEN_FDS=1 with pipe FD fails closed", func(t *testing.T) {
+		dir := shortTestDir(t)
+		sock := filepath.Join(dir, "unused-pipe.sock")
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		defer pr.Close()
+		defer pw.Close()
+
+		cmd := exec.Command(
+			"/bin/sh", "-c", `LISTEN_PID=$$ exec "$0" "$@"`,
+			bin, "serve", "--socket", sock, "--insecure-no-auth",
+		)
+		cmd.ExtraFiles = []*os.File{pr} // FD 3 is a regular pipe, NOT an AF_UNIX socket
+		cmd.Env = filteredBaseEnv("LISTEN_FDS=1")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected LISTEN_FDS=1 with pipe FD to fail closed (exit 1); output:\n%s", string(out))
+		}
+		if !strings.Contains(string(out), "not a socket") {
+			t.Fatalf("expected clear diagnostic mentioning 'not a socket', got:\n%s", string(out))
+		}
+		if _, statErr := os.Lstat(sock); !os.IsNotExist(statErr) {
+			t.Fatalf("socket must not be created when pipe FD activation fails; statErr=%v", statErr)
+		}
+	})
+
+	t.Run("known-bad control: WSL2 --socket /mnt/c/temp/live.sock fails closed before touching disk", func(t *testing.T) {
+		cmd := exec.Command(bin, "serve", "--socket", "/mnt/c/temp/live.sock", "--insecure-no-auth")
+		cmd.Env = filteredBaseEnv("WSL_DISTRO_NAME=Ubuntu")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected WSL2 /mnt/c socket to fail closed (exit 1); output:\n%s", string(out))
+		}
+		if !strings.Contains(string(out), "/mnt/*") || !strings.Contains(string(out), "WSL2") {
+			t.Fatalf("expected clear WSL2 /mnt/* diagnostic, got:\n%s", string(out))
+		}
+	})
+
+	t.Run("known-bad control: explicit >= 104-byte --socket fails closed", func(t *testing.T) {
+		dir := shortTestDir(t)
+		nonExistent := filepath.Join(dir, "never-created")
+		overlong := nonExistent + "/" + strings.Repeat("s", 104-len(nonExistent)-1)
+		if len(overlong) != 104 {
+			t.Fatalf("setup len(overlong) = %d", len(overlong))
+		}
+		cmd := exec.Command(bin, "serve", "--socket", overlong, "--insecure-no-auth")
+		cmd.Env = filteredBaseEnv()
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected 104-byte --socket to fail closed (exit 1); output:\n%s", string(out))
+		}
+		if !strings.Contains(string(out), "104") {
+			t.Fatalf("expected sun_path 104-byte diagnostic, got:\n%s", string(out))
+		}
+		if _, statErr := os.Lstat(nonExistent); !os.IsNotExist(statErr) {
+			t.Fatalf("parent dir must not be created when sun_path >= 104 fails closed; statErr=%v", statErr)
+		}
+	})
 }

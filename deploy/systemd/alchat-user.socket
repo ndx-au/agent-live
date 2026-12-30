@@ -1,0 +1,18 @@
+# Optional companion systemd --user socket activation unit for agent-live (alchat).
+# Install alongside alchat-user.service in ~/.config/systemd/user/alchat-user.socket.
+
+[Unit]
+Description=agent-live (alchat) AF_UNIX IPC socket (user)
+Documentation=https://github.com/ndx-au/agent-live
+PartOf=alchat-user.service
+
+[Socket]
+ListenStream=%t/alchat/live.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+FileDescriptorName=alchat-ipc
+Service=alchat-user.service
+
+[Install]
+WantedBy=sockets.target

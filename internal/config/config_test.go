@@ -223,11 +223,41 @@ func TestServeConfigFailClosedKnownBadControls(t *testing.T) {
 		}
 	})
 
-	t.Run("WSL2 /mnt/* socket fails closed", func(t *testing.T) {
+	t.Run("WSL2 /mnt/* socket fails closed and default avoids /mnt/* and overlong XDG_RUNTIME_DIR", func(t *testing.T) {
 		wslOpts := baseOpts
 		wslOpts.IsWSL2 = func() bool { return true }
 		if _, err := LoadServeConfig([]string{"--socket", "/mnt/c/temp/live.sock"}, wslOpts); err == nil {
-			t.Fatal("expected WSL2 /mnt/* socket to fail closed")
+			t.Fatal("expected WSL2 CLI --socket /mnt/* to fail closed")
+		}
+
+		// ALCHAT_SOCKET=/mnt/* also fails closed under WSL2.
+		wslEnvBad := wslOpts
+		wslEnvBad.LookupEnv = func(k string) (string, bool) {
+			if k == "ALCHAT_SOCKET" {
+				return "/mnt/c/temp/live.sock", true
+			}
+			return "", false
+		}
+		if _, err := LoadServeConfig(nil, wslEnvBad); err == nil {
+			t.Fatal("expected WSL2 ALCHAT_SOCKET=/mnt/* to fail closed")
+		}
+
+		// XDG_RUNTIME_DIR under /mnt/* or >= 104 bytes falls back cleanly to /tmp/alchat-1000/live.sock.
+		for _, runtimeDir := range []string{"/mnt/c/runtime", "/" + strings.Repeat("r", 96)} {
+			wslFallback := wslOpts
+			wslFallback.LookupEnv = func(k string) (string, bool) {
+				if k == "XDG_RUNTIME_DIR" {
+					return runtimeDir, true
+				}
+				return "", false
+			}
+			cfg, err := LoadServeConfig(nil, wslFallback)
+			if err != nil {
+				t.Fatalf("LoadServeConfig WSL2 fallback (XDG_RUNTIME_DIR=%q): %v", runtimeDir, err)
+			}
+			if cfg.SocketPath != "/tmp/alchat-1000/live.sock" {
+				t.Fatalf("WSL2 fallback socket = %q, want /tmp/alchat-1000/live.sock", cfg.SocketPath)
+			}
 		}
 	})
 

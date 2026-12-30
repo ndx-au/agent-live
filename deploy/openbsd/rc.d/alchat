@@ -1,0 +1,34 @@
+#!/bin/ksh
+#
+# OpenBSD rc.d(8) service script for agent-live (alchat).
+# Install to /etc/rc.d/alchat (mode 0555, owned by root:bin).
+#
+# Prerequisites:
+#   1. Create dedicated service account:
+#        useradd -s /sbin/nologin -d /var/empty -L daemon _alchat
+#   2. Provision public-only authorized_keys.json (mode 0600 inside 0700 dir):
+#        install -d -o _alchat -g _alchat -m 0700 /etc/alchat
+#        install -o _alchat -g _alchat -m 0600 authorized_keys.json /etc/alchat/authorized_keys.json
+#   3. For shared-group clients (socket-mode 0660), add allow_gids to
+#      /etc/alchat/config.json and add client users to group _alchat.
+#   4. Enable and start:
+#        rcctl enable alchat
+#        rcctl start alchat
+#
+# Post-bind sandboxing: alchat serve calls unveil(2) + UnveilBlock + pledge(2)
+# immediately after binding /var/run/alchat/live.sock (PRD Section 7).
+
+daemon="/usr/local/bin/alchat"
+daemon_flags="serve --config-dir /etc/alchat --socket /var/run/alchat/live.sock --socket-mode 0660 --log-format json"
+daemon_user="_alchat"
+
+. /etc/rc.d/rc.subr
+
+rc_bg=YES
+rc_reload=YES
+
+rc_pre() {
+	install -d -o "${daemon_user}" -g "${daemon_user}" -m 0750 /var/run/alchat
+}
+
+rc_cmd $1

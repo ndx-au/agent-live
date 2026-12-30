@@ -32,20 +32,65 @@ func IsWSL2() bool {
 	return false
 }
 
+func isUnderMnt(clean string) bool {
+	return clean == "/mnt" || strings.HasPrefix(clean, "/mnt/")
+}
+
+func isMacOSVarFolders(clean string) bool {
+	return clean == "/var/folders" || strings.HasPrefix(clean, "/var/folders/")
+}
+
+func resolveExistingPrefix(path string) (string, bool) {
+	abs := path
+	if !filepath.IsAbs(abs) {
+		var err error
+		abs, err = filepath.Abs(abs)
+		if err != nil {
+			return "", false
+		}
+	}
+	abs = filepath.Clean(abs)
+
+	var tail []string
+	cur := abs
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				return "", false
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
 // IsWSLDrvFSPath reports whether socketPath resides under /mnt or /mnt/*,
 // which lacks full AF_UNIX, permission, and flock semantics under WSL2 DrvFs.
+// Relative paths and existing symlinked ancestors resolving under /mnt/* are
+// also detected so WSL2 DrvFs refusal cannot be bypassed.
 func IsWSLDrvFSPath(socketPath string) bool {
 	clean := filepath.Clean(socketPath)
-	if clean == "/mnt" || strings.HasPrefix(clean, "/mnt/") {
+	if isUnderMnt(clean) {
 		return true
 	}
 	if !filepath.IsAbs(clean) {
 		if abs, err := filepath.Abs(clean); err == nil {
-			abs = filepath.Clean(abs)
-			if abs == "/mnt" || strings.HasPrefix(abs, "/mnt/") {
+			if isUnderMnt(filepath.Clean(abs)) {
 				return true
 			}
 		}
+	}
+	if resolved, ok := resolveExistingPrefix(clean); ok && isUnderMnt(resolved) {
+		return true
 	}
 	return false
 }
@@ -90,8 +135,10 @@ type DefaultPathOptions struct {
 }
 
 // DefaultSocketPath returns a platform-safe default socket path guaranteed to
-// be < 104 bytes and avoiding WSL2 /mnt/* DrvFs mounts:
-//  1. $XDG_RUNTIME_DIR/alchat/live.sock when set, < 104 bytes, and not WSL2 /mnt/*
+// be < 104 bytes and avoiding WSL2 /mnt/* DrvFs mounts and deep macOS
+// /var/folders/* hierarchies:
+//  1. $XDG_RUNTIME_DIR/alchat/live.sock when $XDG_RUNTIME_DIR is set, absolute,
+//     not under /var/folders/*, < 104 bytes, and not WSL2 /mnt/*
 //  2. /tmp/alchat-<euid>/live.sock otherwise.
 func DefaultSocketPath(opts DefaultPathOptions) (string, error) {
 	getenv := opts.Getenv
@@ -108,9 +155,12 @@ func DefaultSocketPath(opts DefaultPathOptions) (string, error) {
 	}
 
 	if runtimeDir := strings.TrimSpace(getenv("XDG_RUNTIME_DIR")); runtimeDir != "" {
-		candidate := filepath.Join(filepath.Clean(runtimeDir), "alchat", "live.sock")
-		if valid, err := ValidateSocketPath(candidate, isWSL2); err == nil {
-			return valid, nil
+		cleanRuntime := filepath.Clean(runtimeDir)
+		if filepath.IsAbs(cleanRuntime) && !isMacOSVarFolders(cleanRuntime) {
+			candidate := filepath.Join(cleanRuntime, "alchat", "live.sock")
+			if valid, err := ValidateSocketPath(candidate, isWSL2); err == nil {
+				return valid, nil
+			}
 		}
 	}
 

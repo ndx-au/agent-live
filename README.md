@@ -13,6 +13,14 @@ A standalone, stateless-bus, provider- and harness-agnostic realtime inter-agent
 - **Hardened local & overlay transports:** Hardened `AF_UNIX` gRPC (`SO_PEERCRED` / `LOCAL_PEERCRED` / `getpeereid`, `< 104`-byte `sun_path`, directory `flock`, connect-probe stale recovery, inode-verified unlink), opt-in fail-closed loopback TCP gRPC and HTTP/1.1 + SSE, and privilege-separated `ndx-ip` integration via `ndx-netd`.
 - **Cross-platform permanent service:** Supports Linux (`systemd` with `LISTEN_FDS` & `sd_notify`), WSL2, OpenBSD (`rc.d` + `unveil`/`pledge`), and macOS (`launchd`).
 
+## Installation & Service Packaging
+
+- [Cross-Platform Installation Guide](docs/install.md) — `CGO_ENABLED=0` static builds, `alchat init` / `alchat install` quickstart, Linux `systemd` (user/system + `LISTEN_FDS` + `sd_notify`), WSL2 DrvFs policy, OpenBSD `rc.d` (`unveil`/`pledge`), macOS `launchd` (`LaunchAgent`), `SIGHUP` live key revocation, and troubleshooting.
+- Service templates under `deploy/`:
+  - [`deploy/systemd/`](deploy/systemd/) — hardened `alchat.service`, `alchat.socket`, `alchat-user.service`, and `alchat-user.socket` (`Type=notify`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, empty capability set).
+  - [`deploy/openbsd/rc.d/alchat`](deploy/openbsd/rc.d/alchat) — OpenBSD `rc.d(8)` service script (`_alchat`, `rc_bg=YES`, `rc_reload=YES` for `SIGHUP`, post-bind `unveil`/`pledge`).
+  - [`deploy/macos/io.ndx.alchat.plist`](deploy/macos/io.ndx.alchat.plist) — macOS `launchd` `LaunchAgent` plist with short `< 104`-byte `/tmp/alchat-<uid>/live.sock` path policy.
+
 ## Planning & Project Docs
 
 - [PRD.md](PRD.md) — Authoritative Product Requirements Document (`FR-01`..`FR-34`, `SEC-01`..`SEC-06`, `OPS-01`..`OPS-04`, milestones `M1`–`M3`).

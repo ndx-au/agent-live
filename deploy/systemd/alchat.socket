@@ -1,0 +1,23 @@
+# Optional companion systemd socket activation unit for agent-live (alchat).
+# Install alongside alchat.service in /etc/systemd/system/alchat.socket.
+#
+# When activated by systemd, alchat serve adopts FD 3 (LISTEN_FDS=1), serves
+# authenticated gRPC over it, emits sd_notify READY=1 / STOPPING=1, and leaves
+# the systemd-managed socket intact on shutdown.
+
+[Unit]
+Description=agent-live (alchat) AF_UNIX IPC socket
+Documentation=https://github.com/ndx-au/agent-live
+PartOf=alchat.service
+
+[Socket]
+ListenStream=/run/alchat/live.sock
+SocketUser=alchat
+SocketGroup=alchat
+SocketMode=0660
+DirectoryMode=0750
+RemoveOnStop=yes
+FileDescriptorName=alchat-ipc
+
+[Install]
+WantedBy=sockets.target
