@@ -1,9 +1,9 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T13:14:30Z",
+  "reconciled_at": "2026-12-30T13:18:30Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "d498b2fa49ea7466c1ebcadf4ebef962383ccd66934cdcff3fbf295de89251d7",
+  "roadmap_sha256": "da60aa40f3f81e7391de8a53d61c427f4fdd73cc00504b4330327021dfa9c64b",
   "fetch_complete": true,
   "earliest_eligible_slice": "P09-S04",
   "anomalies": [],
@@ -981,12 +981,97 @@
     "P11": {
       "milestone": "M4",
       "title": "CI Discipline, Concurrency Hardening, Remote Install Delivery & Reproducible Beta Release (v0.1.0-beta.1)",
-      "status": "unplanned",
+      "status": "planned",
       "complete": false,
-      "mapped": false,
+      "mapped": true,
       "integrated_acceptance_passed": false,
       "anomalies": [],
-      "required_slices": []
+      "required_slices": [
+        {
+          "id": "P11-S01",
+          "title": "[P11-S01] Enforce gofmt CI gate, verify ubuntu-latest runner policy, and harden 20x concurrency -race tests",
+          "issue_number": 48,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/48",
+          "dependencies": [
+            "P08-S04"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T13:17:12Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P11-S02",
+          "title": "[P11-S02] Automated ubuntu-latest reproducible 5-target release pipeline and embedded skill parity check",
+          "issue_number": 49,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/49",
+          "dependencies": [
+            "P09-S07",
+            "P11-S01"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T13:17:14Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P11-S03",
+          "title": "[P11-S03] Thin portable POSIX remote-SSH installer handing off to alchat init",
+          "issue_number": 50,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/50",
+          "dependencies": [
+            "P09-S07",
+            "P11-S02"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T13:17:15Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P11-S04",
+          "title": "[P11-S04] Native-OS artifact & remote-SSH smoke qualification and signed v0.1.0-beta.1 publication",
+          "issue_number": 51,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/51",
+          "dependencies": [
+            "P10-S05",
+            "P11-S01",
+            "P11-S02",
+            "P11-S03"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T13:17:17Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P11-S05",
+          "title": "[P11-S05] Independent P11 phase-exit and M4 Beta milestone gate review",
+          "issue_number": 52,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/52",
+          "dependencies": [
+            "P11-S01",
+            "P11-S02",
+            "P11-S03",
+            "P11-S04"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T13:17:19Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": [],
+          "independent_verification": true
+        }
+      ]
     }
   }
 }
