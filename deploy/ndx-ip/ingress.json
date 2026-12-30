@@ -1,0 +1,22 @@
+{
+  "services": [
+    {
+      "name": "agent-live-read",
+      "action": "read",
+      "consequence": 1,
+      "port": 7443,
+      "protocol": 6,
+      "target": "/run/alchat/ndx-ingress.sock",
+      "expected_target_uid": 1000
+    },
+    {
+      "name": "agent-live-write",
+      "action": "post",
+      "consequence": 2,
+      "port": 7444,
+      "protocol": 6,
+      "target": "/run/alchat/ndx-ingress.sock",
+      "expected_target_uid": 1000
+    }
+  ]
+}
