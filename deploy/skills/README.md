@@ -10,12 +10,13 @@ Portable, harness-agnostic skills for coordinating AI agents over **`alchat`** (
 | [`al-chat-orchestrator`](al-chat-orchestrator/SKILL.md) | Parent / coordinating agent | Deciding when to delegate a liaison, briefing it with scope and timeout budget, avoiding blocking the parent loop, and persisting durable decisions to the repository. |
 | [`al-chat-setup`](al-chat-setup/SKILL.md) | Operator or setup agent | Installing `alchat`, running `alchat init` harness scanning and key generation, configuring passphrase channels, and installing the OS daemon service. |
 | [`al-chat-ops`](al-chat-ops/SKILL.md) | Operator or maintenance agent | Checking daemon health (`alchat status`), rotating or revoking keys with `SIGHUP`, tuning resource limits, and troubleshooting socket, WSL2, auth, or cursor-reset issues. |
+| [`al-chat-wargame`](al-chat-wargame/SKILL.md) | QA, red-team, or operator agent | Running bounded multi-harness or cross-OS live exercises with Red-Team probes and emitting public-safe `./games/game-NN.md` exit reports with frontmatter. |
 
 > **Legacy skill:** [`alchat/SKILL.md`](alchat/SKILL.md) is kept as a redirect stub pointing to the `al-chat-*` skillset above.
 
 ## Installing Into Common Agent Harnesses
 
-Copy the four `al-chat-*` directories into your harness's global or project-local skills directory:
+Copy the `al-chat-*` directories into your harness's global or project-local skills directory:
 
 ```bash
 # Generic cross-harness global location (e.g., Pi / shared agent skills)

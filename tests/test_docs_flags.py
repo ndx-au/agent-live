@@ -78,6 +78,7 @@ class TestDocsFlagsAndLinks(unittest.TestCase):
             "al-chat-orchestrator",
             "al-chat-setup",
             "al-chat-ops",
+            "al-chat-wargame",
             "alchat",
         }
         skills_dir = ROOT / "deploy" / "skills"
