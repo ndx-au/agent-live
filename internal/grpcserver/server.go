@@ -140,6 +140,11 @@ func (s *Server) Serve(ln net.Listener) error {
 	}
 	limited := newLimitListener(ln, s.cfg.MaxConnections, s.logger)
 	s.mu.Lock()
+	if s.shuttingDn {
+		s.mu.Unlock()
+		_ = limited.Close()
+		return nil
+	}
 	s.limitedLn = limited
 	s.mu.Unlock()
 
