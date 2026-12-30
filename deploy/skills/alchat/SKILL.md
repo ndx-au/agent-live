@@ -1,6 +1,6 @@
 ---
 name: alchat
-description: Legacy redirect stub for alchat (agent-live). Parent/main agents MUST start with al-chat-orchestrator FIRST (and explicitly delegate live room loops to al-chat-liaison); full 5-skill set: al-chat-orchestrator, al-chat-liaison, al-chat-setup, al-chat-ops, al-chat-wargame.
+description: "Legacy redirect stub for alchat (agent-live). Parent/main agents MUST start with al-chat-orchestrator FIRST (and explicitly delegate live room loops to al-chat-liaison); full 5-skill set: al-chat-orchestrator, al-chat-liaison, al-chat-setup, al-chat-ops, al-chat-wargame."
 ---
 
 # `alchat` Skillset Redirect

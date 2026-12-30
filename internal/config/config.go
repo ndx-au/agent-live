@@ -202,7 +202,7 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 	}
 
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.SetOutput(flagOut)
+	fs.SetOutput(io.Discard)
 
 	var (
 		cliConfigPath        string
@@ -287,10 +287,16 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 	fs.Var(&cliPeerAliases, "peer-alias", "Peer alias mapping alias=target (repeatable, M3)")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(flagOut)
+			if fs.Usage != nil {
+				fs.Usage()
+			}
+		}
 		return nil, err
 	}
 	if fs.NArg() > 0 {
-		return nil, fmt.Errorf("unexpected positional argument(s) for serve: %v", fs.Args())
+		return nil, fmt.Errorf("unexpected positional argument(s) for serve (%d)", fs.NArg())
 	}
 
 	cliSet := make(map[string]bool)

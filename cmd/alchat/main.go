@@ -66,7 +66,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		printUsage(stdout)
 		return 0
 	default:
-		fmt.Fprintf(stderr, "alchat: unknown or unimplemented command %q (run 'alchat --help' for usage)\n", args[0])
+		fmt.Fprintf(stderr, "alchat: unknown or unimplemented command \"%s\" (run 'alchat --help' for usage)\n", cli.SanitizeTerminalQuoted(args[0]))
 		return 1
 	}
 }
@@ -80,7 +80,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  alchat key <subcmd> [flags]  Manage encrypted Ed25519 harness keypairs")
 	fmt.Fprintln(w, "  alchat say [flags] [text]    Post a signed message (inline or stdin)")
 	fmt.Fprintln(w, "  alchat wait [flags]          Block for unread messages across one or more rooms")
-	fmt.Fprintln(w, "  alchat ask [flags] [text]    Post then wait sequentially for replies (zero self-echo)")
+	fmt.Fprintln(w, "  alchat ask [flags] [text]    Sequential Post then Wait from posted (epoch_id, seq) (zero self-echo; emits posted receipt on Wait failure to resume with 'alchat wait' without re-posting)")
 	fmt.Fprintln(w, "  alchat watch [flags]         Stream matching messages continuously as NDJSON")
 	fmt.Fprintln(w, "  alchat read [flags]          Non-blocking read (--since) or tail (--tail)")
 	fmt.Fprintln(w, "  alchat rooms [flags]         List active rooms and sequence ranges")
@@ -101,7 +101,7 @@ func printVersionUsage(w io.Writer) {
 func runVersion(cmd string, args []string, stdout, stderr io.Writer) int {
 	if cmd != "version" {
 		if len(args) > 0 {
-			fmt.Fprintf(stderr, "alchat %s: unexpected arguments: %v\n", cmd, args)
+			fmt.Fprintf(stderr, "alchat %s: unexpected arguments (%d)\n", cli.SanitizeTerminalInline(cmd), len(args))
 			return 1
 		}
 		fmt.Fprintf(stdout, "alchat %s\n", Version)
@@ -114,12 +114,12 @@ func runVersion(cmd string, args []string, stdout, stderr io.Writer) int {
 			printVersionUsage(stdout)
 			return 0
 		}
-		fmt.Fprintf(stderr, "alchat version: %v\n", err)
+		fmt.Fprintf(stderr, "alchat version: %s\n", cli.SanitizeTerminalInline(err.Error()))
 		printVersionUsage(stderr)
 		return 1
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "alchat version: unexpected positional arguments: %v\n", fs.Args())
+		fmt.Fprintf(stderr, "alchat version: unexpected positional arguments (%d)\n", fs.NArg())
 		return 1
 	}
 	fmt.Fprintf(stdout, "alchat %s\n", Version)

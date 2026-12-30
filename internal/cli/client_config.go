@@ -26,14 +26,30 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+type trackedSingleFlag struct {
+	values []string
+}
+
+func (f *trackedSingleFlag) String() string {
+	if f == nil || len(f.values) == 0 {
+		return ""
+	}
+	return f.values[len(f.values)-1]
+}
+
+func (f *trackedSingleFlag) Set(raw string) error {
+	f.values = append(f.values, raw)
+	return nil
+}
+
 type clientFlagValues struct {
 	configPath     string
 	configDir      string
 	socket         string
 	keyID          string
 	insecureNoAuth bool
-	peer           string
-	directBroker   string
+	peer           trackedSingleFlag
+	directBroker   trackedSingleFlag
 	jsonFlag       bool
 	humanFlag      bool
 }
@@ -47,8 +63,8 @@ func registerClientFlags(fs *flag.FlagSet, v *clientFlagValues, includePeer bool
 	fs.BoolVar(&v.jsonFlag, "json", false, "Emit machine-readable JSON output")
 	fs.BoolVar(&v.humanFlag, "human", false, "Emit concise human-readable output")
 	if includePeer {
-		fs.StringVar(&v.peer, "peer", "", "Target remote ndx-ip peer alias or ndi:... (M3)")
-		fs.StringVar(&v.directBroker, "direct-broker", "", "Secondary daemonless ndx-netd /broker/v1/* socket path (requires --peer, env: ALCHAT_DIRECT_BROKER)")
+		fs.Var(&v.peer, "peer", "Target remote ndx-ip `peer` alias or ndi:... (M3)")
+		fs.Var(&v.directBroker, "direct-broker", "Secondary daemonless ndx-netd /broker/v1/* `socket` path (requires --peer, env: ALCHAT_DIRECT_BROKER)")
 	}
 }
 
@@ -106,11 +122,40 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	if setFlags["key"] && strings.TrimSpace(v.keyID) == "" {
 		return resolvedClientConfig{}, errors.New("--key must be non-empty")
 	}
-	if setFlags["peer"] && strings.TrimSpace(v.peer) == "" {
-		return resolvedClientConfig{}, errors.New("--peer must be non-empty")
+
+	// FR-35 (F01): Validate EVERY explicit --peer assignment (and reject repeated
+	// --peer flags unambiguously) so empty/whitespace assignments can never be
+	// masked by a subsequent valid --peer flag.
+	var resolvedPeer string
+	if setFlags["peer"] || len(v.peer.values) > 0 {
+		if len(v.peer.values) == 0 {
+			return resolvedClientConfig{}, errors.New("--peer must be non-empty")
+		}
+		for _, raw := range v.peer.values {
+			if strings.TrimSpace(raw) == "" {
+				return resolvedClientConfig{}, errors.New("--peer must be non-empty")
+			}
+		}
+		if len(v.peer.values) > 1 {
+			return resolvedClientConfig{}, errors.New("--peer may only be specified once")
+		}
+		resolvedPeer = strings.TrimSpace(v.peer.values[0])
 	}
-	if setFlags["direct-broker"] && strings.TrimSpace(v.directBroker) == "" {
-		return resolvedClientConfig{}, errors.New("--direct-broker must be non-empty")
+
+	var cliDirectBroker string
+	if setFlags["direct-broker"] || len(v.directBroker.values) > 0 {
+		if len(v.directBroker.values) == 0 {
+			return resolvedClientConfig{}, errors.New("--direct-broker must be non-empty")
+		}
+		for _, raw := range v.directBroker.values {
+			if strings.TrimSpace(raw) == "" {
+				return resolvedClientConfig{}, errors.New("--direct-broker must be non-empty")
+			}
+		}
+		if len(v.directBroker.values) > 1 {
+			return resolvedClientConfig{}, errors.New("--direct-broker may only be specified once")
+		}
+		cliDirectBroker = strings.TrimSpace(v.directBroker.values[0])
 	}
 
 	// Layer 0: built-in safe defaults.
@@ -130,7 +175,7 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 		configDir:       cfgDir,
 		socketPath:      sockPath,
 		insecureNoAuth:  false,
-		peer:            strings.TrimSpace(v.peer),
+		peer:            resolvedPeer,
 		ndxReadService:  config.DefaultNDXReadService,
 		ndxWriteService: config.DefaultNDXWriteService,
 		format:          format,
@@ -302,8 +347,8 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	if setFlags["insecure-no-auth"] {
 		res.insecureNoAuth = v.insecureNoAuth
 	}
-	if setFlags["direct-broker"] {
-		res.directBroker = strings.TrimSpace(v.directBroker)
+	if setFlags["direct-broker"] || cliDirectBroker != "" {
+		res.directBroker = cliDirectBroker
 	}
 
 	cleanSock, err := uds.ValidateSocketPath(res.socketPath, ioCfg.IsWSL2)

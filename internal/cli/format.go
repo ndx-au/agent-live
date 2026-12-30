@@ -292,35 +292,144 @@ type postedMetaJSON struct {
 }
 
 // askWaitFailedJSON is emitted when `alchat ask` succeeds on Post and fails
-// during the subsequent Wait (FR-37), preserving the posted receipt so callers
-// can resume waiting without re-posting duplicates.
+// during the subsequent Wait ("posted_but_wait_failed"), OR when Post returns
+// an incomplete/inconsistent acknowledgement ("post_ack_uncertain") (FR-37),
+// preserving recovery metadata so callers do not blindly re-post duplicates.
 type askWaitFailedJSON struct {
 	Status      string           `json:"status"`
 	Error       string           `json:"error"`
 	Interrupted bool             `json:"interrupted,omitempty"`
-	EpochID     string           `json:"epoch_id"`
+	EpochID     string           `json:"epoch_id,omitempty"`
 	Room        string           `json:"room"`
 	OpID        string           `json:"op_id,omitempty"`
 	Destination *DestinationJSON `json:"destination,omitempty"`
-	Posted      *postedMetaJSON  `json:"posted"`
+	Posted      *postedMetaJSON  `json:"posted,omitempty"`
 	ResumeHint  string           `json:"resume_hint,omitempty"`
+	ResumeArgs  []string         `json:"resume_args,omitempty"`
+	InspectHint string           `json:"inspect_hint,omitempty"`
+	InspectArgs []string         `json:"inspect_args,omitempty"`
 }
 
-func buildAskResumeHint(room, from string, seq uint64, epochID, peer string) string {
-	parts := []string{
+// askRecoveryOptions captures the original routing, transport, authentication,
+// and wait-selection options for constructing faithful `alchat wait` resume or
+// `alchat read --tail` inspection recovery instructions (FR-37 / F04 / F05).
+type askRecoveryOptions struct {
+	Room             string
+	From             string
+	Seq              uint64
+	EpochID          string
+	OnlyTo           string
+	IncludeBroadcast bool
+	CursorFile       string
+	Limit            uint32
+	Peer             string
+	DirectBroker     string
+	ConfigPath       string
+	ConfigDir        string
+	Socket           string
+	KeyID            string
+	InsecureNoAuth   bool
+}
+
+func appendAskTransportArgs(args []string, opts askRecoveryOptions) []string {
+	if opts.Peer != "" {
+		args = append(args, "--peer", opts.Peer)
+	}
+	if opts.DirectBroker != "" {
+		args = append(args, "--direct-broker", opts.DirectBroker)
+	}
+	if opts.ConfigPath != "" {
+		args = append(args, "--config", opts.ConfigPath)
+	}
+	if opts.ConfigDir != "" {
+		args = append(args, "--config-dir", opts.ConfigDir)
+	}
+	if opts.Socket != "" && opts.DirectBroker == "" {
+		args = append(args, "--socket", opts.Socket)
+	}
+	if opts.KeyID != "" {
+		args = append(args, "--key", opts.KeyID)
+	}
+	if opts.InsecureNoAuth && opts.DirectBroker == "" {
+		args = append(args, "--insecure-no-auth")
+	}
+	return args
+}
+
+func buildAskResumeArgs(opts askRecoveryOptions) []string {
+	args := []string{
 		"alchat", "wait",
-		"--room", sanitizeTerminalInline(room),
-		"--from", sanitizeTerminalInline(from),
-		"--since", strconv.FormatUint(seq, 10),
+		"--room", opts.Room,
+		"--from", opts.From,
+		"--since", strconv.FormatUint(opts.Seq, 10),
 	}
-	if epochID != "" {
-		parts = append(parts, "--epoch", sanitizeTerminalInline(epochID))
+	if opts.EpochID != "" {
+		args = append(args, "--epoch", opts.EpochID)
 	}
-	parts = append(parts, "--exclude-self")
-	if peer != "" {
-		parts = append(parts, "--peer", sanitizeTerminalInline(peer))
+	args = append(args, "--exclude-self")
+	if opts.OnlyTo != "" {
+		args = append(args, "--only-to", opts.OnlyTo)
 	}
-	return strings.Join(parts, " ")
+	if opts.IncludeBroadcast {
+		args = append(args, "--include-broadcast")
+	}
+	if opts.CursorFile != "" {
+		args = append(args, "--cursor-file", opts.CursorFile)
+	}
+	if opts.Limit > 0 {
+		args = append(args, "--limit", strconv.FormatUint(uint64(opts.Limit), 10))
+	}
+	return appendAskTransportArgs(args, opts)
+}
+
+func buildAskInspectArgs(opts askRecoveryOptions) []string {
+	args := []string{
+		"alchat", "read",
+		"--room", opts.Room,
+		"--tail", "20",
+	}
+	return appendAskTransportArgs(args, opts)
+}
+
+func isShellSafeArg(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+		case c >= 'A' && c <= 'Z':
+		case c >= '0' && c <= '9':
+		case c == '.' || c == '_' || c == '/' || c == ':' || c == ',' || c == '@' || c == '+' || c == '=' || c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func shellQuoteArg(s string) string {
+	if isShellSafeArg(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func formatShellCommand(args []string) string {
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = shellQuoteArg(a)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func buildAskResumeHint(opts askRecoveryOptions) string {
+	return formatShellCommand(buildAskResumeArgs(opts))
+}
+
+func buildAskInspectHint(opts askRecoveryOptions) string {
+	return formatShellCommand(buildAskInspectArgs(opts))
 }
 
 type waitOutputJSON struct {
@@ -476,6 +585,19 @@ func appendEscapedTerminalRune(b *strings.Builder, r rune) {
 	}
 }
 
+// SanitizeTerminalInline escapes ANSI escape sequences, C0/DEL/C1 control
+// characters, Unicode line/paragraph separators, and bidi controls for
+// single-line human-readable terminal fields and CLI diagnostics (FR-36).
+func SanitizeTerminalInline(s string) string {
+	return sanitizeTerminalInline(s)
+}
+
+// SanitizeTerminalQuoted escapes terminal controls and double quotes for
+// double-quoted single-line human output and diagnostics (FR-36).
+func SanitizeTerminalQuoted(s string) string {
+	return sanitizeTerminalQuoted(s)
+}
+
 // sanitizeTerminalInline escapes ANSI escape sequences, C0/DEL/C1 control
 // characters, Unicode line/paragraph separators, and bidi controls for
 // single-line human-readable terminal fields (FR-36).
@@ -626,24 +748,29 @@ func printHumanWait(w io.Writer, out waitOutputJSON) error {
 }
 
 func printHumanAskWaitFailed(w io.Writer, out askWaitFailedJSON) error {
-	var seq uint64
-	var deliveredTo uint32
 	if out.Posted != nil {
-		seq = out.Posted.Seq
+		seq := out.Posted.Seq
 		if seq == 0 && out.Posted.Message != nil {
 			seq = out.Posted.Message.Seq
 		}
-		deliveredTo = out.Posted.DeliveredTo
-	}
-	if _, err := fmt.Fprintf(w, "posted %s #%d (destination=%s epoch=%s op_id=%s delivered_to=%d)\n",
-		sanitizeTerminalInline(out.Room),
-		seq,
-		out.Destination.humanLabel(),
-		sanitizeTerminalInline(out.EpochID),
-		sanitizeTerminalInline(out.OpID),
-		deliveredTo,
-	); err != nil {
-		return err
+		if _, err := fmt.Fprintf(w, "posted %s #%d (destination=%s epoch=%s op_id=%s delivered_to=%d)\n",
+			sanitizeTerminalInline(out.Room),
+			seq,
+			out.Destination.humanLabel(),
+			sanitizeTerminalInline(out.EpochID),
+			sanitizeTerminalInline(out.OpID),
+			out.Posted.DeliveredTo,
+		); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(w, "post_ack_uncertain %s (destination=%s op_id=%s)\n",
+			sanitizeTerminalInline(out.Room),
+			out.Destination.humanLabel(),
+			sanitizeTerminalInline(out.OpID),
+		); err != nil {
+			return err
+		}
 	}
 	if _, err := fmt.Fprintf(w, "status=%s error=%s\n",
 		sanitizeTerminalInline(out.Status),
@@ -653,6 +780,11 @@ func printHumanAskWaitFailed(w io.Writer, out askWaitFailedJSON) error {
 	}
 	if out.ResumeHint != "" {
 		if _, err := fmt.Fprintf(w, "resume: %s\n", sanitizeTerminalInline(out.ResumeHint)); err != nil {
+			return err
+		}
+	}
+	if out.InspectHint != "" {
+		if _, err := fmt.Fprintf(w, "inspect (do not re-post blindly): %s\n", sanitizeTerminalInline(out.InspectHint)); err != nil {
 			return err
 		}
 	}

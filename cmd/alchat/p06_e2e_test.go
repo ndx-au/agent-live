@@ -43,15 +43,16 @@ type mockNDXNetd struct {
 	localID  brokerclient.ID
 	remoteID brokerclient.ID
 
-	mu         sync.Mutex
-	targetSock string
-	nonces     map[string]bool
-	nextNonce  atomic.Uint64
-	callCount  atomic.Int64
-	waitCount  atomic.Int64
-	staleMode  atomic.Bool
-	c1OnlyMode atomic.Bool
-	c2OnlyMode atomic.Bool
+	mu              sync.Mutex
+	targetSock      string
+	postRespMutator func(status int, body []byte) (int, []byte)
+	nonces          map[string]bool
+	nextNonce       atomic.Uint64
+	callCount       atomic.Int64
+	waitCount       atomic.Int64
+	staleMode       atomic.Bool
+	c1OnlyMode      atomic.Bool
+	c2OnlyMode      atomic.Bool
 }
 
 func startMockNDXNetd(t *testing.T, sockPath, targetPNX1Sock string) *mockNDXNetd {
@@ -94,6 +95,18 @@ func (m *mockNDXNetd) SetTargetSock(sock string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.targetSock = sock
+}
+
+func (m *mockNDXNetd) SetPostRespMutator(fn func(status int, body []byte) (int, []byte)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.postRespMutator = fn
+}
+
+func (m *mockNDXNetd) getPostRespMutator() func(status int, body []byte) (int, []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.postRespMutator
 }
 
 func (m *mockNDXNetd) getTargetSock() string {
@@ -287,11 +300,18 @@ func (m *mockNDXNetd) handleCall(w http.ResponseWriter, r *http.Request) {
 	for k, vals := range respMeta.Headers {
 		hdrs[k] = append([]string(nil), vals...)
 	}
+	outStatus := respMeta.Status
+	outBody := respBody
+	if op.Consequence == brokerclient.ConsequenceWrite {
+		if mut := m.getPostRespMutator(); mut != nil {
+			outStatus, outBody = mut(outStatus, outBody)
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(brokerclient.Response{
-		Status:  respMeta.Status,
+		Status:  outStatus,
 		Headers: hdrs,
-		Body:    respBody,
+		Body:    outBody,
 	})
 }
 

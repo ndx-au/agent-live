@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,6 +128,114 @@ func TestP07S01EmptyPeerFailClosedBeforeDialing(t *testing.T) {
 	}
 }
 
+func TestP07S01RepeatedPeerFlagValidationF01(t *testing.T) {
+	// Direct resolveClientConfig positive & negative coverage.
+	resolve := func(args ...string) (resolvedClientConfig, error) {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		var v clientFlagValues
+		registerClientFlags(fs, &v, true)
+		if err := fs.Parse(args); err != nil {
+			return resolvedClientConfig{}, err
+		}
+		setFlags := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+		nonTTY := false
+		return resolveClientConfig(v, setFlags, IO{
+			LookupEnv: func(string) (string, bool) { return "", false },
+			HomeDir:   func() (string, error) { return t.TempDir(), nil },
+			IsWSL2:    func() bool { return false },
+			StdoutTTY: &nonTTY,
+		})
+	}
+
+	// Positive: single valid --peer succeeds.
+	cfg, err := resolve("--peer", "peer-b")
+	if err != nil || cfg.peer != "peer-b" {
+		t.Fatalf("single valid --peer failed: cfg=%+v err=%v", cfg, err)
+	}
+
+	// Negative: empty-first, whitespace-first, equality-empty-first, empty-last,
+	// and conflicting/repeated non-empty --peer flags MUST all fail closed.
+	badPeerFlags := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"empty_first", []string{"--peer", "", "--peer", "peer-b"}, "--peer must be non-empty"},
+		{"whitespace_first", []string{"--peer", "   ", "--peer", "peer-b"}, "--peer must be non-empty"},
+		{"eq_empty_first", []string{"--peer=", "--peer", "peer-b"}, "--peer must be non-empty"},
+		{"empty_last", []string{"--peer", "peer-b", "--peer", ""}, "--peer must be non-empty"},
+		{"whitespace_last", []string{"--peer", "peer-b", "--peer", "  \t "}, "--peer must be non-empty"},
+		{"eq_empty_last", []string{"--peer", "peer-b", "--peer="}, "--peer must be non-empty"},
+		{"repeated_distinct", []string{"--peer", "peer-a", "--peer", "peer-b"}, "--peer may only be specified once"},
+		{"repeated_same", []string{"--peer", "peer-b", "--peer", "peer-b"}, "--peer may only be specified once"},
+	}
+	for _, tc := range badPeerFlags {
+		t.Run("resolve_"+tc.name, func(t *testing.T) {
+			if _, err := resolve(tc.args...); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("resolve(%v): want error containing %q, got %v", tc.args, tc.wantErr, err)
+			}
+		})
+	}
+
+	// Verify EVERY remote-capable command (say, ask, wait, watch, read, rooms, who)
+	// fails closed pre-dial with ZERO dials on every repeated/empty --peer pattern.
+	var dialCalls atomic.Int64
+	origDial := dialChatFn
+	dialChatFn = func(cfg resolvedClientConfig, ioCfg IO) (*chatConn, error) {
+		dialCalls.Add(1)
+		return origDial(cfg, ioCfg)
+	}
+	t.Cleanup(func() { dialChatFn = origDial })
+
+	remoteCmds := []struct {
+		name   string
+		fn     func([]string, IO) int
+		prefix []string
+		suffix []string
+	}{
+		{"say", RunSay, []string{"--insecure-no-auth", "--room", "repeat", "--from", "bot"}, []string{"repeat"}},
+		{"ask", RunAsk, []string{"--insecure-no-auth", "--room", "repeat", "--from", "bot", "--timeout", "0"}, []string{"repeat"}},
+		{"wait", RunWait, []string{"--insecure-no-auth", "--room", "repeat", "--from", "bot", "--since", "0", "--timeout", "0"}, nil},
+		{"watch", RunWatch, []string{"--insecure-no-auth", "--room", "repeat", "--from", "bot", "--since", "0"}, nil},
+		{"read", RunRead, []string{"--insecure-no-auth", "--room", "repeat", "--since", "0"}, nil},
+		{"rooms", RunRooms, []string{"--insecure-no-auth"}, nil},
+		{"who", RunWho, []string{"--insecure-no-auth", "--room", "repeat"}, nil},
+	}
+
+	for _, cmd := range remoteCmds {
+		for _, tc := range badPeerFlags {
+			t.Run(cmd.name+"_"+tc.name, func(t *testing.T) {
+				before := dialCalls.Load()
+				args := make([]string, 0, len(cmd.prefix)+len(tc.args)+len(cmd.suffix))
+				args = append(args, cmd.prefix...)
+				args = append(args, tc.args...)
+				args = append(args, cmd.suffix...)
+
+				var out, errBuf bytes.Buffer
+				nonTTY := false
+				code := cmd.fn(args, IO{
+					Stdin:      strings.NewReader(""),
+					Stdout:     &out,
+					Stderr:     &errBuf,
+					LookupEnv:  func(string) (string, bool) { return "", false },
+					IsStdinTTY: func() bool { return false },
+					StdoutTTY:  &nonTTY,
+				})
+				if code != 1 {
+					t.Fatalf("%s %v: expected exit 1, got %d (out=%q err=%q)", cmd.name, tc.args, code, out.String(), errBuf.String())
+				}
+				if dialCalls.Load() != before {
+					t.Fatalf("%s %v: F01 VIOLATION — dialed despite invalid --peer!", cmd.name, tc.args)
+				}
+				if !strings.Contains(errBuf.String(), tc.wantErr) {
+					t.Fatalf("%s %v: stderr missing %q, got %q", cmd.name, tc.args, tc.wantErr, errBuf.String())
+				}
+			})
+		}
+	}
+}
+
 func TestP07S01MisplacedFlagsAndLiteralBoundaries(t *testing.T) {
 	sockDir, err := os.MkdirTemp("", "alcp07f")
 	if err != nil {
@@ -184,17 +293,17 @@ func TestP07S01MisplacedFlagsAndLiteralBoundaries(t *testing.T) {
 		args    []string
 	}{
 		{"say_trailing_peer", RunSay, "say", "--peer", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "--peer", "remote"}},
-		{"say_trailing_room_eq", RunSay, "say", "--room=other", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "--room=other"}},
+		{"say_trailing_room_eq", RunSay, "say", "--room", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "--room=other"}},
 		{"say_trailing_single_dash_json", RunSay, "say", "-json", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "-json"}},
 		{"say_trailing_double_dash_json", RunSay, "say", "--json", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "--json"}},
 		{"say_trailing_help", RunSay, "say", "--help", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "--help"}},
 		{"say_trailing_h", RunSay, "say", "-h", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "-h"}},
-		{"say_trailing_single_dash_peer_eq", RunSay, "say", "-peer=remote", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "-peer=remote"}},
+		{"say_trailing_single_dash_peer_eq", RunSay, "say", "-peer", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "-peer=remote"}},
 		{"say_note_val_double_dash_not_terminator", RunSay, "say", "--peer", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "--note", "--", "hello", "--peer", "remote"}},
 		{"say_double_dash_after_text_not_terminator", RunSay, "say", "--peer", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "--", "--peer", "remote"}},
 		{"ask_trailing_timeout", RunAsk, "ask", "--timeout", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "--timeout", "120"}},
 		{"ask_trailing_peer", RunAsk, "ask", "--peer", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "--peer", "remote"}},
-		{"ask_trailing_only_to_eq", RunAsk, "ask", "--only-to=bob", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "--only-to=bob"}},
+		{"ask_trailing_only_to_eq", RunAsk, "ask", "--only-to", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "--only-to=bob"}},
 		{"ask_trailing_strict_exit", RunAsk, "ask", "-strict-exit", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "-strict-exit"}},
 		{"ask_trailing_help", RunAsk, "ask", "--help", []string{"--socket", sockPath, "--insecure-no-auth", "--room", "x", "--from", "bot", "hello", "--help"}},
 	}

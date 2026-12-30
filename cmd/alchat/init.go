@@ -67,7 +67,7 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 	}
 
 	fs := flag.NewFlagSet(cmdName, flag.ContinueOnError)
-	fs.SetOutput(ioCfg.Stderr)
+	fs.SetOutput(io.Discard)
 
 	harnessesFlag := initCSVFlag{label: "harness"}
 	roomsFlag := initCSVFlag{label: "room glob"}
@@ -97,17 +97,20 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 	fs.BoolVar(&humanFlag, "human", false, "Emit concise human-readable output")
 
 	fs.Usage = func() {
-		printInitUsage(ioCfg.Stderr, cmdName)
+		printInitUsage(fs.Output(), cmdName)
 	}
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(ioCfg.Stderr)
+			fs.Usage()
 			return 0
 		}
+		fmt.Fprintf(ioCfg.Stderr, "alchat %s: %s\n", cmdName, cli.SanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(ioCfg.Stderr, "alchat %s: unexpected positional arguments: %v\n", cmdName, fs.Args())
+		fmt.Fprintf(ioCfg.Stderr, "alchat %s: unexpected positional arguments (%d); this command accepts flags only\n", cmdName, fs.NArg())
 		return 1
 	}
 	if jsonFlag && humanFlag {
@@ -188,7 +191,7 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		PromptTTY:      promptTTY,
 	})
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat %s: %v\n", cmdName, err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat %s: %s\n", cmdName, cli.SanitizeTerminalInline(err.Error()))
 		return 1
 	}
 

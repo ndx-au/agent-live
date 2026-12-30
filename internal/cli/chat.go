@@ -22,6 +22,8 @@ import (
 	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
 	"github.com/ndx-au/agent-live/internal/grpcserver"
 	"github.com/ndx-au/agent-live/internal/hub"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var dialChatFn = dialChat
@@ -199,8 +201,10 @@ func terminatedByDoubleDash(fs *flag.FlagSet, rawArgs []string) bool {
 }
 
 // findMisplacedFlag inspects positional arguments left unparsed by fs.Parse
-// (unless "--" explicitly terminated option parsing) and returns the first
-// token that matches a registered flag name on fs or help alias (-h/--help).
+// (unless "--" explicitly terminated option parsing) and returns ONLY the flag
+// name of the first token matching a registered flag on fs or help alias
+// (-h/--help). Any "=value" suffix is stripped so diagnostics never echo
+// sensitive option values such as --note=<secret> or -note=<secret> (F02).
 func findMisplacedFlag(fs *flag.FlagSet, rawArgs []string) (string, bool) {
 	pos := fs.Args()
 	if len(pos) == 0 || terminatedByDoubleDash(fs, rawArgs) {
@@ -224,11 +228,73 @@ func findMisplacedFlag(fs *flag.FlagSet, rawArgs []string) (string, bool) {
 		if name == "" {
 			continue
 		}
+		flagOnly := tok
+		if eq := strings.IndexByte(flagOnly, '='); eq >= 0 {
+			flagOnly = flagOnly[:eq]
+		}
 		if name == "h" || name == "help" || fs.Lookup(name) != nil {
-			return tok, true
+			return flagOnly, true
 		}
 	}
 	return "", false
+}
+
+// parseSubcommandFlags suppresses raw unsanitized stdlib flag output during
+// parsing, renders usage only for explicit --help/-h, and emits a terminal-
+// sanitized diagnostic on parse errors (F03, FR-36).
+func parseSubcommandFlags(fs *flag.FlagSet, args []string, cmdLabel string, ioCfg IO) (help bool, ok bool) {
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(ioCfg.Stderr)
+			if fs.Usage != nil {
+				fs.Usage()
+			}
+			return true, false
+		}
+		fmt.Fprintf(ioCfg.Stderr, "alchat %s: %s\n", cmdLabel, sanitizeTerminalInline(err.Error()))
+		return false, false
+	}
+	return false, true
+}
+
+// reportUnexpectedPositionalArgs emits an actionable diagnostic without echoing
+// raw positional argument vectors or option values (F02, F03, SEC-05).
+func reportUnexpectedPositionalArgs(fs *flag.FlagSet, rawArgs []string, cmdLabel string, ioCfg IO) {
+	if tok, ok := findMisplacedFlag(fs, rawArgs); ok {
+		fmt.Fprintf(ioCfg.Stderr, "alchat %s: unexpected positional arguments (%d, including misplaced flag %s); place all flags directly after 'alchat %s'\n",
+			cmdLabel, fs.NArg(), sanitizeTerminalInline(tok), cmdLabel)
+		return
+	}
+	fmt.Fprintf(ioCfg.Stderr, "alchat %s: unexpected positional arguments (%d); this command accepts flags only\n", cmdLabel, fs.NArg())
+}
+
+// validatePostAck verifies that a PostResponse carries a usable, consistent
+// acknowledgement before constructing a receipt or follow-up Wait cursor (F04).
+func validatePostAck(resp *agentlivev1.PostResponse, expectedRoom, submittedOpID string) error {
+	if resp == nil || resp.GetMessage() == nil {
+		return errors.New("incomplete post acknowledgement: missing message")
+	}
+	seq := resp.GetMessage().GetSeq()
+	epoch := strings.TrimSpace(resp.GetEpochId())
+	if seq < 1 && epoch == "" {
+		return errors.New("incomplete post acknowledgement: missing message seq and epoch_id")
+	}
+	if seq < 1 {
+		return errors.New("incomplete post acknowledgement: missing or zero message seq")
+	}
+	if epoch == "" {
+		return errors.New("incomplete post acknowledgement: missing epoch_id")
+	}
+	if msgRoom := strings.TrimSpace(resp.GetMessage().GetRoom()); msgRoom != "" && msgRoom != expectedRoom {
+		return fmt.Errorf("inconsistent post acknowledgement: returned room %q does not match requested room %q", msgRoom, expectedRoom)
+	}
+	if submittedOpID != "" {
+		if respOpID := strings.TrimSpace(resp.GetMessage().GetOpId()); respOpID != "" && respOpID != submittedOpID {
+			return errors.New("inconsistent post acknowledgement: returned op_id does not match submitted op_id")
+		}
+	}
+	return nil
 }
 
 func readMessageText(positional []string, stdinFlag bool, ioCfg IO) (string, error) {
@@ -414,7 +480,6 @@ func buildWaitOutput(resp *agentlivev1.WaitResponse, singleRoom bool, posted *po
 func RunSay(args []string, ioCfg IO) int {
 	ioCfg = ioCfg.normalize()
 	fs := flag.NewFlagSet("say", flag.ContinueOnError)
-	fs.SetOutput(ioCfg.Stderr)
 
 	var (
 		common         clientFlagValues
@@ -441,8 +506,8 @@ func RunSay(args []string, ioCfg IO) int {
 	fs.BoolVar(&allowSensitive, "allow-sensitive", false, "Override client-side secret-pattern guard for sanitized examples/tests")
 	fs.BoolVar(&stdinFlag, "stdin", false, "Read multiline message text from stdin")
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if help, ok := parseSubcommandFlags(fs, args, "say", ioCfg); !ok {
+		if help {
 			return 0
 		}
 		return 1
@@ -501,19 +566,25 @@ func RunSay(args []string, ioCfg IO) int {
 	rpcCtx, cancel := context.WithTimeout(sigCtx, defaultUnaryTimeout)
 	defer cancel()
 
+	cleanRoom := strings.TrimSpace(room)
+	cleanOpID := strings.TrimSpace(opID)
 	resp, err := conn.client.Post(rpcCtx, &agentlivev1.PostRequest{
-		Room:    strings.TrimSpace(room),
+		Room:    cleanRoom,
 		From:    fromHandle,
 		To:      strings.TrimSpace(to),
 		Text:    text,
 		Kind:    kind,
 		ReplyTo: replyTo,
-		OpId:    strings.TrimSpace(opID),
+		OpId:    cleanOpID,
 		Note:    note,
 		Leave:   leave,
 		Peer:    cfg.peer,
 	})
 	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: %s\n", sanitizeTerminalInline(err.Error()))
+		return 1
+	}
+	if err := validatePostAck(resp, cleanRoom, cleanOpID); err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat say: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
@@ -552,7 +623,6 @@ func RunSay(args []string, ioCfg IO) int {
 func RunWait(args []string, ioCfg IO) int {
 	ioCfg = ioCfg.normalize()
 	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
-	fs.SetOutput(ioCfg.Stderr)
 
 	var (
 		common           clientFlagValues
@@ -587,14 +657,14 @@ func RunWait(args []string, ioCfg IO) int {
 	fs.BoolVar(&strictExit, "strict-exit", false, "Exit 2 on clean timeout instead of harness-safe 0")
 	fs.IntVar(&timeoutExitCode, "timeout-exit-code", -1, "Explicit exit code (0..255) on clean timeout")
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if help, ok := parseSubcommandFlags(fs, args, "wait", ioCfg); !ok {
+		if help {
 			return 0
 		}
 		return 1
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(ioCfg.Stderr, "alchat wait: unexpected positional arguments: %v\n", fs.Args())
+		reportUnexpectedPositionalArgs(fs, args, "wait", ioCfg)
 		return 1
 	}
 	setFlags := map[string]bool{}
@@ -736,7 +806,6 @@ func RunWait(args []string, ioCfg IO) int {
 func RunAsk(args []string, ioCfg IO) int {
 	ioCfg = ioCfg.normalize()
 	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
-	fs.SetOutput(ioCfg.Stderr)
 
 	var (
 		common           clientFlagValues
@@ -775,8 +844,27 @@ func RunAsk(args []string, ioCfg IO) int {
 	fs.BoolVar(&strictExit, "strict-exit", false, "Exit 2 on clean timeout instead of harness-safe 0")
 	fs.IntVar(&timeoutExitCode, "timeout-exit-code", -1, "Explicit exit code (0..255) on clean timeout")
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	fs.Usage = func() {
+		out := fs.Output()
+		fmt.Fprintln(out, "Usage: alchat ask [flags] [text]")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Sequentially executes Post followed by Wait starting from the posted")
+		fmt.Fprintln(out, "(epoch_id, seq) cursor with exclude_from = --from (zero self-echo).")
+		fmt.Fprintln(out, "Place all flags before positional message text (or use -- before literal text).")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Partial-failure recovery (FR-37): ask is not a single distributed transaction.")
+		fmt.Fprintln(out, "If Post succeeds and Wait fails or is interrupted, ask emits a structured")
+		fmt.Fprintln(out, "posted_but_wait_failed receipt carrying posted (epoch_id, seq, op_id, destination)")
+		fmt.Fprintln(out, "and resume_hint/resume_args so callers resume with 'alchat wait' without re-posting.")
+		fmt.Fprintln(out, "If Post returns an incomplete or inconsistent acknowledgement, ask fails closed")
+		fmt.Fprintln(out, "with post_ack_uncertain and advises inspection via 'alchat read --tail'.")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Flags:")
+		fs.PrintDefaults()
+	}
+
+	if help, ok := parseSubcommandFlags(fs, args, "ask", ioCfg); !ok {
+		if help {
 			return 0
 		}
 		return 1
@@ -871,6 +959,73 @@ func RunAsk(args []string, ioCfg IO) int {
 	defer stopSig()
 	defer closeConnOnCancel(sigCtx, conn)()
 
+	dest := effectiveDestination(cfg)
+	recoveryOpts := askRecoveryOptions{
+		Room:             cleanRoom,
+		From:             fromHandle,
+		OnlyTo:           strings.TrimSpace(onlyTo),
+		IncludeBroadcast: includeBroadcast,
+		CursorFile:       cursorFile,
+		Limit:            limitU32,
+		Peer:             cfg.peer,
+		DirectBroker:     cfg.directBroker,
+	}
+	if setFlags["config"] {
+		recoveryOpts.ConfigPath = strings.TrimSpace(common.configPath)
+	}
+	if setFlags["config-dir"] {
+		recoveryOpts.ConfigDir = strings.TrimSpace(common.configDir)
+	}
+	if setFlags["socket"] {
+		recoveryOpts.Socket = strings.TrimSpace(common.socket)
+	}
+	if setFlags["key"] {
+		recoveryOpts.KeyID = strings.TrimSpace(common.keyID)
+	}
+	if setFlags["insecure-no-auth"] && common.insecureNoAuth {
+		recoveryOpts.InsecureNoAuth = true
+	}
+
+	emitUncertainAck := func(ackErr error) int {
+		inspectArgs := buildAskInspectArgs(recoveryOpts)
+		inspectHint := formatShellCommand(inspectArgs)
+		uncertain := askWaitFailedJSON{
+			Status:      "post_ack_uncertain",
+			Error:       ackErr.Error(),
+			Room:        cleanRoom,
+			OpID:        cleanOpID,
+			Destination: dest,
+			InspectHint: inspectHint,
+			InspectArgs: inspectArgs,
+		}
+		var writeErr error
+		if cfg.format == FormatHuman {
+			writeErr = printHumanAskWaitFailed(ioCfg.Stdout, uncertain)
+		} else {
+			writeErr = writeJSON(ioCfg.Stdout, uncertain)
+		}
+		if writeErr != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat ask: failed to write uncertain-ack receipt to stdout (%s); recoverable metadata: status=%s room=%s op_id=%s destination=%s inspect=%s; ack_error=%s\n",
+				sanitizeTerminalInline(writeErr.Error()),
+				sanitizeTerminalInline(uncertain.Status),
+				sanitizeTerminalInline(cleanRoom),
+				sanitizeTerminalInline(cleanOpID),
+				dest.humanLabel(),
+				sanitizeTerminalInline(inspectHint),
+				sanitizeTerminalInline(ackErr.Error()),
+			)
+		} else {
+			fmt.Fprintf(ioCfg.Stderr, "alchat ask: post acknowledgement incomplete or inconsistent (room=%s op_id=%s destination=%s; do not repost, inspect with '%s'): %s\n",
+				sanitizeTerminalInline(cleanRoom),
+				sanitizeTerminalInline(cleanOpID),
+				dest.humanLabel(),
+				sanitizeTerminalInline(inspectHint),
+				sanitizeTerminalInline(ackErr.Error()),
+			)
+		}
+		return 1
+	}
+
 	postCtx, postCancel := context.WithTimeout(sigCtx, defaultUnaryTimeout)
 	postResp, err := conn.client.Post(postCtx, &agentlivev1.PostRequest{
 		Room:    cleanRoom,
@@ -888,23 +1043,33 @@ func RunAsk(args []string, ioCfg IO) int {
 		if sig := gotSig(); sig != nil {
 			return signalExitCode(sig)
 		}
+		// F04: codes.DataLoss indicates a remote C2 HTTP 200/201 returned an
+		// incomplete or inconsistent acknowledgement after dispatch; fail closed
+		// without entering Wait or auto-reposting, preserving submitted op_id.
+		if status.Code(err) == codes.DataLoss {
+			return emitUncertainAck(err)
+		}
 		fmt.Fprintf(ioCfg.Stderr, "alchat ask: post failed: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
+	}
+	if ackErr := validatePostAck(postResp, cleanRoom, cleanOpID); ackErr != nil {
+		return emitUncertainAck(ackErr)
 	}
 
 	postedMsg := postResp.GetMessage()
 	postedSeq := postedMsg.GetSeq()
-	postedEpoch := postResp.GetEpochId()
-	effectiveOpID := postedMsg.GetOpId()
-	if effectiveOpID == "" {
-		effectiveOpID = cleanOpID
+	postedEpoch := strings.TrimSpace(postResp.GetEpochId())
+	// Always preserve the caller's submitted op_id (validated equal when returned).
+	effectiveOpID := cleanOpID
+	postedMsgJSON := messageToJSON(postedMsg)
+	if postedMsgJSON != nil && postedMsgJSON.OpID == "" {
+		postedMsgJSON.OpID = effectiveOpID
 	}
-	dest := effectiveDestination(cfg)
 	postedMeta := &postedMetaJSON{
 		Seq:          postedSeq,
 		Room:         cleanRoom,
 		OpID:         effectiveOpID,
-		Message:      messageToJSON(postedMsg),
+		Message:      postedMsgJSON,
 		EpochID:      postedEpoch,
 		Destination:  dest,
 		Deduplicated: postResp.GetDeduplicated(),
@@ -930,13 +1095,18 @@ func RunAsk(args []string, ioCfg IO) int {
 	waitCancel()
 	if err != nil {
 		// FR-37: Post succeeded and Wait failed or was interrupted; emit a
-		// recoverable structured posted receipt so callers resume waiting
+		// recoverable structured posted receipt preserving all routing,
+		// transport, and wait-selection flags so callers resume waiting
 		// instead of re-posting duplicates.
 		sig := gotSig()
 		waitErrMsg := err.Error()
 		if sig != nil {
 			waitErrMsg = fmt.Sprintf("interrupted by signal %s: %v", sig, err)
 		}
+		recoveryOpts.Seq = postedSeq
+		recoveryOpts.EpochID = postedEpoch
+		resumeArgs := buildAskResumeArgs(recoveryOpts)
+		resumeHint := formatShellCommand(resumeArgs)
 		partial := askWaitFailedJSON{
 			Status:      "posted_but_wait_failed",
 			Error:       waitErrMsg,
@@ -946,21 +1116,37 @@ func RunAsk(args []string, ioCfg IO) int {
 			OpID:        effectiveOpID,
 			Destination: dest,
 			Posted:      postedMeta,
-			ResumeHint:  buildAskResumeHint(cleanRoom, fromHandle, postedSeq, postedEpoch, cfg.peer),
+			ResumeHint:  resumeHint,
+			ResumeArgs:  resumeArgs,
 		}
+		var writeErr error
 		if cfg.format == FormatHuman {
-			_ = printHumanAskWaitFailed(ioCfg.Stdout, partial)
+			writeErr = printHumanAskWaitFailed(ioCfg.Stdout, partial)
 		} else {
-			_ = writeJSON(ioCfg.Stdout, partial)
+			writeErr = writeJSON(ioCfg.Stdout, partial)
 		}
-		fmt.Fprintf(ioCfg.Stderr, "alchat ask: post succeeded (room=%s seq=%d epoch=%s op_id=%s destination=%s) but wait failed: %s\n",
-			sanitizeTerminalInline(cleanRoom),
-			postedSeq,
-			sanitizeTerminalInline(postedEpoch),
-			sanitizeTerminalInline(effectiveOpID),
-			dest.humanLabel(),
-			sanitizeTerminalInline(waitErrMsg),
-		)
+		if writeErr != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat ask: failed to write partial-delivery receipt to stdout (%s); recoverable receipt: status=%s room=%s seq=%d epoch=%s op_id=%s destination=%s resume=%s; wait_error=%s\n",
+				sanitizeTerminalInline(writeErr.Error()),
+				sanitizeTerminalInline(partial.Status),
+				sanitizeTerminalInline(cleanRoom),
+				postedSeq,
+				sanitizeTerminalInline(postedEpoch),
+				sanitizeTerminalInline(effectiveOpID),
+				dest.humanLabel(),
+				sanitizeTerminalInline(resumeHint),
+				sanitizeTerminalInline(waitErrMsg),
+			)
+		} else {
+			fmt.Fprintf(ioCfg.Stderr, "alchat ask: post succeeded (room=%s seq=%d epoch=%s op_id=%s destination=%s) but wait failed: %s\n",
+				sanitizeTerminalInline(cleanRoom),
+				postedSeq,
+				sanitizeTerminalInline(postedEpoch),
+				sanitizeTerminalInline(effectiveOpID),
+				dest.humanLabel(),
+				sanitizeTerminalInline(waitErrMsg),
+			)
+		}
 		if sig != nil {
 			return signalExitCode(sig)
 		}
@@ -993,7 +1179,6 @@ func RunAsk(args []string, ioCfg IO) int {
 func RunWatch(args []string, ioCfg IO) int {
 	ioCfg = ioCfg.normalize()
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
-	fs.SetOutput(ioCfg.Stderr)
 
 	var (
 		common           clientFlagValues
@@ -1020,14 +1205,14 @@ func RunWatch(args []string, ioCfg IO) int {
 	fs.BoolVar(&includeBroadcast, "include-broadcast", false, "When --only-to is set, also stream untargeted broadcasts")
 	fs.StringVar(&note, "note", "", "Optional short presence status note (<= 120 bytes)")
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if help, ok := parseSubcommandFlags(fs, args, "watch", ioCfg); !ok {
+		if help {
 			return 0
 		}
 		return 1
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(ioCfg.Stderr, "alchat watch: unexpected positional arguments: %v\n", fs.Args())
+		reportUnexpectedPositionalArgs(fs, args, "watch", ioCfg)
 		return 1
 	}
 	setFlags := map[string]bool{}
@@ -1219,7 +1404,6 @@ func RunWatch(args []string, ioCfg IO) int {
 func RunRead(args []string, ioCfg IO) int {
 	ioCfg = ioCfg.normalize()
 	fs := flag.NewFlagSet("read", flag.ContinueOnError)
-	fs.SetOutput(ioCfg.Stderr)
 
 	var (
 		common     clientFlagValues
@@ -1238,14 +1422,14 @@ func RunRead(args []string, ioCfg IO) int {
 	fs.StringVar(&epoch, "epoch", "", "Expected daemon epoch_id (for --since / --cursor-file reads)")
 	fs.UintVar(&limit, "limit", 0, "Maximum messages to return for --since reads (1..2147483647; omit for daemon default)")
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if help, ok := parseSubcommandFlags(fs, args, "read", ioCfg); !ok {
+		if help {
 			return 0
 		}
 		return 1
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(ioCfg.Stderr, "alchat read: unexpected positional arguments: %v\n", fs.Args())
+		reportUnexpectedPositionalArgs(fs, args, "read", ioCfg)
 		return 1
 	}
 	setFlags := map[string]bool{}
@@ -1253,12 +1437,12 @@ func RunRead(args []string, ioCfg IO) int {
 
 	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat read: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	cleanRoom := strings.TrimSpace(room)
 	if err := hub.ValidateRoom(cleanRoom); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat read: --room: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat read: --room: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 
@@ -1275,7 +1459,7 @@ func RunRead(args []string, ioCfg IO) int {
 	if setFlags["tail"] {
 		tailU32, err = validateTailFlag(tailN)
 		if err != nil {
-			fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+			fmt.Fprintf(ioCfg.Stderr, "alchat read: %s\n", sanitizeTerminalInline(err.Error()))
 			return 1
 		}
 	}
@@ -1289,7 +1473,7 @@ func RunRead(args []string, ioCfg IO) int {
 	}
 	limitU32, err := validateLimitFlag(setFlags["limit"], limit)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat read: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 
@@ -1301,7 +1485,7 @@ func RunRead(args []string, ioCfg IO) int {
 		cursorFile = strings.TrimSpace(cursorFile)
 		cf, cfExisted, err = LoadCursorFile(cursorFile)
 		if err != nil {
-			fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+			fmt.Fprintf(ioCfg.Stderr, "alchat read: %s\n", sanitizeTerminalInline(err.Error()))
 			return 1
 		}
 	}
@@ -1350,7 +1534,7 @@ func RunRead(args []string, ioCfg IO) int {
 		if setFlags["since"] {
 			since, err = parseSinceSpec(sinceStr)
 			if err != nil {
-				fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+				fmt.Fprintf(ioCfg.Stderr, "alchat read: %s\n", sanitizeTerminalInline(err.Error()))
 				return 1
 			}
 		} else if cfExisted {
@@ -1413,7 +1597,7 @@ func RunRead(args []string, ioCfg IO) int {
 
 	if cursorFile != "" && respStatus == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK {
 		if err := persistCursorProgress(cursorFile, cf, out.EpochID, map[string]uint64{cleanRoom: out.NextSeq}); err != nil {
-			fmt.Fprintf(ioCfg.Stderr, "alchat read: save cursor file: %v\n", err)
+			fmt.Fprintf(ioCfg.Stderr, "alchat read: save cursor file: %s\n", sanitizeTerminalInline(err.Error()))
 			return 1
 		}
 	}
@@ -1424,19 +1608,18 @@ func RunRead(args []string, ioCfg IO) int {
 func RunRooms(args []string, ioCfg IO) int {
 	ioCfg = ioCfg.normalize()
 	fs := flag.NewFlagSet("rooms", flag.ContinueOnError)
-	fs.SetOutput(ioCfg.Stderr)
 
 	var common clientFlagValues
 	registerClientFlags(fs, &common, true)
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if help, ok := parseSubcommandFlags(fs, args, "rooms", ioCfg); !ok {
+		if help {
 			return 0
 		}
 		return 1
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: unexpected positional arguments: %v\n", fs.Args())
+		reportUnexpectedPositionalArgs(fs, args, "rooms", ioCfg)
 		return 1
 	}
 	setFlags := map[string]bool{}
@@ -1444,7 +1627,7 @@ func RunRooms(args []string, ioCfg IO) int {
 
 	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 
@@ -1495,7 +1678,7 @@ func RunRooms(args []string, ioCfg IO) int {
 		return 0
 	}
 	if err := writeJSON(ioCfg.Stdout, out); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: write output: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: write output: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	return 0
@@ -1505,7 +1688,6 @@ func RunRooms(args []string, ioCfg IO) int {
 func RunWho(args []string, ioCfg IO) int {
 	ioCfg = ioCfg.normalize()
 	fs := flag.NewFlagSet("who", flag.ContinueOnError)
-	fs.SetOutput(ioCfg.Stderr)
 
 	var (
 		common clientFlagValues
@@ -1514,14 +1696,14 @@ func RunWho(args []string, ioCfg IO) int {
 	registerClientFlags(fs, &common, true)
 	fs.StringVar(&room, "room", "", "Target room slug (required)")
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if help, ok := parseSubcommandFlags(fs, args, "who", ioCfg); !ok {
+		if help {
 			return 0
 		}
 		return 1
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(ioCfg.Stderr, "alchat who: unexpected positional arguments: %v\n", fs.Args())
+		reportUnexpectedPositionalArgs(fs, args, "who", ioCfg)
 		return 1
 	}
 	setFlags := map[string]bool{}
@@ -1529,12 +1711,12 @@ func RunWho(args []string, ioCfg IO) int {
 
 	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat who: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat who: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	cleanRoom := strings.TrimSpace(room)
 	if err := hub.ValidateRoom(cleanRoom); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat who: --room: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat who: --room: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 
@@ -1592,7 +1774,7 @@ func RunWho(args []string, ioCfg IO) int {
 		return 0
 	}
 	if err := writeJSON(ioCfg.Stdout, out); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat who: write output: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat who: write output: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	return 0
@@ -1602,7 +1784,6 @@ func RunWho(args []string, ioCfg IO) int {
 func RunLeave(args []string, ioCfg IO) int {
 	ioCfg = ioCfg.normalize()
 	fs := flag.NewFlagSet("leave", flag.ContinueOnError)
-	fs.SetOutput(ioCfg.Stderr)
 
 	var (
 		common clientFlagValues
@@ -1613,14 +1794,14 @@ func RunLeave(args []string, ioCfg IO) int {
 	fs.StringVar(&room, "room", "", "Target room slug (required)")
 	fs.StringVar(&from, "from", "", "Handle to clear presence for (required, or set ALCHAT_FROM)")
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if help, ok := parseSubcommandFlags(fs, args, "leave", ioCfg); !ok {
+		if help {
 			return 0
 		}
 		return 1
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(ioCfg.Stderr, "alchat leave: unexpected positional arguments: %v\n", fs.Args())
+		reportUnexpectedPositionalArgs(fs, args, "leave", ioCfg)
 		return 1
 	}
 	setFlags := map[string]bool{}
@@ -1628,17 +1809,17 @@ func RunLeave(args []string, ioCfg IO) int {
 
 	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat leave: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat leave: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	cleanRoom := strings.TrimSpace(room)
 	if err := hub.ValidateRoom(cleanRoom); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat leave: --room: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat leave: --room: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	fromHandle, err := resolveFromHandle(setFlags["from"], from, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat leave: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat leave: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 
@@ -1676,7 +1857,7 @@ func RunLeave(args []string, ioCfg IO) int {
 		return 0
 	}
 	if err := writeJSON(ioCfg.Stdout, out); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat leave: write output: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat leave: write output: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	return 0
@@ -1686,7 +1867,6 @@ func RunLeave(args []string, ioCfg IO) int {
 func RunClear(args []string, ioCfg IO) int {
 	ioCfg = ioCfg.normalize()
 	fs := flag.NewFlagSet("clear", flag.ContinueOnError)
-	fs.SetOutput(ioCfg.Stderr)
 
 	var (
 		common clientFlagValues
@@ -1697,14 +1877,14 @@ func RunClear(args []string, ioCfg IO) int {
 	fs.StringVar(&room, "room", "", "Single room slug to clear locally (mutually exclusive with --all)")
 	fs.BoolVar(&all, "all", false, "Clear all rooms locally (mutually exclusive with --room)")
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if help, ok := parseSubcommandFlags(fs, args, "clear", ioCfg); !ok {
+		if help {
 			return 0
 		}
 		return 1
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(ioCfg.Stderr, "alchat clear: unexpected positional arguments: %v\n", fs.Args())
+		reportUnexpectedPositionalArgs(fs, args, "clear", ioCfg)
 		return 1
 	}
 	setFlags := map[string]bool{}
@@ -1712,7 +1892,7 @@ func RunClear(args []string, ioCfg IO) int {
 
 	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat clear: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat clear: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	// FR-16 / Known-Bad Control 3a: strictly reject --peer and --direct-broker, missing target, or conflicting target.
@@ -1736,7 +1916,7 @@ func RunClear(args []string, ioCfg IO) int {
 	cleanRoom := strings.TrimSpace(room)
 	if hasRoom {
 		if err := hub.ValidateRoom(cleanRoom); err != nil {
-			fmt.Fprintf(ioCfg.Stderr, "alchat clear: --room: %v\n", err)
+			fmt.Fprintf(ioCfg.Stderr, "alchat clear: --room: %s\n", sanitizeTerminalInline(err.Error()))
 			return 1
 		}
 	}
@@ -1773,7 +1953,7 @@ func RunClear(args []string, ioCfg IO) int {
 		return 0
 	}
 	if err := writeJSON(ioCfg.Stdout, out); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat clear: write output: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat clear: write output: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	return 0
@@ -1783,19 +1963,18 @@ func RunClear(args []string, ioCfg IO) int {
 func RunStatus(args []string, ioCfg IO) int {
 	ioCfg = ioCfg.normalize()
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	fs.SetOutput(ioCfg.Stderr)
 
 	var common clientFlagValues
 	registerClientFlags(fs, &common, false)
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if help, ok := parseSubcommandFlags(fs, args, "status", ioCfg); !ok {
+		if help {
 			return 0
 		}
 		return 1
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(ioCfg.Stderr, "alchat status: unexpected positional arguments: %v\n", fs.Args())
+		reportUnexpectedPositionalArgs(fs, args, "status", ioCfg)
 		return 1
 	}
 	setFlags := map[string]bool{}
@@ -1803,11 +1982,11 @@ func RunStatus(args []string, ioCfg IO) int {
 
 	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat status: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat status: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	if err := rejectRemotePeerStatus(cfg.peer, cfg.directBroker); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat status: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat status: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 
@@ -1862,7 +2041,7 @@ func RunStatus(args []string, ioCfg IO) int {
 		return 0
 	}
 	if err := writeJSON(ioCfg.Stdout, out); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat status: write output: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat status: write output: %s\n", sanitizeTerminalInline(err.Error()))
 		return 1
 	}
 	return 0

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -586,5 +587,457 @@ func TestP07S02PartialAskReceiptLocalWaitFailureAndSanitizedError(t *testing.T) 
 		!strings.Contains(stdout.String(), "status=posted_but_wait_failed") ||
 		!strings.Contains(stdout.String(), "resume: alchat wait --room partial-local --from alice --since 2") {
 		t.Fatalf("unexpected partial ask --human output:\n%s", stdout.String())
+	}
+}
+
+func TestP07S02MisplacedNoteZeroSecretEchoF02(t *testing.T) {
+	secret := "AKIA" + "IOSFODNN7EXAMPLE"
+	var dialCalls atomic.Int64
+	origDial := dialChatFn
+	dialChatFn = func(cfg resolvedClientConfig, ioCfg IO) (*chatConn, error) {
+		dialCalls.Add(1)
+		return origDial(cfg, ioCfg)
+	}
+	t.Cleanup(func() { dialChatFn = origDial })
+
+	cases := []struct {
+		name     string
+		fn       func([]string, IO) int
+		wantHint string
+		args     []string
+	}{
+		{"say_eq_double_dash", RunSay, "misplaced flag --note", []string{"--room", "x", "--from", "bot", "hello", "--note=" + secret}},
+		{"say_eq_single_dash", RunSay, "misplaced flag -note", []string{"--room", "x", "--from", "bot", "hello", "-note=" + secret}},
+		{"say_space_double_dash", RunSay, "misplaced flag --note", []string{"--room", "x", "--from", "bot", "hello", "--note", secret}},
+		{"say_space_single_dash", RunSay, "misplaced flag -note", []string{"--room", "x", "--from", "bot", "hello", "-note", secret}},
+		{"ask_eq_double_dash", RunAsk, "misplaced flag --note", []string{"--room", "x", "--from", "bot", "hello", "--note=" + secret}},
+		{"ask_eq_single_dash", RunAsk, "misplaced flag -note", []string{"--room", "x", "--from", "bot", "hello", "-note=" + secret}},
+		{"ask_space_double_dash", RunAsk, "misplaced flag --note", []string{"--room", "x", "--from", "bot", "hello", "--note", secret}},
+		{"ask_space_single_dash", RunAsk, "misplaced flag -note", []string{"--room", "x", "--from", "bot", "hello", "-note", secret}},
+		{"wait_space_double_dash", RunWait, "misplaced flag --note", []string{"--room", "x", "--from", "bot", "extra", "--note", secret}},
+		{"wait_space_single_dash", RunWait, "misplaced flag -note", []string{"--room", "x", "--from", "bot", "extra", "-note", secret}},
+		{"wait_eq_double_dash", RunWait, "misplaced flag --note", []string{"--room", "x", "--from", "bot", "extra", "--note=" + secret}},
+		{"wait_eq_single_dash", RunWait, "misplaced flag -note", []string{"--room", "x", "--from", "bot", "extra", "-note=" + secret}},
+		{"watch_space_double_dash", RunWatch, "misplaced flag --note", []string{"--room", "x", "--from", "bot", "extra", "--note", secret}},
+		{"watch_space_single_dash", RunWatch, "misplaced flag -note", []string{"--room", "x", "--from", "bot", "extra", "-note", secret}},
+		{"watch_eq_double_dash", RunWatch, "misplaced flag --note", []string{"--room", "x", "--from", "bot", "extra", "--note=" + secret}},
+		{"watch_eq_single_dash", RunWatch, "misplaced flag -note", []string{"--room", "x", "--from", "bot", "extra", "-note=" + secret}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := dialCalls.Load()
+			var stdout, stderr bytes.Buffer
+			nonTTY := false
+			code := tc.fn(tc.args, IO{
+				Stdin:      strings.NewReader(""),
+				Stdout:     &stdout,
+				Stderr:     &stderr,
+				LookupEnv:  func(string) (string, bool) { return "", false },
+				IsStdinTTY: func() bool { return false },
+				StdoutTTY:  &nonTTY,
+			})
+			if code != 1 {
+				t.Fatalf("%s: expected exit 1, got %d (out=%q err=%q)", tc.name, code, stdout.String(), stderr.String())
+			}
+			if dialCalls.Load() != before {
+				t.Fatalf("%s: F02 VIOLATION — dialed despite misplaced flag", tc.name)
+			}
+			if strings.Contains(stdout.String(), secret) || strings.Contains(stderr.String(), secret) {
+				t.Fatalf("%s: F02 SEC-05 VIOLATION — leaked secret in stdout=%q stderr=%q", tc.name, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantHint) {
+				t.Fatalf("%s: stderr missing actionable hint %q: %q", tc.name, tc.wantHint, stderr.String())
+			}
+		})
+	}
+}
+
+func TestP07S02ParserAndDiagnosticControlByteSanitizationF03(t *testing.T) {
+	badFlag := "--bad\x1b[31m\x1b]0;title\x07\u009b32m\u202e"
+	badPos := "extra\x1b[31m\x07\n[forged]\u202e"
+	badCfg := "/nonexistent/cfg\x1b[31m\x07\n[forged]\u202e.json"
+
+	cmds := []struct {
+		name string
+		fn   func([]string, IO) int
+	}{
+		{"say", RunSay},
+		{"ask", RunAsk},
+		{"wait", RunWait},
+		{"watch", RunWatch},
+		{"read", RunRead},
+		{"rooms", RunRooms},
+		{"who", RunWho},
+		{"leave", RunLeave},
+		{"clear", RunClear},
+		{"status", RunStatus},
+	}
+
+	assertCleanBytes := func(t *testing.T, label string, stdout, stderr []byte) {
+		t.Helper()
+		combined := append(append([]byte(nil), stdout...), stderr...)
+		for _, b := range []byte{0x1b, 0x07, 0x08, 0x0d, 0x7f} {
+			if bytes.IndexByte(combined, b) >= 0 {
+				t.Fatalf("%s: F03 VIOLATION — raw byte 0x%02x in %q", label, b, string(combined))
+			}
+		}
+		s := string(combined)
+		for _, seq := range []string{"\u009b", "\u202e", "\n[forged]"} {
+			if strings.Contains(s, seq) {
+				t.Fatalf("%s: F03 VIOLATION — raw control/forged sequence %q in %q", label, seq, s)
+			}
+		}
+	}
+
+	for _, cmd := range cmds {
+		// 1. Unknown flag containing raw CSI/OSC/C1/bidi controls.
+		t.Run(cmd.name+"_unknown_flag", func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			nonTTY := false
+			code := cmd.fn([]string{"--human", badFlag}, IO{
+				Stdin:      strings.NewReader(""),
+				Stdout:     &stdout,
+				Stderr:     &stderr,
+				LookupEnv:  func(string) (string, bool) { return "", false },
+				IsStdinTTY: func() bool { return false },
+				StdoutTTY:  &nonTTY,
+			})
+			if code != 1 {
+				t.Fatalf("%s unknown flag: expected exit 1, got %d", cmd.name, code)
+			}
+			assertCleanBytes(t, cmd.name+" unknown flag", stdout.Bytes(), stderr.Bytes())
+		})
+
+		// 2. Config file error containing raw ESC/BEL/newline/bidi controls.
+		t.Run(cmd.name+"_config_error", func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			nonTTY := false
+			args := []string{"--human", "--config", badCfg}
+			if cmd.name == "say" || cmd.name == "ask" {
+				args = append(args, "--room", "x", "--from", "bot", "hello")
+			}
+			code := cmd.fn(args, IO{
+				Stdin:      strings.NewReader(""),
+				Stdout:     &stdout,
+				Stderr:     &stderr,
+				LookupEnv:  func(string) (string, bool) { return "", false },
+				IsStdinTTY: func() bool { return false },
+				StdoutTTY:  &nonTTY,
+			})
+			if code != 1 {
+				t.Fatalf("%s config error: expected exit 1, got %d", cmd.name, code)
+			}
+			assertCleanBytes(t, cmd.name+" config error", stdout.Bytes(), stderr.Bytes())
+		})
+
+		// 3. Unexpected positional arguments on non-text commands.
+		if cmd.name != "say" && cmd.name != "ask" {
+			t.Run(cmd.name+"_unexpected_positional", func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				nonTTY := false
+				code := cmd.fn([]string{"--human", badPos}, IO{
+					Stdin:      strings.NewReader(""),
+					Stdout:     &stdout,
+					Stderr:     &stderr,
+					LookupEnv:  func(string) (string, bool) { return "", false },
+					IsStdinTTY: func() bool { return false },
+					StdoutTTY:  &nonTTY,
+				})
+				if code != 1 {
+					t.Fatalf("%s unexpected positional: expected exit 1, got %d", cmd.name, code)
+				}
+				assertCleanBytes(t, cmd.name+" unexpected positional", stdout.Bytes(), stderr.Bytes())
+			})
+		}
+	}
+}
+
+type fakeAckClient struct {
+	agentlivev1.ChatServiceClient
+	postResp  *agentlivev1.PostResponse
+	postErr   error
+	postCalls atomic.Int64
+	waitCalls atomic.Int64
+}
+
+func (f *fakeAckClient) Post(_ context.Context, _ *agentlivev1.PostRequest, _ ...grpc.CallOption) (*agentlivev1.PostResponse, error) {
+	f.postCalls.Add(1)
+	return f.postResp, f.postErr
+}
+
+func (f *fakeAckClient) Wait(_ context.Context, _ *agentlivev1.WaitRequest, _ ...grpc.CallOption) (*agentlivev1.WaitResponse, error) {
+	f.waitCalls.Add(1)
+	return nil, errors.New("wait should never be called on invalid post ack")
+}
+
+func TestP07S02AskPostAckValidationF04(t *testing.T) {
+	curDir := t.TempDir()
+	curFile := filepath.Join(curDir, "cur.json")
+	seedCur := `{"epoch_id":"seed-e","cursors":{"missing":5}}`
+	if err := os.WriteFile(curFile, []byte(seedCur), 0o600); err != nil {
+		t.Fatalf("write seed cursor: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		postResp *agentlivev1.PostResponse
+		postErr  error
+	}{
+		{"nil_message", &agentlivev1.PostResponse{EpochId: "e1"}, nil},
+		{"zero_seq_and_empty_epoch", &agentlivev1.PostResponse{Message: &agentlivev1.Message{}}, nil},
+		{"zero_seq", &agentlivev1.PostResponse{EpochId: "e1", Message: &agentlivev1.Message{Seq: 0, Room: "missing", OpId: "original"}}, nil},
+		{"empty_epoch", &agentlivev1.PostResponse{EpochId: "", Message: &agentlivev1.Message{Seq: 1, Room: "missing", OpId: "original"}}, nil},
+		{"mismatched_op_id", &agentlivev1.PostResponse{EpochId: "e1", Message: &agentlivev1.Message{Seq: 1, Room: "missing", OpId: "another-op"}}, nil},
+		{"mismatched_room", &agentlivev1.PostResponse{EpochId: "e1", Message: &agentlivev1.Message{Seq: 1, Room: "other", OpId: "original"}}, nil},
+		{"remote_dataloss", nil, status.Error(codes.DataLoss, "incomplete remote post acknowledgement: missing message seq and epoch_id")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakeAckClient{postResp: tc.postResp, postErr: tc.postErr}
+			origDial := dialChatFn
+			dialChatFn = func(cfg resolvedClientConfig, ioCfg IO) (*chatConn, error) {
+				return &chatConn{client: fc}, nil
+			}
+			defer func() { dialChatFn = origDial }()
+
+			var stdout, stderr bytes.Buffer
+			nonTTY := false
+			code := RunAsk([]string{
+				"--insecure-no-auth",
+				"--peer", "peer-b",
+				"--room", "missing",
+				"--from", "bot",
+				"--op-id", "original",
+				"--cursor-file", curFile,
+				"query",
+			}, IO{
+				Stdin:      strings.NewReader(""),
+				Stdout:     &stdout,
+				Stderr:     &stderr,
+				LookupEnv:  func(string) (string, bool) { return "", false },
+				IsStdinTTY: func() bool { return false },
+				StdoutTTY:  &nonTTY,
+			})
+			if code != 1 {
+				t.Fatalf("%s: expected exit 1, got %d (out=%q err=%q)", tc.name, code, stdout.String(), stderr.String())
+			}
+			if fc.postCalls.Load() != 1 {
+				t.Fatalf("%s: expected exactly 1 Post call (no auto-repost), got %d", tc.name, fc.postCalls.Load())
+			}
+			if fc.waitCalls.Load() != 0 {
+				t.Fatalf("%s: F04 VIOLATION — entered Wait (%d call(s)) despite invalid post ack", tc.name, fc.waitCalls.Load())
+			}
+
+			var out askWaitFailedJSON
+			if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+				t.Fatalf("%s: invalid JSON output: %v\nstdout=%q", tc.name, err, stdout.String())
+			}
+			if out.Status != "post_ack_uncertain" {
+				t.Fatalf("%s: expected status=post_ack_uncertain, got %q", tc.name, out.Status)
+			}
+			if out.OpID != "original" {
+				t.Fatalf("%s: F04 VIOLATION — submitted op_id overwritten: got %q, want %q", tc.name, out.OpID, "original")
+			}
+			if out.Destination == nil || out.Destination.Mode != "peer" || out.Destination.Peer != "peer-b" {
+				t.Fatalf("%s: destination not preserved: %+v", tc.name, out.Destination)
+			}
+			if out.Posted != nil {
+				t.Fatalf("%s: posted must be nil on uncertain ack, got %+v", tc.name, out.Posted)
+			}
+			if out.ResumeHint != "" || len(out.ResumeArgs) != 0 || strings.Contains(stdout.String(), "--since 0") {
+				t.Fatalf("%s: F04 VIOLATION — invented invalid wait resume hint: %+v", tc.name, out)
+			}
+			if !strings.Contains(out.InspectHint, "alchat read --room missing --tail 20 --peer peer-b") {
+				t.Fatalf("%s: inspect_hint missing read --tail guidance: %q", tc.name, out.InspectHint)
+			}
+			if len(out.InspectArgs) < 6 || out.InspectArgs[0] != "alchat" || out.InspectArgs[1] != "read" {
+				t.Fatalf("%s: unexpected inspect_args: %v", tc.name, out.InspectArgs)
+			}
+
+			// Cursor file must remain untouched.
+			afterCur, err := os.ReadFile(curFile)
+			if err != nil || string(afterCur) != seedCur {
+				t.Fatalf("%s: cursor file mutated: %q", tc.name, string(afterCur))
+			}
+		})
+	}
+}
+
+func TestP07S02AskResumeMetadataPreservesAllOptionsF05(t *testing.T) {
+	opts := askRecoveryOptions{
+		Room:             "recovery",
+		From:             "alice",
+		Seq:              4,
+		EpochID:          "epoch-99",
+		OnlyTo:           "alice",
+		IncludeBroadcast: true,
+		CursorFile:       "/tmp/my dir/cursor's.json",
+		Limit:            25,
+		Peer:             "peer-b",
+		DirectBroker:     "/tmp/brk.sock",
+		KeyID:            "key-a",
+	}
+	args := buildAskResumeArgs(opts)
+	hint := buildAskResumeHint(opts)
+
+	wantArgs := []string{
+		"alchat", "wait",
+		"--room", "recovery",
+		"--from", "alice",
+		"--since", "4",
+		"--epoch", "epoch-99",
+		"--exclude-self",
+		"--only-to", "alice",
+		"--include-broadcast",
+		"--cursor-file", "/tmp/my dir/cursor's.json",
+		"--limit", "25",
+		"--peer", "peer-b",
+		"--direct-broker", "/tmp/brk.sock",
+		"--key", "key-a",
+	}
+	if len(args) != len(wantArgs) {
+		t.Fatalf("resume args length mismatch:\ngot:  %q\nwant: %q", args, wantArgs)
+	}
+	for i := range wantArgs {
+		if args[i] != wantArgs[i] {
+			t.Fatalf("resume arg[%d] = %q, want %q", i, args[i], wantArgs[i])
+		}
+	}
+	if !strings.Contains(hint, `--cursor-file '/tmp/my dir/cursor'\''s.json'`) {
+		t.Fatalf("resume_hint did not shell-quote cursor path safely: %q", hint)
+	}
+	if !strings.Contains(hint, "--only-to alice --include-broadcast") || !strings.Contains(hint, "--direct-broker /tmp/brk.sock") || !strings.Contains(hint, "--key key-a") {
+		t.Fatalf("resume_hint dropped routing/selection flags: %q", hint)
+	}
+}
+
+func TestP07S02AskHelpDescribesSequentialContractF07(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	nonTTY := false
+	code := RunAsk([]string{"--help"}, IO{
+		Stdin:      strings.NewReader(""),
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		IsStdinTTY: func() bool { return false },
+		StdoutTTY:  &nonTTY,
+	})
+	if code != 0 {
+		t.Fatalf("ask --help: expected exit 0, got %d", code)
+	}
+	combined := stdout.String() + "\n" + stderr.String()
+	for _, want := range []string{
+		"Post followed by Wait",
+		"(epoch_id, seq)",
+		"posted_but_wait_failed",
+		"alchat wait",
+		"without re-posting",
+		"post_ack_uncertain",
+	} {
+		if !strings.Contains(combined, want) {
+			t.Fatalf("ask --help missing FR-37 contract phrase %q:\n%s", want, combined)
+		}
+	}
+}
+
+type enospcWriter struct{}
+
+func (enospcWriter) Write(_ []byte) (int, error) {
+	return 0, syscall.ENOSPC
+}
+
+func TestP07S02AskPartialDeliveryStdoutWriteErrorFallbackF09(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "alcp07f09")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	h, err := hub.New(hub.Config{})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	ln, err := uds.Listen(uds.ListenOptions{SocketPath: sockPath})
+	if err != nil {
+		t.Fatalf("uds.Listen: %v", err)
+	}
+	srv, err := grpcserver.New(grpcserver.Config{
+		Hub:            h,
+		InsecureNoAuth: true,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("grpcserver.New: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		<-done
+	})
+
+	curFile := filepath.Join(sockDir, "f09-cursor.json")
+	seedCur := `{"epoch_id":"` + h.EpochID() + `","cursors":{"f09-room":0}}`
+	if err := os.WriteFile(curFile, []byte(seedCur), 0o600); err != nil {
+		t.Fatalf("write seed cursor: %v", err)
+	}
+
+	// Exact Astra F09 repro: real local Hub, ENOSPC stdout writer, Wait fails via invalid --only-to "bad name"
+	// after valid Post succeeds. Test BOTH --json and --human.
+	for i, modeFlag := range []string{"--json", "--human"} {
+		t.Run("enospc_"+strings.TrimPrefix(modeFlag, "--"), func(t *testing.T) {
+			opID := "f09-op-" + strings.TrimPrefix(modeFlag, "--")
+			var stderr bytes.Buffer
+			nonTTY := false
+			code := RunAsk([]string{
+				"--socket", sockPath, "--insecure-no-auth", modeFlag,
+				"--room", "f09-room", "--from", "alice",
+				"--op-id", opID,
+				"--cursor-file", curFile,
+				"--only-to", "bad name",
+				"--timeout", "100ms",
+				"probe message",
+			}, IO{
+				Stdin:      strings.NewReader(""),
+				Stdout:     enospcWriter{},
+				Stderr:     &stderr,
+				LookupEnv:  func(string) (string, bool) { return "", false },
+				IsStdinTTY: func() bool { return false },
+				StdoutTTY:  &nonTTY,
+			})
+			if code != 1 {
+				t.Fatalf("%s ENOSPC: expected exit 1, got %d (stderr=%q)", modeFlag, code, stderr.String())
+			}
+			errOut := stderr.String()
+			assertNoRawTerminalControls(t, "f09 stderr", errOut)
+			wantSeq := "seq=" + string(rune('1'+i))
+			for _, want := range []string{
+				"failed to write partial-delivery receipt to stdout",
+				syscall.ENOSPC.Error(),
+				"status=posted_but_wait_failed",
+				"room=f09-room",
+				wantSeq,
+				"epoch=" + h.EpochID(),
+				"op_id=" + opID,
+				"destination=local",
+				"wait_error=",
+			} {
+				if !strings.Contains(errOut, want) {
+					t.Fatalf("%s ENOSPC stderr missing %q:\n%s", modeFlag, want, errOut)
+				}
+			}
+
+			// Cursor file must remain untouched.
+			afterCur, err := os.ReadFile(curFile)
+			if err != nil || string(afterCur) != seedCur {
+				t.Fatalf("%s ENOSPC mutated cursor file: %q", modeFlag, string(afterCur))
+			}
+		})
 	}
 }

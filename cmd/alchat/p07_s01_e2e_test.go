@@ -69,18 +69,30 @@ func TestP07S01CLIFlagBoundaryDestinationAndHelpE2E(t *testing.T) {
 	// -----------------------------------------------------------------------
 	t.Run("5a_empty_peer_zero_posts_zero_broker_calls", func(t *testing.T) {
 		beforeCalls := broker.callCount.Load()
-		for _, args := range [][]string{
-			{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer", "", "should-not-post"},
-			{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer", "   ", "should-not-post"},
-			{"ask", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer", "", "--timeout", "100ms", "should-not-post"},
-			{"ask", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer", "   ", "--timeout", "100ms", "should-not-post"},
+		for _, tc := range []struct {
+			wantErr string
+			args    []string
+		}{
+			{"--peer must be non-empty", []string{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer", "", "should-not-post"}},
+			{"--peer must be non-empty", []string{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer", "   ", "should-not-post"}},
+			{"--peer must be non-empty", []string{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer", "", "--peer", "peer-b", "repeat-empty-first"}},
+			{"--peer must be non-empty", []string{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer=", "--peer", "peer-b", "repeat-eq-empty-first"}},
+			{"--peer must be non-empty", []string{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer", "peer-b", "--peer", "", "repeat-empty-last"}},
+			{"--peer may only be specified once", []string{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer", "peer-a", "--peer", "peer-b", "repeat-two-peers"}},
+			{"--peer must be non-empty", []string{"ask", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer", "", "--timeout", "100ms", "should-not-post"}},
+			{"--peer must be non-empty", []string{"ask", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--peer", "   ", "--peer", "peer-b", "--timeout", "0", "repeat-space-first"}},
+			{"--peer must be non-empty", []string{"wait", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--since", "0", "--timeout", "0", "--peer", "", "--peer", "peer-b"}},
+			{"--peer must be non-empty", []string{"watch", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--from", "bot", "--since", "0", "--peer=", "--peer", "peer-b"}},
+			{"--peer must be non-empty", []string{"read", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--since", "0", "--peer", "   ", "--peer", "peer-b"}},
+			{"--peer must be non-empty", []string{"rooms", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--peer", "", "--peer", "peer-b"}},
+			{"--peer must be non-empty", []string{"who", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5a", "--peer", "peer-b", "--peer", ""}},
 		} {
-			code, out, errOut := runAlchatCmd(t, bin, envA, "", args...)
+			code, out, errOut := runAlchatCmd(t, bin, envA, "", tc.args...)
 			if code != 1 {
-				t.Fatalf("5a %v: expected exit 1, got %d (out=%q err=%q)", args, code, out, errOut)
+				t.Fatalf("5a %v: expected exit 1, got %d (out=%q err=%q)", tc.args, code, out, errOut)
 			}
-			if !strings.Contains(errOut, "--peer must be non-empty") {
-				t.Fatalf("5a %v: expected '--peer must be non-empty', got %q", args, errOut)
+			if !strings.Contains(errOut, tc.wantErr) {
+				t.Fatalf("5a %v: expected %q, got %q", tc.args, tc.wantErr, errOut)
 			}
 		}
 		if after := broker.callCount.Load(); after != beforeCalls {
@@ -120,7 +132,7 @@ func TestP07S01CLIFlagBoundaryDestinationAndHelpE2E(t *testing.T) {
 			args []string
 		}{
 			{"--peer", []string{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5b", "--from", "bot", "hello", "--peer", "peer-b"}},
-			{"--room=other", []string{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5b", "--from", "bot", "hello", "--room=other"}},
+			{"--room", []string{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5b", "--from", "bot", "hello", "--room=other"}},
 			{"-json", []string{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5b", "--from", "bot", "hello", "-json"}},
 			{"--help", []string{"say", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5b", "--from", "bot", "hello", "--help"}},
 			{"--timeout", []string{"ask", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a", "--room", "kbc5b", "--from", "bot", "hello", "--timeout", "120"}},

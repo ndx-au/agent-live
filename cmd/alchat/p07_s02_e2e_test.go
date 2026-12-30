@@ -499,4 +499,271 @@ func TestP07S02NoteGuardHumanSafetyAndPartialAskE2E(t *testing.T) {
 			t.Fatalf("unexpected SIGINT partial ask receipt: %+v", partial)
 		}
 	})
+
+	// -----------------------------------------------------------------------
+	// F04 E2E: Remote C2 HTTP 201 returning `{}` (missing seq/epoch) OR
+	// mismatched `message.op_id` fails closed with `post_ack_uncertain`
+	// WITHOUT entering Wait on --since 0 or auto-reposting, preserving the
+	// caller's submitted op_id and destination and leaving cursor-file untouched.
+	// -----------------------------------------------------------------------
+	t.Run("f04_incomplete_and_mismatched_remote_post_ack_fail_closed", func(t *testing.T) {
+		curFile := filepath.Join(dir, "f04-cursor.json")
+		seedCur := `{"epoch_id":"seed-f04","cursors":{"f04-empty":0,"f04-opid":0}}`
+		if err := os.WriteFile(curFile, []byte(seedCur), 0o600); err != nil {
+			t.Fatalf("write seed cursor: %v", err)
+		}
+
+		// Case 1: Allow PNX1 dispatch to reach Daemon B (seq 1 written), then
+		// replace HTTP 201 body with `{}`. C1 also denied.
+		broker.c2OnlyMode.Store(true)
+		defer broker.c2OnlyMode.Store(false)
+		broker.SetPostRespMutator(func(status int, _ []byte) (int, []byte) {
+			return status, []byte(`{}`)
+		})
+		defer broker.SetPostRespMutator(nil)
+
+		beforeWaits := broker.waitCount.Load()
+		code, out, errOut := runAlchatCmd(t, bin, envA, "",
+			"ask", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a",
+			"--peer", "peer-b", "--room", "f04-empty", "--from", "bot",
+			"--op-id", "orig-empty-1", "--cursor-file", curFile, "--timeout", "2s", "query-empty",
+		)
+		if code != 1 {
+			t.Fatalf("f04 empty ack: expected exit 1, got %d (out=%q err=%q)", code, out, errOut)
+		}
+		if broker.waitCount.Load() != beforeWaits {
+			t.Fatalf("f04 empty ack VIOLATION: entered remote Wait (%d -> %d)", beforeWaits, broker.waitCount.Load())
+		}
+		var emptyAck struct {
+			Status      string   `json:"status"`
+			Room        string   `json:"room"`
+			OpID        string   `json:"op_id"`
+			ResumeHint  string   `json:"resume_hint"`
+			ResumeArgs  []string `json:"resume_args"`
+			InspectHint string   `json:"inspect_hint"`
+			InspectArgs []string `json:"inspect_args"`
+			Destination struct {
+				Mode string `json:"mode"`
+				Peer string `json:"peer"`
+				Via  string `json:"via"`
+			} `json:"destination"`
+		}
+		if err := json.Unmarshal([]byte(out), &emptyAck); err != nil {
+			t.Fatalf("f04 empty ack invalid JSON: %v\nout=%q\nerr=%q", err, out, errOut)
+		}
+		if emptyAck.Status != "post_ack_uncertain" || emptyAck.OpID != "orig-empty-1" ||
+			emptyAck.Destination.Mode != "peer" || emptyAck.Destination.Peer != "peer-b" || emptyAck.Destination.Via != "daemon" {
+			t.Fatalf("f04 empty ack unexpected payload: %+v", emptyAck)
+		}
+		if emptyAck.ResumeHint != "" || len(emptyAck.ResumeArgs) != 0 || strings.Contains(out, "--since 0") {
+			t.Fatalf("f04 empty ack invented wait resume hint: %+v", emptyAck)
+		}
+		if !strings.Contains(emptyAck.InspectHint, "alchat read") || !strings.Contains(emptyAck.InspectHint, "--tail") {
+			t.Fatalf("f04 empty ack missing read --tail inspect_hint: %q", emptyAck.InspectHint)
+		}
+		// Remote Hub must have exactly 1 message (no auto-repost).
+		r1, err := daemonB.hub.Read(hub.ReadRequest{Room: "f04-empty", Since: 0, Limit: 10})
+		if err != nil || len(r1.Messages) != 1 || r1.Messages[0].OpID != "orig-empty-1" {
+			t.Fatalf("f04 empty ack remote Hub mismatch: err=%v msgs=%+v", err, r1.Messages)
+		}
+
+		// Case 2: Preserve valid response fields, but mutate message.op_id to "another-op".
+		broker.SetPostRespMutator(func(status int, body []byte) (int, []byte) {
+			var m map[string]any
+			if err := json.Unmarshal(body, &m); err == nil {
+				if msg, ok := m["message"].(map[string]any); ok {
+					msg["op_id"] = "another-op"
+				}
+				if b, err := json.Marshal(m); err == nil {
+					return status, b
+				}
+			}
+			return status, body
+		})
+
+		beforeWaits = broker.waitCount.Load()
+		code, out, errOut = runAlchatCmd(t, bin, envA, "",
+			"ask", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a",
+			"--peer", "peer-b", "--room", "f04-opid", "--from", "bot",
+			"--op-id", "original", "--cursor-file", curFile, "--timeout", "2s", "query-opid",
+		)
+		if code != 1 {
+			t.Fatalf("f04 mismatched op_id: expected exit 1, got %d (out=%q err=%q)", code, out, errOut)
+		}
+		if broker.waitCount.Load() != beforeWaits {
+			t.Fatalf("f04 mismatched op_id VIOLATION: entered remote Wait")
+		}
+		var opidAck struct {
+			Status      string   `json:"status"`
+			OpID        string   `json:"op_id"`
+			ResumeHint  string   `json:"resume_hint"`
+			InspectArgs []string `json:"inspect_args"`
+		}
+		if err := json.Unmarshal([]byte(out), &opidAck); err != nil {
+			t.Fatalf("f04 mismatched op_id invalid JSON: %v\nout=%q", err, out)
+		}
+		if opidAck.Status != "post_ack_uncertain" || opidAck.OpID != "original" || opidAck.ResumeHint != "" {
+			t.Fatalf("f04 mismatched op_id unexpected payload (must preserve 'original', never 'another-op'): %+v", opidAck)
+		}
+		if strings.Contains(out, "another-op") {
+			t.Fatalf("f04 mismatched op_id leaked mismatched op_id in stdout: %s", out)
+		}
+
+		// Cursor file must remain untouched across both F04 cases.
+		afterCur, err := os.ReadFile(curFile)
+		if err != nil || string(afterCur) != seedCur {
+			t.Fatalf("f04 mutated cursor file: %q", string(afterCur))
+		}
+
+		// Once C1 is restored, inspect_args directly executes `alchat read --tail` and finds the posted message.
+		broker.SetPostRespMutator(nil)
+		broker.c2OnlyMode.Store(false)
+		code, inspectOut, inspectErr := runAlchatCmd(t, bin, envA, "", opidAck.InspectArgs[1:]...)
+		if code != 0 || !strings.Contains(inspectOut, `"op_id":"original"`) {
+			t.Fatalf("f04 executing inspect_args failed: code=%d out=%q err=%q", code, inspectOut, inspectErr)
+		}
+	})
+
+	// -----------------------------------------------------------------------
+	// F05 E2E: Recovery metadata (`resume_args` & `resume_hint`) preserves
+	// original targeting filters (`--only-to`, `--include-broadcast`) AND
+	// explicit `--direct-broker` transport without relying on env defaults.
+	// -----------------------------------------------------------------------
+	t.Run("f05_recovery_preserves_filters_and_direct_broker", func(t *testing.T) {
+		broker.c2OnlyMode.Store(true)
+		defer broker.c2OnlyMode.Store(false)
+
+		// 1. Daemon-proxy peer ask with --only-to alice --include-broadcast.
+		code, out, errOut := runAlchatCmd(t, bin, envA, "",
+			"ask", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a",
+			"--peer", "peer-b", "--room", "f05-recovery", "--from", "alice",
+			"--only-to", "alice", "--include-broadcast", "--timeout", "2s", "review",
+		)
+		if code != 1 {
+			t.Fatalf("f05 peer ask expected exit 1, got %d (out=%q err=%q)", code, out, errOut)
+		}
+		var partial struct {
+			Status     string   `json:"status"`
+			ResumeHint string   `json:"resume_hint"`
+			ResumeArgs []string `json:"resume_args"`
+		}
+		if err := json.Unmarshal([]byte(out), &partial); err != nil {
+			t.Fatalf("f05 unmarshal peer partial: %v\n%s", err, out)
+		}
+		if partial.Status != "posted_but_wait_failed" || len(partial.ResumeArgs) == 0 {
+			t.Fatalf("f05 unexpected partial receipt: %+v", partial)
+		}
+		if !strings.Contains(partial.ResumeHint, "--only-to alice --include-broadcast") || !strings.Contains(partial.ResumeHint, "--peer peer-b") {
+			t.Fatalf("f05 resume_hint missing targeting or peer flags: %q", partial.ResumeHint)
+		}
+
+		// Post distractor seq 2 addressed to "other", then seq 3 addressed to "alice".
+		_, err := daemonB.hub.Post(hub.PostRequest{
+			Room:   "f05-recovery",
+			From:   "bob",
+			To:     "other",
+			Text:   "distractor for other",
+			Origin: hub.Origin{Type: hub.OriginLocal, UID: uint32(os.Geteuid()), KeyID: "host-b"},
+		})
+		if err != nil {
+			t.Fatalf("post distractor seq 2: %v", err)
+		}
+		_, err = daemonB.hub.Post(hub.PostRequest{
+			Room:   "f05-recovery",
+			From:   "bob",
+			To:     "alice",
+			Text:   "targeted reply for alice",
+			Origin: hub.Origin{Type: hub.OriginLocal, UID: uint32(os.Geteuid()), KeyID: "host-b"},
+		})
+		if err != nil {
+			t.Fatalf("post target seq 3: %v", err)
+		}
+
+		// Restore C1 and execute returned resume_args verbatim + "--timeout 0".
+		broker.c2OnlyMode.Store(false)
+		execArgs := append(append([]string(nil), partial.ResumeArgs[1:]...), "--timeout", "0")
+		code, waitOut, waitErr := runAlchatCmd(t, bin, envA, "", execArgs...)
+		if code != 0 {
+			t.Fatalf("f05 executing resume_args failed (%d): args=%v out=%q err=%q", code, execArgs, waitOut, waitErr)
+		}
+		var waitResp struct {
+			Status   string `json:"status"`
+			Messages []struct {
+				Seq  uint64 `json:"seq"`
+				To   string `json:"to"`
+				Text string `json:"text"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal([]byte(waitOut), &waitResp); err != nil {
+			t.Fatalf("f05 unmarshal resume wait: %v\n%s", err, waitOut)
+		}
+		if waitResp.Status != "ok" || len(waitResp.Messages) != 1 || waitResp.Messages[0].Seq != 3 || waitResp.Messages[0].To != "alice" {
+			t.Fatalf("f05 VIOLATION — recovery did not preserve --only-to filter! got=%+v", waitResp)
+		}
+		// Total messages on Daemon B must be exactly 3 (no duplicate writes).
+		allMsgs, err := daemonB.hub.Read(hub.ReadRequest{Room: "f05-recovery", Since: 0, Limit: 10})
+		if err != nil || len(allMsgs.Messages) != 3 {
+			t.Fatalf("f05 expected exactly 3 messages (zero duplicates), got %d (err=%v)", len(allMsgs.Messages), err)
+		}
+
+		// 2. Direct-broker ask with explicit --direct-broker and NO ALCHAT_DIRECT_BROKER env var.
+		broker.c2OnlyMode.Store(true)
+		cleanEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir}
+		code, out, errOut = runAlchatCmd(t, bin, cleanEnv, "",
+			"ask", "--direct-broker", brokerSock, "--peer", p06RemoteNDIStr,
+			"--room", "f05-direct", "--from", "alice",
+			"--only-to", "alice", "--include-broadcast", "--timeout", "2s", "direct review",
+		)
+		if code != 1 {
+			t.Fatalf("f05 direct-broker ask expected exit 1, got %d (out=%q err=%q)", code, out, errOut)
+		}
+		var directPartial struct {
+			Status     string   `json:"status"`
+			ResumeHint string   `json:"resume_hint"`
+			ResumeArgs []string `json:"resume_args"`
+		}
+		if err := json.Unmarshal([]byte(out), &directPartial); err != nil {
+			t.Fatalf("f05 unmarshal direct partial: %v\n%s", err, out)
+		}
+		if directPartial.Status != "posted_but_wait_failed" ||
+			!strings.Contains(directPartial.ResumeHint, "--direct-broker "+brokerSock) ||
+			!strings.Contains(directPartial.ResumeHint, "--only-to alice --include-broadcast") {
+			t.Fatalf("f05 direct-broker resume_hint missing --direct-broker or filters: %+v", directPartial)
+		}
+
+		// Post distractor seq 2 to other, seq 3 to alice; restore C1 and execute resume_args with cleanEnv (NO env defaults!).
+		_, _ = daemonB.hub.Post(hub.PostRequest{
+			Room: "f05-direct", From: "bob", To: "other", Text: "direct distractor",
+			Origin: hub.Origin{Type: hub.OriginLocal, UID: uint32(os.Geteuid()), KeyID: "host-b"},
+		})
+		_, _ = daemonB.hub.Post(hub.PostRequest{
+			Room: "f05-direct", From: "bob", To: "alice", Text: "direct reply",
+			Origin: hub.Origin{Type: hub.OriginLocal, UID: uint32(os.Geteuid()), KeyID: "host-b"},
+		})
+		broker.c2OnlyMode.Store(false)
+
+		directExecArgs := append(append([]string(nil), directPartial.ResumeArgs[1:]...), "--timeout", "0")
+		code, waitOut, waitErr = runAlchatCmd(t, bin, cleanEnv, "", directExecArgs...)
+		if code != 0 {
+			t.Fatalf("f05 direct-broker resume_args failed (%d): args=%v out=%q err=%q", code, directExecArgs, waitOut, waitErr)
+		}
+		waitResp = struct {
+			Status   string `json:"status"`
+			Messages []struct {
+				Seq  uint64 `json:"seq"`
+				To   string `json:"to"`
+				Text string `json:"text"`
+			} `json:"messages"`
+		}{}
+		if err := json.Unmarshal([]byte(waitOut), &waitResp); err != nil {
+			t.Fatalf("f05 unmarshal direct resume wait: %v\n%s", err, waitOut)
+		}
+		if waitResp.Status != "ok" || len(waitResp.Messages) != 1 || waitResp.Messages[0].Seq != 3 || waitResp.Messages[0].Text != "direct reply" {
+			t.Fatalf("f05 direct-broker resume unexpected messages: %+v", waitResp)
+		}
+		allDirect, err := daemonB.hub.Read(hub.ReadRequest{Room: "f05-direct", Since: 0, Limit: 10})
+		if err != nil || len(allDirect.Messages) != 3 {
+			t.Fatalf("f05 direct-broker expected exactly 3 messages (zero duplicates), got %d (err=%v)", len(allDirect.Messages), err)
+		}
+	})
 }

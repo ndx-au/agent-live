@@ -21,6 +21,8 @@ import (
 	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
 	"github.com/ndx-au/agent-live/internal/brokerclient"
 	"github.com/ndx-au/agent-live/internal/hub"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type fakeWaitBroker struct {
@@ -366,5 +368,145 @@ func TestBrokerProxyMultiRoomWaitAndWatchF03(t *testing.T) {
 		}
 	case <-time.After(1500 * time.Millisecond):
 		t.Fatal("timed out waiting for live watch-a event")
+	}
+}
+
+func TestBrokerProxyPostAckValidationF04(t *testing.T) {
+	dir, err := os.MkdirTemp("", "grf04-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "b.sock")
+
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	localNDI := brokerclient.FormatDeviceID(brokerclient.ID{0x01})
+	remoteID := brokerclient.ID{0x02}
+	remoteNDI := brokerclient.FormatDeviceID(remoteID)
+
+	var (
+		mu       sync.Mutex
+		nextBody []byte
+		nonces   = map[string]bool{}
+		nonceSeq atomic.Uint64
+	)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/broker/v1/identity", func(w http.ResponseWriter, _ *http.Request) {
+		n := fmt.Sprintf("n-%d", nonceSeq.Add(1))
+		mu.Lock()
+		nonces[n] = true
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(brokerclient.NonceHeader, n)
+		_ = json.NewEncoder(w).Encode(brokerclient.Summary{
+			DeviceID:   localNDI,
+			Address:    netip.MustParseAddr("fd00::1"),
+			Generation: 1,
+			Peers:      1,
+		})
+	})
+	mux.HandleFunc("/broker/v1/resolve", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(brokerclient.Discovery{
+			DeviceID: remoteNDI,
+			Services: []brokerclient.ServiceRecord{
+				{Node: remoteID, Name: "agent-live-write", Protocol: 1, Port: 2, Actions: []string{"post"}, Class: 2},
+			},
+		})
+	})
+	mux.HandleFunc("/broker/v1/verify", func(w http.ResponseWriter, r *http.Request) {
+		var req brokerclient.VerifyRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(brokerclient.VerifiedService{
+			Ref:        req.ServiceRef,
+			Peer:       brokerclient.PeerIdentity{Device: remoteID, Address: netip.MustParseAddr("fd00::2")},
+			Generation: 1,
+		})
+	})
+	mux.HandleFunc("/broker/v1/call", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		body := append([]byte(nil), nextBody...)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(brokerclient.Response{
+			Status: http.StatusCreated,
+			Body:   body,
+		})
+	})
+
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+
+	bc, err := brokerclient.New(sock)
+	if err != nil {
+		t.Fatalf("brokerclient.New: %v", err)
+	}
+	defer bc.Close()
+	proxy, err := NewBrokerProxy(BrokerProxyConfig{
+		Client: bc,
+		Peers:  map[string]string{"peer-b": remoteNDI},
+	})
+	if err != nil {
+		t.Fatalf("NewBrokerProxy: %v", err)
+	}
+
+	badCases := []struct {
+		name string
+		body string
+	}{
+		{"empty_object", `{}`},
+		{"zero_seq", `{"epoch_id":"e1","message":{"seq":0,"room":"r","from":"bot","text":"hi","op_id":"orig-op"}}`},
+		{"empty_epoch", `{"epoch_id":"","message":{"seq":1,"room":"r","from":"bot","text":"hi","op_id":"orig-op"}}`},
+		{"mismatched_op_id", `{"epoch_id":"e1","message":{"seq":1,"room":"r","from":"bot","text":"hi","op_id":"another-op"}}`},
+		{"mismatched_room", `{"epoch_id":"e1","message":{"seq":1,"room":"wrong","from":"bot","text":"hi","op_id":"orig-op"}}`},
+		{"malformed_json", `{truncated`},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			nextBody = []byte(tc.body)
+			mu.Unlock()
+			resp, err := proxy.Post(context.Background(), &agentlivev1.PostRequest{
+				Peer: "peer-b",
+				Room: "r",
+				From: "bot",
+				Text: "hi",
+				OpId: "orig-op",
+			})
+			if err == nil || resp != nil {
+				t.Fatalf("%s: expected error, got resp=%+v err=%v", tc.name, resp, err)
+			}
+			if status.Code(err) != codes.DataLoss {
+				t.Fatalf("%s: expected codes.DataLoss, got %v (%v)", tc.name, status.Code(err), err)
+			}
+		})
+	}
+
+	// Positive case: valid ack omitting message.op_id preserves caller's submitted op_id.
+	mu.Lock()
+	nextBody = []byte(`{"epoch_id":"e1","message":{"seq":7,"room":"r","from":"bot","text":"hi"}}`)
+	mu.Unlock()
+	resp, err := proxy.Post(context.Background(), &agentlivev1.PostRequest{
+		Peer: "peer-b",
+		Room: "r",
+		From: "bot",
+		Text: "hi",
+		OpId: "orig-op",
+	})
+	if err != nil {
+		t.Fatalf("valid ack failed: %v", err)
+	}
+	if resp.GetEpochId() != "e1" || resp.GetMessage().GetSeq() != 7 || resp.GetMessage().GetOpId() != "orig-op" {
+		t.Fatalf("unexpected valid ack response: %+v", resp)
 	}
 }

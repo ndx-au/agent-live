@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import os
 import re
 import subprocess
@@ -7,6 +8,32 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK_SCRIPT = ROOT / "scripts" / "check-docs-flags.sh"
+
+
+def _yaml_safe_load(text: str):
+    """Parse YAML using real PyYAML yaml.safe_load.
+
+    Uses in-process PyYAML when available, or falls back to system
+    /usr/bin/python3 with PyYAML when invoked inside a virtualenv lacking
+    python3-yaml. Never skips or falls back to regex parsing (F06).
+    """
+    try:
+        import yaml  # type: ignore
+    except ImportError:
+        proc = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-c",
+                "import json, sys, yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))",
+            ],
+            input=text,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f"PyYAML yaml.safe_load failed: {proc.stderr.strip()}")
+        return json.loads(proc.stdout)
+    return yaml.safe_load(text)
 
 
 class TestDocsFlagsAndLinks(unittest.TestCase):
@@ -88,14 +115,25 @@ class TestDocsFlagsAndLinks(unittest.TestCase):
             m = re.match(r"^---\n(.*?)\n---\n", text, flags=re.DOTALL)
             self.assertIsNotNone(m, f"missing YAML frontmatter in {skill_md}")
             fm = m.group(1)
-            name_m = re.search(r"^name:\s*(\S+)\s*$", fm, flags=re.MULTILINE)
-            desc_m = re.search(r"^description:\s*(.+)$", fm, flags=re.MULTILINE)
-            self.assertIsNotNone(name_m, f"missing name in {skill_md}")
-            self.assertIsNotNone(desc_m, f"missing description in {skill_md}")
-            self.assertEqual(name_m.group(1), skill_md.parent.name)
-            self.assertGreater(len(desc_m.group(1).strip()), 20)
-            found.add(name_m.group(1))
+            parsed = _yaml_safe_load(fm)
+            self.assertIsInstance(parsed, dict, f"frontmatter did not parse to mapping in {skill_md}")
+            name = parsed.get("name")
+            desc = parsed.get("description")
+            self.assertIsInstance(name, str, f"missing string name in {skill_md}")
+            self.assertIsInstance(desc, str, f"missing string description in {skill_md}")
+            self.assertEqual(name, skill_md.parent.name)
+            self.assertGreater(len(desc.strip()), 20)
+            found.add(name)
         self.assertEqual(found, expected_skills)
+
+        # Known-bad control (F06): unquoted ': ' inside a plain YAML scalar
+        # MUST fail real yaml.safe_load parsing.
+        broken_unquoted_colon = (
+            "name: alchat\n"
+            "description: Legacy redirect; full 5-skill set: al-chat-orchestrator, al-chat-liaison.\n"
+        )
+        with self.assertRaises(Exception, msg="expected unquoted ': ' in YAML scalar to fail safe_load"):
+            _yaml_safe_load(broken_unquoted_colon)
 
     def test_relative_markdown_links_resolve(self):
         link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
@@ -239,6 +277,80 @@ This legacy single-file skill has been split into four focused, portable skills 
         ):
             self.assertIn(cmd, verify_section, f"Section 5 Verify Setup missing `{cmd}`")
 
+    @staticmethod
+    def _check_no_to_flag_on_wait_watch_prose(text: str) -> list[str]:
+        """Detect prose that erroneously recommends `--to` on wait/watch (F08)."""
+        errs = []
+        # Match sentences/clauses recommending `--to` alongside wait/watch without
+        # separating posting commands (`say`/`ask`) from wait/watch.
+        bad_re = re.compile(
+            r"`--to\b[^`]*`[^.\n]*?\bon\s+`?wait`?\s*/\s*`?watch`?",
+            flags=re.IGNORECASE,
+        )
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if bad_re.search(line):
+                # Allow if the line explicitly scopes `--to` to say/ask before wait/watch
+                # in a separate clause (e.g., "on posting commands (`say`/`ask`), and ... on `wait`/`watch`").
+                m = bad_re.search(line)
+                span = m.group(0).lower()
+                if "say" in span and "ask" in span:
+                    continue
+                errs.append(f"line {lineno}: invalid --to guidance on wait/watch: {line.strip()}")
+        return errs
+
+    def test_liaison_to_vs_only_to_guidance_and_recovery_parity(self):
+        liaison_md = ROOT / "deploy" / "skills" / "al-chat-liaison" / "SKILL.md"
+        liaison_text = liaison_md.read_text(encoding="utf-8")
+
+        # F08: liaison skill must scope --to to say/ask and --only-to to wait/watch.
+        errs = self._check_no_to_flag_on_wait_watch_prose(liaison_text)
+        self.assertEqual(errs, [], f"invalid --to wait/watch prose found: {errs}")
+        self.assertIn("--to <peer>` on posting commands (`say`/`ask`)", liaison_text)
+        self.assertIn("--only-to <my-handle>`", liaison_text)
+
+        # Known-bad control (F08): previous broken guidance line MUST be caught.
+        broken_line = (
+            "Use `--exclude-self`, `--to <peer>`, and `--only-to <my-handle>` "
+            "(optionally `--include-broadcast`) on `wait`/`watch` in busy rooms.\n"
+        )
+        kbc_errs = self._check_no_to_flag_on_wait_watch_prose(broken_line)
+        self.assertNotEqual(kbc_errs, [], "known-bad --to on wait/watch prose must fail check")
+
+        # Executable binary check (F08): compiled alchat wait/watch MUST reject --to
+        # and accept --only-to in --help.
+        for sub in ("wait", "watch"):
+            proc = subprocess.run(
+                [str(self.alchat_bin), sub, "--room", "x", "--from", "alice", "--to", "alice"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 1, f"expected alchat {sub} --to to fail")
+            self.assertIn("flag provided but not defined: -to", proc.stderr)
+            help_proc = subprocess.run(
+                [str(self.alchat_bin), sub, "--help"],
+                capture_output=True,
+                text=True,
+            )
+            help_out = help_proc.stdout + "\n" + help_proc.stderr
+            self.assertIn("-only-to", help_out)
+            self.assertNotRegex(help_out, r"(?m)^\s*-to\b")
+
+        # F05: liaison Section 3 ask recovery example MUST preserve --only-to and
+        # --include-broadcast used by its preceding ask example.
+        sec3_start = liaison_text.find("### 3. Post and Wait Sequentially")
+        sec4_start = liaison_text.find("### 4. Wait Across One or Multiple Rooms")
+        self.assertNotEqual(sec3_start, -1)
+        self.assertNotEqual(sec4_start, -1)
+        sec3 = liaison_text[sec3_start:sec4_start]
+        recover_pos = sec3.find("Recovering from partial `ask` failure")
+        self.assertNotEqual(recover_pos, -1)
+        recover_sec = sec3[recover_pos:]
+        self.assertIn("alchat wait", recover_sec)
+        self.assertIn('--only-to "$ALCHAT_FROM"', recover_sec)
+        self.assertIn("--include-broadcast", recover_sec)
+        self.assertIn("resume_args", recover_sec)
+        self.assertIn("post_ack_uncertain", recover_sec)
+
     def test_docs_and_skills_describe_non_transactional_ask_recovery(self):
         for rel in (
             "docs/cli-reference.md",
@@ -252,6 +364,8 @@ This legacy single-file skill has been split into four focused, portable skills 
                 f"{rel} still uses misleading atomic ask wording",
             )
             self.assertIn("posted_but_wait_failed", text, f"{rel} missing posted_but_wait_failed recovery guidance")
+            self.assertIn("post_ack_uncertain", text, f"{rel} missing post_ack_uncertain recovery guidance")
+            self.assertIn("resume_args", text, f"{rel} missing resume_args guidance")
 
 
 if __name__ == "__main__":

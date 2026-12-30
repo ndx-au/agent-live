@@ -18,6 +18,7 @@ import (
 
 	"github.com/ndx-au/agent-live/internal/auth"
 	"github.com/ndx-au/agent-live/internal/brokerclient"
+	"github.com/ndx-au/agent-live/internal/cli"
 	"github.com/ndx-au/agent-live/internal/config"
 	"github.com/ndx-au/agent-live/internal/grpcserver"
 	"github.com/ndx-au/agent-live/internal/httpcompat"
@@ -36,7 +37,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		fmt.Fprintf(stderr, "alchat serve: invalid configuration: %v\n", err)
+		fmt.Fprintf(stderr, "alchat serve: invalid configuration: %s\n", cli.SanitizeTerminalInline(err.Error()))
 		return 1
 	}
 

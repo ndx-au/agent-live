@@ -271,7 +271,7 @@ func (p *BrokerProxy) callC2(ctx context.Context, opName, peer, path, opID strin
 	}
 	if out != nil {
 		if err := json.Unmarshal(resp.Body, out); err != nil {
-			return resp.Status, status.Errorf(codes.Internal, "invalid remote JSON response: %v", err)
+			return resp.Status, status.Errorf(codes.DataLoss, "incomplete remote post acknowledgement: invalid JSON response: %v", err)
 		}
 	}
 	return resp.Status, nil
@@ -621,13 +621,51 @@ func (p *BrokerProxy) Post(ctx context.Context, req *agentlivev1.PostRequest) (*
 	if _, err := p.callC2(ctx, metrics.BrokerOpPost, req.GetPeer(), path, opID, body, &resp); err != nil {
 		return nil, err
 	}
+	if err := validateRemotePostAck(req.GetRoom(), opID, &resp); err != nil {
+		return nil, err
+	}
+	msg := resp.Message.toHub()
+	if strings.TrimSpace(msg.OpID) == "" {
+		msg.OpID = opID
+	}
 	return &agentlivev1.PostResponse{
-		Message:      hubMessageToProto(resp.Message.toHub()),
-		EpochId:      resp.EpochID,
+		Message:      hubMessageToProto(msg),
+		EpochId:      strings.TrimSpace(resp.EpochID),
 		Deduplicated: resp.Deduplicated,
 		DeliveredTo:  uint32(resp.DeliveredTo),
 		Peers:        pnx1PeersToProto(resp.Peers),
 	}, nil
+}
+
+// validateRemotePostAck enforces strict post-acknowledgement integrity on remote
+// C2 HTTP 200/201 responses (FR-37 / F04). Returning codes.DataLoss distinguishes
+// an uncertain post-write acknowledgement from a pre-write failure so callers
+// fail closed without entering Wait on --since 0 or auto-reposting.
+func validateRemotePostAck(expectedRoom, submittedOpID string, resp *pnx1PostResponseJSON) error {
+	if resp == nil {
+		return status.Error(codes.DataLoss, "incomplete remote post acknowledgement: empty response")
+	}
+	seq := resp.Message.Seq
+	epoch := strings.TrimSpace(resp.EpochID)
+	if seq < 1 && epoch == "" {
+		return status.Error(codes.DataLoss, "incomplete remote post acknowledgement: missing message seq and epoch_id")
+	}
+	if seq < 1 {
+		return status.Error(codes.DataLoss, "incomplete remote post acknowledgement: missing or zero message seq")
+	}
+	if epoch == "" {
+		return status.Error(codes.DataLoss, "incomplete remote post acknowledgement: missing epoch_id")
+	}
+	if msgRoom := strings.TrimSpace(resp.Message.Room); msgRoom != "" && msgRoom != expectedRoom {
+		return status.Errorf(codes.DataLoss, "inconsistent remote post acknowledgement: returned room %q does not match requested room %q", msgRoom, expectedRoom)
+	}
+	if respOpID := strings.TrimSpace(resp.Message.OpID); respOpID != "" && respOpID != submittedOpID {
+		return status.Error(codes.DataLoss, "inconsistent remote post acknowledgement: returned op_id does not match submitted op_id")
+	}
+	if resp.DeliveredTo < 0 {
+		return status.Error(codes.DataLoss, "inconsistent remote post acknowledgement: negative delivered_to count")
+	}
+	return nil
 }
 
 type proxyWaitRoomState struct {
