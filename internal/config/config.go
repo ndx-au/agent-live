@@ -26,14 +26,14 @@ import (
 
 // Default operational settings for alchat serve (OPS-01, OPS-02, OPS-03).
 const (
-	DefaultConfigFileName    = "config.json"
-	DefaultSocketMode        = os.FileMode(0o600)
-	DefaultLogFormat         = "text"
-	DefaultLogLevel          = "info"
-	DefaultDrainTimeout      = 2 * time.Second
-	DefaultMinAutoMemoryLim  = int64(128 * 1024 * 1024) // 128 MiB floor
-	DefaultAuthModeRequired  = "required"
-	AuthModeInsecureNoAuth   = "insecure-no-auth"
+	DefaultConfigFileName   = "config.json"
+	DefaultSocketMode       = os.FileMode(0o600)
+	DefaultLogFormat        = "text"
+	DefaultLogLevel         = "info"
+	DefaultDrainTimeout     = 2 * time.Second
+	DefaultMinAutoMemoryLim = int64(128 * 1024 * 1024) // 128 MiB floor
+	DefaultAuthModeRequired = "required"
+	AuthModeInsecureNoAuth  = "insecure-no-auth"
 )
 
 // ServeConfig holds the fully resolved and validated configuration for alchat serve.
@@ -246,9 +246,20 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 		cliSet[f.Name] = true
 	})
 
-	// Reject directly conflicting CLI auth flags.
-	if cliSet["auth"] && cliSet["insecure-no-auth"] && cliInsecureNoAuth && strings.TrimSpace(cliAuth) == DefaultAuthModeRequired {
+	// Reject directly conflicting CLI auth flags (case-insensitive to match applyAuthString).
+	if cliSet["auth"] && cliSet["insecure-no-auth"] && cliInsecureNoAuth && strings.EqualFold(strings.TrimSpace(cliAuth), DefaultAuthModeRequired) {
 		return nil, errors.New("conflicting flags: --auth=required cannot be combined with --insecure-no-auth")
+	}
+
+	// Reject explicit empty/whitespace --config-dir BEFORE default config.json
+	// discovery or filepath.Clean("") coercion to ".".
+	resolvedConfigDirOverride := ""
+	if cliSet["config-dir"] {
+		trimmed := strings.TrimSpace(cliConfigDir)
+		if trimmed == "" {
+			return nil, errors.New("--config-dir must be non-empty")
+		}
+		resolvedConfigDirOverride = trimmed
 	}
 
 	// Layer 0: safe built-in defaults.
@@ -258,10 +269,6 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 	}
 
 	// Determine config_dir before resolving optional default config.json path.
-	resolvedConfigDirOverride := ""
-	if cliSet["config-dir"] {
-		resolvedConfigDirOverride = cliConfigDir
-	}
 	resolvedConfigDir, err := auth.ResolveConfigDir(resolvedConfigDirOverride, getenv, opts.HomeDir)
 	if err != nil {
 		return nil, err
@@ -368,10 +375,18 @@ func loadJSONConfigFile(path string) (*jsonServeConfig, error) {
 
 func applyJSONConfig(cfg *ServeConfig, jc *jsonServeConfig) error {
 	if jc.ConfigDir != nil {
-		cfg.ConfigDir = filepath.Clean(strings.TrimSpace(*jc.ConfigDir))
+		trimmed := strings.TrimSpace(*jc.ConfigDir)
+		if trimmed == "" {
+			return errors.New("config_dir must be non-empty")
+		}
+		cfg.ConfigDir = filepath.Clean(trimmed)
 	}
 	if jc.Socket != nil {
-		cfg.SocketPath = strings.TrimSpace(*jc.Socket)
+		trimmed := strings.TrimSpace(*jc.Socket)
+		if trimmed == "" {
+			return errors.New("socket must be non-empty")
+		}
+		cfg.SocketPath = trimmed
 	}
 	if jc.SocketMode != nil {
 		m, err := ParseSocketMode(*jc.SocketMode)
@@ -700,10 +715,18 @@ type cliValues struct {
 
 func applyCLIConfig(cfg *ServeConfig, set map[string]bool, v cliValues) error {
 	if set["config-dir"] {
-		cfg.ConfigDir = filepath.Clean(strings.TrimSpace(v.configDir))
+		trimmed := strings.TrimSpace(v.configDir)
+		if trimmed == "" {
+			return errors.New("--config-dir must be non-empty")
+		}
+		cfg.ConfigDir = filepath.Clean(trimmed)
 	}
 	if set["socket"] {
-		cfg.SocketPath = strings.TrimSpace(v.socket)
+		trimmed := strings.TrimSpace(v.socket)
+		if trimmed == "" {
+			return errors.New("--socket must be non-empty")
+		}
+		cfg.SocketPath = trimmed
 	}
 	if set["socket-mode"] {
 		m, err := ParseSocketMode(v.socketMode)

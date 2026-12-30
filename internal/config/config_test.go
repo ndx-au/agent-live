@@ -159,6 +159,12 @@ func TestServeConfigFailClosedKnownBadControls(t *testing.T) {
 			{"--log-level", "verbose"},
 			{"--auth", "none"},
 			{"--auth", "required", "--insecure-no-auth"},
+			{"--auth=REQUIRED", "--insecure-no-auth"},
+			{"--auth", "Required", "--insecure-no-auth"},
+			{"--config-dir", ""},
+			{"--config-dir", "   "},
+			{"--socket", ""},
+			{"--socket", "   "},
 			{"--socket", "/" + strings.Repeat("a", 104)},
 			{"--memory-limit", "-1MiB"},
 			{"unexpected-positional"},
@@ -167,6 +173,53 @@ func TestServeConfigFailClosedKnownBadControls(t *testing.T) {
 			if _, err := LoadServeConfig(args, baseOpts); err == nil {
 				t.Fatalf("expected args %v to fail closed", args)
 			}
+		}
+	})
+
+	t.Run("empty config_dir and socket fail closed in CLI and JSON without coercing to dot", func(t *testing.T) {
+		// Even if a default config.json exists under ~/.config/alchat, explicit
+		// --config-dir "" must fail closed BEFORE reading it or calling filepath.Clean("").
+		defaultDir := filepath.Join(tmp, ".config", "alchat")
+		if err := os.MkdirAll(defaultDir, 0o700); err != nil {
+			t.Fatalf("mkdir default config dir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(defaultDir, "config.json"), []byte(`{"max_rooms": 42}`), 0o600); err != nil {
+			t.Fatalf("write default config.json: %v", err)
+		}
+		for _, args := range [][]string{
+			{"--config-dir", ""},
+			{"--config-dir", "   "},
+			{"--socket", ""},
+			{"--socket", "   "},
+		} {
+			if cfg, err := LoadServeConfig(args, baseOpts); err == nil {
+				t.Fatalf("expected args %v to fail closed, got ConfigDir=%q SocketPath=%q", args, cfg.ConfigDir, cfg.SocketPath)
+			}
+		}
+
+		jsonCases := []struct {
+			name string
+			body string
+			args []string
+		}{
+			{name: "empty_config_dir", body: `{"config_dir": ""}`},
+			{name: "whitespace_config_dir", body: `{"config_dir": "   "}`},
+			{name: "empty_socket", body: `{"socket": ""}`},
+			{name: "whitespace_socket", body: `{"socket": "   "}`},
+			{name: "empty_config_dir_with_cli_override", body: `{"config_dir": ""}`, args: []string{"--config-dir", defaultDir}},
+			{name: "empty_socket_with_cli_override", body: `{"socket": ""}`, args: []string{"--socket", "/tmp/alchat-test/live.sock"}},
+		}
+		for _, tc := range jsonCases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := filepath.Join(tmp, "empty-"+tc.name+".json")
+				if err := os.WriteFile(p, []byte(tc.body), 0o600); err != nil {
+					t.Fatalf("write %s: %v", p, err)
+				}
+				args := append([]string{"--config", p}, tc.args...)
+				if cfg, err := LoadServeConfig(args, baseOpts); err == nil {
+					t.Fatalf("expected JSON %s to fail closed, got ConfigDir=%q SocketPath=%q", tc.body, cfg.ConfigDir, cfg.SocketPath)
+				}
+			})
 		}
 	})
 
