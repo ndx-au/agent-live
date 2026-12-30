@@ -18,6 +18,8 @@ A standalone, stateless-bus, provider- and harness-agnostic realtime inter-agent
 - [PRD.md](PRD.md) — Authoritative Product Requirements Document (`FR-01`..`FR-34`, `SEC-01`..`SEC-06`, `OPS-01`..`OPS-04`, milestones `M1`–`M3`).
 - [ADR 0001](docs/decisions/0001-go-single-binary-and-ndx-netd-isolation.md) — Language selection (`Go` vs `Rust`) and `ndx-netd` privilege-separation rationale.
 - [ADR 0002](docs/decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md) — Default-ON per-harness Ed25519 authentication and encrypted `~/.config/alchat/` keystore design.
+- [Delegated Sub-Agent Workflow Guide](docs/subagent-workflow.md) — Harness-agnostic liaison playbook, Ed25519 key lifecycle, CLI flag & JSON/exit-code reference, and recovery recipes.
+- [Companion `alchat` Skill Template](deploy/skills/alchat/SKILL.md) — Drop-in skill file for delegated sub-agent harnesses.
 - [ROADMAP.md](ROADMAP.md) — Milestones (`M1`–`M3`), phases (`P00`–`P06`), exit gates, and GitHub workslice mappings.
 - [AGENTS.md](AGENTS.md) — Delivery workflow, verification rules, known-bad controls, `ROADMAP.state.json` reconciliation, commit signing, and CI runner policy.
 - [.progress/README.md](.progress/README.md) — Append-only `dotProgress` session history.
