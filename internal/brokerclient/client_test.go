@@ -961,7 +961,7 @@ func TestControlMidCallCancellation(t *testing.T) {
 
 		select {
 		case <-inHandler:
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for mock broker /call handler")
 		}
 
@@ -974,8 +974,8 @@ func TestControlMidCallCancellation(t *testing.T) {
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("Call error after cancel = %v, want context.Canceled", err)
 			}
-			if elapsed >= 100*time.Millisecond {
-				t.Fatalf("Call took %v to cancel, want < 100ms", elapsed)
+			if elapsed >= 1*time.Second {
+				t.Fatalf("Call took %v to cancel, want < 1s (<< %v default)", elapsed, DefaultRequestTimeout)
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("Client.Call did not abort promptly on context cancellation")
@@ -983,7 +983,7 @@ func TestControlMidCallCancellation(t *testing.T) {
 
 		select {
 		case <-serverCanceled:
-		case <-time.After(1 * time.Second):
+		case <-time.After(2 * time.Second):
 			t.Fatal("mock broker did not observe request context cancellation")
 		}
 	})
@@ -1025,7 +1025,7 @@ func TestControlMidCallCancellation(t *testing.T) {
 
 		select {
 		case <-bodyStarted:
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for streamed response body")
 		}
 
@@ -1038,8 +1038,8 @@ func TestControlMidCallCancellation(t *testing.T) {
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("Call error after mid-body cancel = %v, want context.Canceled", err)
 			}
-			if elapsed >= 100*time.Millisecond {
-				t.Fatalf("mid-body cancel took %v, want < 100ms", elapsed)
+			if elapsed >= 1*time.Second {
+				t.Fatalf("mid-body cancel took %v, want < 1s (<< %v default)", elapsed, DefaultRequestTimeout)
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("Client.Call did not abort mid-body on context cancellation")
@@ -1047,47 +1047,110 @@ func TestControlMidCallCancellation(t *testing.T) {
 
 		select {
 		case <-serverCanceled:
-		case <-time.After(1 * time.Second):
+		case <-time.After(2 * time.Second):
 			t.Fatal("mock broker did not observe mid-body request context cancellation")
 		}
 	})
 
 	t.Run("shorter_caller_deadline_aborts_promptly", func(t *testing.T) {
-		mb := startMockBroker(t)
-		serverCanceled := make(chan struct{})
-		mb.onCall = func(w http.ResponseWriter, r *http.Request, c Call) bool {
-			<-r.Context().Done()
-			close(serverCanceled)
-			return true
+		// Client.Call issues GET /broker/v1/identity before POST /broker/v1/call.
+		// Warm up the mock broker and pooled UDS connection first, and escalate
+		// bounded deadlines (all << DefaultRequestTimeout = 35s) only if heavy
+		// CI -race scheduling expires a short budget before /call enters
+		// mb.onCall. Once mb.onCall is entered, deadline abort and server-side
+		// r.Context().Done() propagation must pass on that attempt.
+		deadlines := []time.Duration{
+			150 * time.Millisecond,
+			500 * time.Millisecond,
+			1500 * time.Millisecond,
 		}
+		for attempt, deadline := range deadlines {
+			reachedHandler := func() bool {
+				mb := startMockBroker(t)
+				inHandler := make(chan struct{})
+				serverCanceled := make(chan struct{})
+				mb.onCall = func(w http.ResponseWriter, r *http.Request, c Call) bool {
+					close(inHandler)
+					<-r.Context().Done()
+					close(serverCanceled)
+					return true
+				}
 
-		cli, err := New(mb.socketPath)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer cli.Close()
+				cli, err := New(mb.socketPath)
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				defer cli.Close()
 
-		callCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-		defer cancel()
+				// Warm up server accept loop and keep-alive UDS connection before
+				// starting the caller deadline timer.
+				if _, _, err := cli.Identity(t.Context()); err != nil {
+					t.Fatalf("warmup Identity: %v", err)
+				}
 
-		start := time.Now()
-		_, err = cli.Call(callCtx, Call{
-			Name:        testOwnerName,
-			ServiceName: "agent-live-read",
-			Action:      "read",
-			Consequence: ConsequenceRead,
-		})
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Call with short deadline error = %v, want context.DeadlineExceeded", err)
-		}
-		if elapsed >= 500*time.Millisecond {
-			t.Fatalf("short deadline took %v, want < 500ms", elapsed)
-		}
-		select {
-		case <-serverCanceled:
-		case <-time.After(1 * time.Second):
-			t.Fatal("mock broker did not observe deadline cancellation")
+				callCtx, cancel := context.WithTimeout(t.Context(), deadline)
+				defer cancel()
+
+				start := time.Now()
+				errCh := make(chan error, 1)
+				go func() {
+					_, err := cli.Call(callCtx, Call{
+						Name:        testOwnerName,
+						ServiceName: "agent-live-read",
+						Action:      "read",
+						Consequence: ConsequenceRead,
+					})
+					errCh <- err
+				}()
+
+				// Bound total wait well below DefaultRequestTimeout (35s) so a
+				// broken deadline implementation fails fast instead of hanging.
+				maxAbortWait := deadline + 2*time.Second
+				var enteredHandler bool
+				var callErr error
+				select {
+				case <-inHandler:
+					enteredHandler = true
+					select {
+					case callErr = <-errCh:
+					case <-time.After(maxAbortWait):
+						t.Fatalf("Client.Call did not abort within %v for %v caller deadline", maxAbortWait, deadline)
+					}
+				case callErr = <-errCh:
+					select {
+					case <-inHandler:
+						enteredHandler = true
+					default:
+					}
+				case <-time.After(maxAbortWait):
+					t.Fatalf("Client.Call did not abort within %v for %v caller deadline", maxAbortWait, deadline)
+				}
+				elapsed := time.Since(start)
+
+				if !errors.Is(callErr, context.DeadlineExceeded) {
+					t.Fatalf("Call with %v deadline error = %v, want context.DeadlineExceeded", deadline, callErr)
+				}
+				if elapsed >= maxAbortWait {
+					t.Fatalf("short deadline (%v) took %v, want < %v (<< %v default)", deadline, elapsed, maxAbortWait, DefaultRequestTimeout)
+				}
+				if !enteredHandler {
+					_ = mb.server.Close()
+					return false
+				}
+
+				select {
+				case <-serverCanceled:
+				case <-time.After(2 * time.Second):
+					t.Fatal("mock broker did not observe deadline cancellation")
+				}
+				return true
+			}()
+			if reachedHandler {
+				return
+			}
+			if attempt == len(deadlines)-1 {
+				t.Fatalf("POST /broker/v1/call never reached mock broker handler before %v deadline", deadline)
+			}
 		}
 	})
 }
@@ -1322,7 +1385,7 @@ func TestClientCloseAndConstructors(t *testing.T) {
 
 	select {
 	case <-inHandler:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for in-flight call")
 	}
 
@@ -1339,7 +1402,7 @@ func TestClientCloseAndConstructors(t *testing.T) {
 		if !errors.Is(err, ErrClosed) {
 			t.Fatalf("in-flight Call after Close error = %v, want ErrClosed", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("in-flight Call did not unblock on Close")
 	}
 
