@@ -1,13 +1,13 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T00:19:37Z",
+  "reconciled_at": "2026-12-30T00:34:09Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "d71a3772d7cd3722c38c3df89fedfc9c2935d9aa55fb8ff8699ffcd1a9851972",
   "fetch_complete": true,
-  "earliest_eligible_slice": "P00-S02",
+  "earliest_eligible_slice": "P00-S04",
   "anomalies": [
-    "P00 Pass 1 independent verification returned NEEDS_FIXES (phase-fix-P00.md: F01-F04); reopened P00-S02 (#3) and P00-S03 (#4)."
+    "P00 Fix Pass 1 resolved F01-F04 on #3 and #4; phase-fix-P00.md and #5 await Pass 2 independent verification."
   ],
   "phases": {
     "P00": {
@@ -18,7 +18,7 @@
       "mapped": true,
       "integrated_acceptance_passed": false,
       "anomalies": [
-        "Pass 1 verification NEEDS_FIXES: 4 open findings (F01-F04) in phase-fix-P00.md"
+        "Fix Pass 1 complete (3e4044a, 6e623e9); awaiting Pass 2 independent verification against phase-fix-P00.md"
       ],
       "required_slices": [
         {
@@ -44,18 +44,15 @@
           "dependencies": [
             "P00-S01"
           ],
-          "state": "open",
-          "state_reason": "reopened",
-          "updated_at": "2026-12-30T00:19:33Z",
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T00:34:02Z",
           "evidence_links": [
-            "https://github.com/ndx-au/agent-live/issues/3#issuecomment-8204194573"
+            "https://github.com/ndx-au/agent-live/issues/3#issuecomment-8204194573",
+            "https://github.com/ndx-au/agent-live/issues/3#issuecomment-8204903710"
           ],
-          "blocking_links": [
-            "https://github.com/ndx-au/agent-live/issues/3#issuecomment-8204536310"
-          ],
-          "anomalies": [
-            "Reopened in Pass 1 verification: F01 (Blocker: mixed-size byte-budget silent message drop in collectBatchLocked), F04 (Minor: Wait timer expiry missing Clear cursor_reset check)"
-          ]
+          "blocking_links": [],
+          "anomalies": []
         },
         {
           "id": "P00-S03",
@@ -65,18 +62,15 @@
           "dependencies": [
             "P00-S01"
           ],
-          "state": "open",
-          "state_reason": "reopened",
-          "updated_at": "2026-12-30T00:19:36Z",
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T00:34:07Z",
           "evidence_links": [
-            "https://github.com/ndx-au/agent-live/issues/4#issuecomment-8204306043"
+            "https://github.com/ndx-au/agent-live/issues/4#issuecomment-8204306043",
+            "https://github.com/ndx-au/agent-live/issues/4#issuecomment-8204905556"
           ],
-          "blocking_links": [
-            "https://github.com/ndx-au/agent-live/issues/4#issuecomment-8204537395"
-          ],
-          "anomalies": [
-            "Reopened in Pass 1 verification: F02 (Blocker: default 60s boundary replay + NonceTTL < 2*SkewWindow CI run 52643105991 failure), F03 (Blocker: int64 MinInt64 overflow bypasses ±30s clock-skew check)"
-          ]
+          "blocking_links": [],
+          "anomalies": []
         },
         {
           "id": "P00-S04",
@@ -91,15 +85,16 @@
           "independent_verification": true,
           "state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-30T00:19:37Z",
+          "updated_at": "2026-12-30T00:34:09Z",
           "evidence_links": [
-            "https://github.com/ndx-au/agent-live/issues/5#issuecomment-8204307272"
+            "https://github.com/ndx-au/agent-live/issues/5#issuecomment-8204307272",
+            "https://github.com/ndx-au/agent-live/issues/5#issuecomment-8204907147"
           ],
           "blocking_links": [
             "https://github.com/ndx-au/agent-live/issues/5#issuecomment-8204537880"
           ],
           "anomalies": [
-            "Held open after Pass 1 NEEDS_FIXES (phase-fix-P00.md)"
+            "Awaiting Pass 2 independent verification (phase-fix-P00.md pending reviewer sign-off and deletion)"
           ]
         }
       ]
