@@ -225,7 +225,7 @@ alchat clear --all
 
 Sending `SIGINT` or `SIGTERM` to a blocked `alchat wait` or `alchat ask` immediately closes the `AF_UNIX` connection so the daemon drops `listening` presence right away without entering a `working` lease.
 
-> **Cross-host federation (`--peer`):** Remote-capable commands (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`) accept `--peer <alias-or-ndi>` to target a remote `alchat` daemon over `ndx-ip` via the local daemon proxy (or secondary `--direct-broker <sock>`). Explicit empty/whitespace `--peer ""` fails closed before dialing; `clear`, `leave`, and `status` are strictly local-only and do not accept `--peer` or `--direct-broker`. See [Installation & Service Packaging Section 10](install.md#10-m3-ndx-ip-sovereign-overlay-federation---peer----direct-broker).
+> **Cross-host federation (`--peer`):** Remote-capable commands (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`) accept `--peer <alias-or-ndi>` to target a remote `alchat` daemon over `ndx-ip` via the local daemon proxy (or secondary `--direct-broker <sock>`). Explicit empty/whitespace `--peer ""` fails closed before dialing; `clear`, `leave`, and `status` are strictly local-only and do not accept `--peer` or `--direct-broker`. See [Installation & Service Packaging Section 10](install.md#10-m3-ndx-ip-sovereign-overlay-federation---peer---ndx-broker-socket----ndx-ingress-socket).
 
 ---
 

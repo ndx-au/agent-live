@@ -3,7 +3,7 @@ game: game-02
 gate: B01
 title: "Live Two-Host ndx-netd Mode 0 / Mode 1 / Mode 2 Federation Qualification Drill"
 date_utc: "2026-12-30T14:57:05Z"
-tested_revision: "c8733c0434885007f22f2a36288e472a3b81a69a"
+tested_revision: "270fe1d0f2cfe9790bdda83f73e217b7f0373a46"
 status: "PASS"
 transport: "ndx-netd-overlay"
 modes_verified:
@@ -41,7 +41,7 @@ controls:
   control_5d_local_disconnect_aborts_polling: true
   control_5e_yaml_and_sec06_hygiene_clean: true
 interop_fixes_committed:
-  - "fix(openbsd,docs): unveil outbound ndx-broker-socket and clarify Section 10.2 bundle order (c8733c0)"
+  - "fix(openbsd,docs): unveil outbound ndx-broker-socket and clarify Section 10.2 bundle order (270fe1d)"
 daemon_shutdown_clean: true
 teardown_verified_zero_leftovers: true
 ---
@@ -50,7 +50,7 @@ teardown_verified_zero_leftovers: true
 
 ## 1. Scenario, Topology & Control `5a` Proof
 
-Closed release-blocking Gate `B01` (`P10-S03`, PRD `FR-25`..`FR-31`, `SEC-04`, `SEC-06`, `OPS-06`) by running real static `CGO_ENABLED=0` `alchat` binaries built at revision `c8733c0434885007f22f2a36288e472a3b81a69a` across two independently enrolled cross-OS hosts running real `ndx-netd`, real `ndxctl`, and real `ndx-ipd` daemons over direct UDP WireGuard + hybrid post-quantum TLS 1.3 (`X25519MLKEM768` / HTTP/2) overlay tunnels:
+Closed release-blocking Gate `B01` (`P10-S03`, PRD `FR-25`..`FR-31`, `SEC-04`, `SEC-06`, `OPS-06`) by running real static `CGO_ENABLED=0` `alchat` binaries built at revision `270fe1d0f2cfe9790bdda83f73e217b7f0373a46` across two independently enrolled cross-OS hosts running real `ndx-netd`, real `ndxctl`, and real `ndx-ipd` daemons over direct UDP WireGuard + hybrid post-quantum TLS 1.3 (`X25519MLKEM768` / HTTP/2) overlay tunnels:
 
 | Node Role | OS / Arch | Documentation IP | Redacted Device ID | Runtime Processes & Wiring |
 | --- | --- | --- | --- | --- |
@@ -109,10 +109,10 @@ Every command below ran from `host-a` via `alchat <cmd> --peer peer-b` through `
 
 ## 4. `docs/install.md` Section 10 Validation & Interop Findings
 
-Executing the `docs/install.md` Section 10 runbook end-to-end against real `ndx-netd` on Linux (`host-a`) and OpenBSD 8.0 (`host-b`) uncovered one real OpenBSD interop defect and two documentation ordering/clarity gaps, all fixed and re-verified at `c8733c0`:
+Executing the `docs/install.md` Section 10 runbook end-to-end against real `ndx-netd` on Linux (`host-a`) and OpenBSD 8.0 (`host-b`) uncovered one real OpenBSD interop defect and two documentation ordering/clarity gaps, all fixed and re-verified at `270fe1d`:
 
-1. **Real OpenBSD + `ndx-netd` interop bug fixed (`c8733c0`):** Under Section 10.1's production separate-directory layout (`/run/alchat/live.sock` vs. `/run/ndx-netd/broker.sock`), OpenBSD `alchat serve --ndx-broker-socket` locked `unveil(2)` without unveiling the outbound broker socket, causing every outbound `--peer` call to fail with `connect: no such file or directory` (`ENOENT`). Fixed by unveiling `BrokerSocket` with `"w"` (exact socket path only, preserving parent-directory isolation and omitting `"inet"` from `pledge(2)`) in `internal/platform/sandbox_plan.go` and `cmd/alchat/serve.go`, covered by unit tests (`TestOpenBSDSandboxPlanM2TransportMatrix`, `TestBuildSandboxConfigM3BrokerSocket`), and live-verified on OpenBSD 8.0 across both initial connection (`unveil_rules: 5`) and post-unlink/recreate broker restart.
-2. **`docs/install.md` Section 10.2 & 10.3 clarified (`c8733c0`):** Reordered Section 10.2 so `AddServiceSpec` / `GrantServiceSpec` run **before** the initial `ndxctl bundle build` (ensuring `bundle-1.ndx` is generation `1` matching initial `ca/pin.json` without triggering `ROLLBACK: history gap`), and explicitly documented that `device.json`'s `"Pin"` object must embed the full `enrollment.Pin` JSON from `ca/pin.json`.
+1. **Real OpenBSD + `ndx-netd` interop bug fixed (`270fe1d`):** Under Section 10.1's production separate-directory layout (`/run/alchat/live.sock` vs. `/run/ndx-netd/broker.sock`), OpenBSD `alchat serve --ndx-broker-socket` locked `unveil(2)` without unveiling the outbound broker socket, causing every outbound `--peer` call to fail with `connect: no such file or directory` (`ENOENT`). Fixed by unveiling `BrokerSocket` with `"w"` (exact socket path only, preserving parent-directory isolation and omitting `"inet"` from `pledge(2)`) in `internal/platform/sandbox_plan.go` and `cmd/alchat/serve.go`, covered by unit tests (`TestOpenBSDSandboxPlanM2TransportMatrix`, `TestBuildSandboxConfigM3BrokerSocket`), and live-verified on OpenBSD 8.0 across both initial connection (`unveil_rules: 5`) and post-unlink/recreate broker restart.
+2. **`docs/install.md` Section 10.2 & 10.3 clarified (`270fe1d`):** Reordered Section 10.2 so `AddServiceSpec` / `GrantServiceSpec` run **before** the initial `ndxctl bundle build` (ensuring `bundle-1.ndx` is generation `1` matching initial `ca/pin.json` without triggering `ROLLBACK: history gap`), and explicitly documented that `device.json`'s `"Pin"` object must embed the full `enrollment.Pin` JSON from `ca/pin.json`.
 3. **Upstream `ndx-ip` operational observation (non-blocking for `alchat`):** When restarting standalone Mode 1 `ndx-ipd` while an already-running `ndx-netd` was pinned at `generation >= 2`, `ndx-netd` logged `ROLLBACK: directory history` on reconnect because `ndx-ipd` emitted the full `[1..N]` checkpoint chain on a cold stream cursor whereas `enrollment.online()` requires a single checkpoint on same-generation renewal. At generation `1` (single checkpoint), `ndx-netd` auto-recovered cleanly in `2565 ms`. Recorded for upstream `ndx-ip` follow-up.
 
 ---
