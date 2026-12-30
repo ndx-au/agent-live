@@ -1,11 +1,11 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T03:46:11Z",
+  "reconciled_at": "2026-12-30T03:58:28Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "6eaa279cf9fd61c6342a83841a1e94900ff9dc49914d15a31b5fdc7bb04a77b5",
   "fetch_complete": true,
-  "earliest_eligible_slice": "P03-S01",
+  "earliest_eligible_slice": "P03-S04",
   "anomalies": [],
   "phases": {
     "P00": {
@@ -286,15 +286,14 @@
           "dependencies": [
             "P02-S04"
           ],
-          "state": "open",
-          "state_reason": "reopened",
-          "updated_at": "2026-12-30T03:45:43Z",
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T03:58:19Z",
           "evidence_links": [
-            "https://github.com/ndx-au/agent-live/issues/14#issuecomment-8208707871"
+            "https://github.com/ndx-au/agent-live/issues/14#issuecomment-8208707871",
+            "https://github.com/ndx-au/agent-live/issues/14#issuecomment-8209257194"
           ],
-          "blocking_links": [
-            "https://github.com/ndx-au/agent-live/issues/14#issuecomment-8209004949"
-          ],
+          "blocking_links": [],
           "anomalies": []
         },
         {
@@ -345,10 +344,11 @@
           "independent_verification": true,
           "state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-30T03:45:44Z",
+          "updated_at": "2026-12-30T03:58:21Z",
           "evidence_links": [
             "https://github.com/ndx-au/agent-live/issues/17#issuecomment-8208712155",
-            "https://github.com/ndx-au/agent-live/issues/17#issuecomment-8209005436"
+            "https://github.com/ndx-au/agent-live/issues/17#issuecomment-8209005436",
+            "https://github.com/ndx-au/agent-live/issues/17#issuecomment-8209257971"
           ],
           "blocking_links": [],
           "anomalies": []
