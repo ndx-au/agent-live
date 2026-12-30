@@ -73,6 +73,30 @@ func (pt *presenceTable) resolveFrom(origin Origin, from string) string {
 	return ""
 }
 
+// checkHandleOwnership enforces FR-46 active-handle anti-spoofing reservation:
+// after pruning expired leases, if any authenticated origin holds active
+// presence (listening, working, or reconnecting) for non-empty handle `from`
+// in `room`, any different origin attempting Post, Wait, Watch, or Leave with
+// `from` fails closed with ErrHandleInUse without mutating presence.
+func (pt *presenceTable) checkHandleOwnership(room string, caller Origin, from string, now time.Time) error {
+	if pt == nil || from == "" {
+		return nil
+	}
+	pt.prune(now)
+	for _, e := range pt.entries {
+		if e.from != from {
+			continue
+		}
+		if !e.origin.isAuthenticated() {
+			continue
+		}
+		if !sameAuthenticatedHandleOwner(e.origin, caller) {
+			return fmt.Errorf("%w: handle %q is active in room %q", ErrHandleInUse, from, room)
+		}
+	}
+	return nil
+}
+
 // setListening marks a peer as actively listening in the room (Wait/Watch).
 // Returns the presence key so callers can transition or drop the exact entry.
 func (pt *presenceTable) setListening(room string, origin Origin, from, note string, now time.Time, maxPeers int) (string, error) {

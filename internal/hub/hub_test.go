@@ -1302,3 +1302,691 @@ func TestWaitClearConcurrentWithTimerExpiry(t *testing.T) {
 		h.Shutdown()
 	}
 }
+
+func TestHighWaterRoomRecreationClearAndIdleReap(t *testing.T) {
+	originA := localOrigin(1000, 1, "codex")
+	originB := localOrigin(1000, 2, "claude-code")
+
+	t.Run("clear_room_and_clear_all_recreation_continuity_and_eviction", func(t *testing.T) {
+		h, _ := newTestHub(t, hub.Config{MaxRooms: 8})
+		epoch0 := h.EpochID()
+
+		for i := 1; i <= 42; i++ {
+			if _, err := h.Post(hub.PostRequest{Room: "proj", From: "alice", Text: fmt.Sprintf("old-%d", i), Leave: true, Origin: originA}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := h.Clear(hub.ClearRequest{Room: "proj"}); err != nil {
+			t.Fatal(err)
+		}
+		if h.EpochID() != epoch0 {
+			t.Fatalf("single Clear within max_rooms must not rotate epoch")
+		}
+		// Post 50 messages to recreated room: must receive seq 43..92.
+		for i := 1; i <= 50; i++ {
+			resp, err := h.Post(hub.PostRequest{Room: "proj", From: "alice", Text: fmt.Sprintf("new-%d", i), Leave: true, Origin: originA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Message.Seq != uint64(42+i) || resp.EpochID != epoch0 {
+				t.Fatalf("recreated msg %d got seq=%d epoch=%q, want seq=%d epoch=%q", i, resp.Message.Seq, resp.EpochID, 42+i, epoch0)
+			}
+		}
+		// Cursor at since=42 (caught up before clear) gets all 50 with evicted=false.
+		r42, err := h.Read(hub.ReadRequest{Room: "proj", Since: 42, ExpectedEpoch: epoch0})
+		if err != nil || r42.Status != hub.StatusOK || r42.Evicted || r42.CursorReset || len(r42.Messages) != 50 || r42.NextSeq != 92 {
+			t.Fatalf("Read(since=42) got err=%v status=%q evicted=%v reset=%v len=%d next=%d", err, r42.Status, r42.Evicted, r42.CursorReset, len(r42.Messages), r42.NextSeq)
+		}
+		// Cursor at since=10 (missed 11..42 prior to deletion) gets all 50 with evicted=true.
+		r10, err := h.Read(hub.ReadRequest{Room: "proj", Since: 10, ExpectedEpoch: epoch0})
+		if err != nil || r10.Status != hub.StatusOK || !r10.Evicted || r10.CursorReset || len(r10.Messages) != 50 || r10.NextSeq != 92 {
+			t.Fatalf("Read(since=10) expected evicted=true len=50, got err=%v status=%q evicted=%v reset=%v len=%d", err, r10.Status, r10.Evicted, r10.CursorReset, len(r10.Messages))
+		}
+
+		// Second room + Clear(All=true) preserves high-water marks for both rooms.
+		for i := 1; i <= 15; i++ {
+			if _, err := h.Post(hub.PostRequest{Room: "ops", From: "alice", Text: "ops", Leave: true, Origin: originA}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := h.Clear(hub.ClearRequest{All: true}); err != nil {
+			t.Fatal(err)
+		}
+		pProj, err := h.Post(hub.PostRequest{Room: "proj", From: "alice", Text: "after-all-proj", Leave: true, Origin: originA})
+		if err != nil || pProj.Message.Seq != 93 || pProj.EpochID != epoch0 {
+			t.Fatalf("proj after Clear(All) got seq=%d epoch=%q err=%v, want seq=93", pProj.Message.Seq, pProj.EpochID, err)
+		}
+		pOps, err := h.Post(hub.PostRequest{Room: "ops", From: "alice", Text: "after-all-ops", Leave: true, Origin: originA})
+		if err != nil || pOps.Message.Seq != 16 || pOps.EpochID != epoch0 {
+			t.Fatalf("ops after Clear(All) got seq=%d epoch=%q err=%v, want seq=16", pOps.Message.Seq, pOps.EpochID, err)
+		}
+	})
+
+	t.Run("explicit_and_lazy_idle_reap_recreation_continuity", func(t *testing.T) {
+		h, fc := newTestHub(t, hub.Config{
+			MaxRooms:     2,
+			RoomIdleTTL:  1 * time.Hour,
+			WorkingLease: 1 * time.Minute,
+		})
+		epoch0 := h.EpochID()
+
+		// 1. Explicit ReapIdle at seq=42 -> recreate with 50 msgs -> seq 43..92.
+		for i := 1; i <= 42; i++ {
+			if _, err := h.Post(hub.PostRequest{Room: "idle-a", From: "alice", Text: fmt.Sprintf("m-%d", i), Leave: true, Origin: originA}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fc.Advance(61 * time.Minute)
+		if reaped := h.ReapIdle(); reaped != 1 {
+			t.Fatalf("ReapIdle = %d, want 1", reaped)
+		}
+		for i := 1; i <= 50; i++ {
+			resp, err := h.Post(hub.PostRequest{Room: "idle-a", From: "alice", Text: fmt.Sprintf("reap-new-%d", i), Leave: true, Origin: originA})
+			if err != nil || resp.Message.Seq != uint64(42+i) {
+				t.Fatalf("post after ReapIdle %d: resp=%+v err=%v", i, resp, err)
+			}
+		}
+		w, err := h.Wait(context.Background(), hub.WaitRequest{
+			Rooms:         []hub.RoomCursor{{Room: "idle-a", Since: 42}},
+			From:          "bob",
+			ExpectedEpoch: epoch0,
+			Timeout:       0,
+			Origin:        originB,
+		})
+		if err != nil || w.Status != hub.StatusOK || w.Evicted || w.CursorReset || len(w.Messages) != 50 || w.NextSeq != 92 {
+			t.Fatalf("Wait after ReapIdle+recreate: err=%v status=%q evicted=%v reset=%v len=%d next=%d", err, w.Status, w.Evicted, w.CursorReset, len(w.Messages), w.NextSeq)
+		}
+
+		// 2. Lazy idle reap under max_rooms pressure preserves high-water mark.
+		fc.Advance(30 * time.Minute)
+		for i := 1; i <= 7; i++ {
+			if _, err := h.Post(hub.PostRequest{Room: "idle-b", From: "alice", Text: "b", Leave: true, Origin: originA}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fc.Advance(31 * time.Minute) // idle-a is idle 61m (>= 1h), idle-b is idle 31m (< 1h)
+		// Posting to idle-c lazily reaps idle-a (seq=92 recorded in deletedHighWater).
+		if _, err := h.Post(hub.PostRequest{Room: "idle-c", From: "alice", Text: "c", Leave: true, Origin: originA}); err != nil {
+			t.Fatalf("Post idle-c after lazy reap: %v", err)
+		}
+		fc.Advance(31 * time.Minute) // idle-b is now idle 62m (>= 1h), idle-c is 31m
+		// Recreating idle-a lazily reaps idle-b (deletedHighWater={idle-a:92, idle-b:7}, len=2<=MaxRooms),
+		// then recreates idle-a at seq=93 and consumes idle-a's high-water entry!
+		recreated, err := h.Post(hub.PostRequest{Room: "idle-a", From: "alice", Text: "back", Leave: true, Origin: originA})
+		if err != nil || recreated.Message.Seq != 93 || recreated.EpochID != epoch0 {
+			t.Fatalf("lazy max_rooms reap recreate got seq=%d epoch=%q err=%v, want seq=93 epoch=%q", recreated.Message.Seq, recreated.EpochID, err, epoch0)
+		}
+	})
+
+	t.Run("lazy_max_total_bytes_reap_target_room_preserves_seq", func(t *testing.T) {
+		h, fc := newTestHub(t, hub.Config{
+			MaxRooms:      4,
+			MaxTotalBytes: 600,
+			RoomIdleTTL:   1 * time.Hour,
+			WorkingLease:  1 * time.Minute,
+		})
+		epoch0 := h.EpochID()
+
+		if _, err := h.Post(hub.PostRequest{Room: "big", From: "alice", Text: strings.Repeat("A", 200), Leave: true, Origin: originA}); err != nil {
+			t.Fatal(err)
+		}
+		// Advance past TTL so "big" itself is idle when a second big post triggers max_total_bytes lazy reap.
+		fc.Advance(61 * time.Minute)
+		resp, err := h.Post(hub.PostRequest{Room: "big", From: "alice", Text: strings.Repeat("B", 200), Leave: true, Origin: originA})
+		if err != nil {
+			t.Fatalf("post after self-reap: %v", err)
+		}
+		if resp.Message.Seq != 2 || resp.EpochID != epoch0 {
+			t.Fatalf("expected seq=2 under same epoch after lazy max_total_bytes self-reap, got seq=%d epoch=%q", resp.Message.Seq, resp.EpochID)
+		}
+	})
+}
+
+func TestOverflowEpochRotationPreservesLiveRoomsAndWakesWaiters(t *testing.T) {
+	h, fc := newTestHub(t, hub.Config{
+		MaxRooms:     3,
+		RoomIdleTTL:  1 * time.Minute,
+		WorkingLease: 10 * time.Second,
+		TimeoutGrace: 5 * time.Second,
+	})
+	originA := localOrigin(1000, 1, "codex")
+	originB := localOrigin(1000, 2, "claude-code")
+	originC := localOrigin(1000, 3, "pi")
+	originD := localOrigin(1000, 4, "hermes")
+	originE := localOrigin(1000, 5, "antigravity")
+
+	for i := 1; i <= 5; i++ {
+		if _, err := h.Post(hub.PostRequest{Room: "live", From: "alice", Text: fmt.Sprintf("live-%d", i), Leave: true, Origin: originA}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	epoch1 := h.EpochID()
+
+	// Start 4 active subscribers on "live":
+	// 1. Epoch-bearing Wait (ExpectedEpoch=epoch1) -> must wake immediately with StatusReset.
+	// 2. Epoch-bearing Watch (ExpectedEpoch=epoch1) -> must emit StatusReset and exit.
+	// 3. Bare-numeric Wait (ExpectedEpoch="") -> preserves best-effort semantics and receives seq 6.
+	// 4. Bare-numeric Watch (ExpectedEpoch="") -> preserves best-effort semantics and receives seq 6.
+	epochWaitCh := make(chan hub.WaitResponse, 1)
+	epochWaitErr := make(chan error, 1)
+	go func() {
+		r, err := h.Wait(context.Background(), hub.WaitRequest{
+			Rooms:         []hub.RoomCursor{{Room: "live", Since: 5}},
+			From:          "epoch-waiter",
+			ExpectedEpoch: epoch1,
+			Timeout:       30 * time.Second,
+			Origin:        originB,
+		})
+		if err != nil {
+			epochWaitErr <- err
+			return
+		}
+		epochWaitCh <- r
+	}()
+
+	epochWatchEvs := make(chan hub.WatchEvent, 4)
+	epochWatchErr := make(chan error, 1)
+	go func() {
+		epochWatchErr <- h.Watch(context.Background(), hub.WatchRequest{
+			Rooms:         []hub.RoomCursor{{Room: "live", Since: 5}},
+			From:          "epoch-watcher",
+			ExpectedEpoch: epoch1,
+			Origin:        originC,
+		}, func(ev hub.WatchEvent) error {
+			epochWatchEvs <- ev
+			return nil
+		})
+	}()
+
+	bareWaitCh := make(chan hub.WaitResponse, 1)
+	bareWaitErr := make(chan error, 1)
+	go func() {
+		r, err := h.Wait(context.Background(), hub.WaitRequest{
+			Rooms:   []hub.RoomCursor{{Room: "live", Since: 5}},
+			From:    "bare-waiter",
+			Timeout: 30 * time.Second,
+			Origin:  originD,
+		})
+		if err != nil {
+			bareWaitErr <- err
+			return
+		}
+		bareWaitCh <- r
+	}()
+
+	bareWatchCtx, bareWatchCancel := context.WithCancel(context.Background())
+	defer bareWatchCancel()
+	bareWatchEvs := make(chan hub.WatchEvent, 4)
+	bareWatchErr := make(chan error, 1)
+	go func() {
+		bareWatchErr <- h.Watch(bareWatchCtx, hub.WatchRequest{
+			Rooms:  []hub.RoomCursor{{Room: "live", Since: 5}},
+			From:   "bare-watcher",
+			Origin: originE,
+		}, func(ev hub.WatchEvent) error {
+			bareWatchEvs <- ev
+			return nil
+		})
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for h.Health().ActiveWaiters < 4 {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 4 active waiters, got %d", h.Health().ActiveWaiters)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Delete 3 distinct rooms (reaches MaxRooms=3 without rotating yet).
+	for i := 1; i <= 3; i++ {
+		name := fmt.Sprintf("churn-%d", i)
+		if _, err := h.Post(hub.PostRequest{Room: name, From: "alice", Text: "x", Leave: true, Origin: originA}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Clear(hub.ClearRequest{Room: name}); err != nil {
+			t.Fatal(err)
+		}
+		if h.EpochID() != epoch1 {
+			t.Fatalf("epoch rotated prematurely at churn-%d", i)
+		}
+	}
+
+	// Delete 4th distinct room (> MaxRooms=3) -> triggers atomic overflow epoch_id rotation!
+	if _, err := h.Post(hub.PostRequest{Room: "churn-4", From: "alice", Text: "x", Leave: true, Origin: originA}); err != nil {
+		t.Fatal(err)
+	}
+	clrResp, err := h.Clear(hub.ClearRequest{Room: "churn-4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch2 := h.EpochID()
+	if len(epoch2) != 32 || epoch2 != strings.ToLower(epoch2) || epoch2 == epoch1 || clrResp.EpochID != epoch2 {
+		t.Fatalf("expected fresh 128-bit hex epoch_id distinct from %q, got hub=%q clear=%q", epoch1, epoch2, clrResp.EpochID)
+	}
+	if _, err := hex.DecodeString(epoch2); err != nil {
+		t.Fatalf("rotated epoch_id not valid hex: %v", err)
+	}
+
+	// 1. Epoch-bearing Wait must wake immediately with StatusReset and new epoch_id.
+	select {
+	case err := <-epochWaitErr:
+		t.Fatalf("epoch Wait errored: %v", err)
+	case r := <-epochWaitCh:
+		if r.Status != hub.StatusReset || !r.CursorReset || r.EpochID != epoch2 || r.LatestSeq != 5 || r.NextSeq != 5 {
+			t.Fatalf("epoch Wait mismatch: %+v (want reset epoch=%q latest=5 next=5)", r, epoch2)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("epoch Wait did not wake on overflow epoch rotation")
+	}
+
+	// 2. Epoch-bearing Watch must emit StatusReset with new epoch_id and exit cleanly.
+	select {
+	case ev := <-epochWatchEvs:
+		if ev.Status != hub.StatusReset || !ev.CursorReset || ev.EpochID != epoch2 {
+			t.Fatalf("epoch Watch event mismatch: %+v (want reset epoch=%q)", ev, epoch2)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("epoch Watch did not emit reset on overflow epoch rotation")
+	}
+	if err := <-epochWatchErr; err != nil {
+		t.Fatalf("epoch Watch returned error: %v", err)
+	}
+
+	// 3. Live room "live" and its sequences 1..5 MUST be completely preserved!
+	liveRead, err := h.Read(hub.ReadRequest{Room: "live", Since: 0, ExpectedEpoch: epoch2})
+	if err != nil || liveRead.Status != hub.StatusOK || len(liveRead.Messages) != 5 || liveRead.OldestSeq != 1 || liveRead.LatestSeq != 5 {
+		t.Fatalf("live room damaged by overflow rotation: err=%v resp=%+v", err, liveRead)
+	}
+
+	// 4. Bare-numeric Wait & Watch must NOT have reset; posting seq=6 delivers cleanly under epoch2.
+	p6, err := h.Post(hub.PostRequest{Room: "live", From: "alice", Text: "live-6", Leave: true, Origin: originA})
+	if err != nil || p6.Message.Seq != 6 || p6.EpochID != epoch2 {
+		t.Fatalf("Post live-6 mismatch: err=%v resp=%+v", err, p6)
+	}
+	select {
+	case err := <-bareWaitErr:
+		t.Fatalf("bare Wait errored: %v", err)
+	case r := <-bareWaitCh:
+		if r.Status != hub.StatusOK || r.CursorReset || r.EpochID != epoch2 || len(r.Messages) != 1 || r.Messages[0].Seq != 6 {
+			t.Fatalf("bare Wait mismatch: %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("bare Wait did not receive live-6")
+	}
+	select {
+	case ev := <-bareWatchEvs:
+		if ev.Status != hub.StatusOK || ev.CursorReset || ev.EpochID != epoch2 || ev.Message == nil || ev.Message.Seq != 6 {
+			t.Fatalf("bare Watch mismatch: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("bare Watch did not receive live-6")
+	}
+	bareWatchCancel()
+	<-bareWatchErr
+
+	// 5. Stale epoch1 Read/Tail/Wait/Watch fail closed immediately with StatusReset.
+	if r, err := h.Read(hub.ReadRequest{Room: "live", Since: 5, ExpectedEpoch: epoch1}); err != nil || r.Status != hub.StatusReset || !r.CursorReset || r.EpochID != epoch2 {
+		t.Fatalf("stale Read mismatch: err=%v resp=%+v", err, r)
+	}
+	if r, err := h.Tail(hub.TailRequest{Room: "live", Limit: 5, ExpectedEpoch: epoch1}); err != nil || r.Status != hub.StatusReset || !r.CursorReset || r.EpochID != epoch2 {
+		t.Fatalf("stale Tail mismatch: err=%v resp=%+v", err, r)
+	}
+
+	// 6. Overflow triggered via ReapIdle() also rotates epoch, preserves live room, and wakes epoch-bearing waiter.
+	reapWaitCh := make(chan hub.WaitResponse, 1)
+	reapWaitErr := make(chan error, 1)
+	go func() {
+		r, err := h.Wait(context.Background(), hub.WaitRequest{
+			Rooms:         []hub.RoomCursor{{Room: "live", Since: 6}},
+			From:          "reap-epoch-waiter",
+			ExpectedEpoch: epoch2,
+			Timeout:       10 * time.Minute,
+			Origin:        originB,
+		})
+		if err != nil {
+			reapWaitErr <- err
+			return
+		}
+		reapWaitCh <- r
+	}()
+	for h.Health().ActiveWaiters == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Create 2 idle rooms + reap (2 entries), then 2 more idle rooms + reap (4 > MaxRooms=3 -> rotates!).
+	// Each advance is 2m (> RoomIdleTTL=1m) while total elapsed 4m stays well below Wait's 10m timeout.
+	for batch := 0; batch < 2; batch++ {
+		for j := 0; j < 2; j++ {
+			name := fmt.Sprintf("reap-ovf-%d-%d", batch, j)
+			if _, err := h.Post(hub.PostRequest{Room: name, From: "alice", Text: "idle", Leave: true, Origin: originA}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fc.Advance(2 * time.Minute)
+		if reaped := h.ReapIdle(); reaped != 2 {
+			t.Fatalf("ReapIdle batch %d = %d, want 2", batch, reaped)
+		}
+	}
+	epoch3 := h.EpochID()
+	if epoch3 == epoch2 {
+		t.Fatalf("expected ReapIdle overflow to rotate epoch from %q", epoch2)
+	}
+	select {
+	case err := <-reapWaitErr:
+		t.Fatalf("ReapIdle overflow Wait errored: %v", err)
+	case r := <-reapWaitCh:
+		if r.Status != hub.StatusReset || !r.CursorReset || r.EpochID != epoch3 || r.LatestSeq != 6 {
+			t.Fatalf("ReapIdle overflow Wait mismatch: %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter did not wake on ReapIdle overflow rotation")
+	}
+	// Confirm live room still exists intact after ReapIdle overflow rotation.
+	if liveAfter, err := h.Read(hub.ReadRequest{Room: "live", Since: 0, ExpectedEpoch: epoch3}); err != nil || len(liveAfter.Messages) != 6 {
+		t.Fatalf("live room not preserved across ReapIdle overflow rotation: err=%v resp=%+v", err, liveAfter)
+	}
+}
+
+func TestActiveHandleAntiSpoofingFR46AndControl6e(t *testing.T) {
+	originA := localOrigin(1000, 101, "codex")
+	originASameOtherPID := localOrigin(1000, 202, "codex")
+	originBDiffKey := localOrigin(1000, 303, "claude-code")
+	originCDiffUID := localOrigin(1001, 404, "codex")
+	originLoopA := hub.Origin{Type: hub.OriginLoopback, KeyID: "codex"}
+	originLoopB := hub.Origin{Type: hub.OriginLoopback, KeyID: "claude-code"}
+	originNdx1 := hub.Origin{Type: hub.OriginNdxIP, DeviceID: "ndi:1111111111111111111111111111111111111111111111111111111111111111"}
+	originNdx2 := hub.Origin{Type: hub.OriginNdxIP, DeviceID: "ndi:2222222222222222222222222222222222222222222222222222222222222222"}
+	originUnauthLocal := localOrigin(1000, 505, "")
+	originUnauthLoop := hub.Origin{Type: hub.OriginLoopback}
+
+	assertAllOpsRejected := func(t *testing.T, h *hub.Hub, room, handle string, holder hub.Origin, wantState hub.PresenceState, wantMsgs int, attackers []hub.Origin) {
+		t.Helper()
+		for idx, attacker := range attackers {
+			opID := fmt.Sprintf("spoof-op-%d-%s", idx, wantState)
+			// 1. Post (normal, with op_id, with Leave=true, with Kind=handoff)
+			for _, pReq := range []hub.PostRequest{
+				{Room: room, From: handle, Text: "spoofed", OpID: opID, Origin: attacker},
+				{Room: room, From: handle, Text: "spoofed-leave", Leave: true, Origin: attacker},
+				{Room: room, From: handle, Text: "spoofed-handoff", Kind: hub.KindHandoff, Origin: attacker},
+			} {
+				if _, err := h.Post(pReq); !errors.Is(err, hub.ErrHandleInUse) {
+					t.Fatalf("state=%s attacker=%+v Post(%+v): got err=%v, want ErrHandleInUse", wantState, attacker, pReq.Kind, err)
+				}
+			}
+			// 2. Single-room Wait and multi-room Wait (must leave zero partial presence in free-room!)
+			if _, err := h.Wait(context.Background(), hub.WaitRequest{
+				Rooms:   []hub.RoomCursor{{Room: room, Since: 0}},
+				From:    handle,
+				Timeout: 100 * time.Millisecond,
+				Origin:  attacker,
+			}); !errors.Is(err, hub.ErrHandleInUse) {
+				t.Fatalf("state=%s attacker=%+v Wait single-room: got err=%v, want ErrHandleInUse", wantState, attacker, err)
+			}
+			if _, err := h.Wait(context.Background(), hub.WaitRequest{
+				Rooms:   []hub.RoomCursor{{Room: "free-room", Since: 0}, {Room: room, Since: 0}},
+				From:    handle,
+				Timeout: 100 * time.Millisecond,
+				Origin:  attacker,
+			}); !errors.Is(err, hub.ErrHandleInUse) {
+				t.Fatalf("state=%s attacker=%+v Wait multi-room: got err=%v, want ErrHandleInUse", wantState, attacker, err)
+			}
+			if whoFree, err := h.Who("free-room"); err != nil || len(whoFree.Peers) != 0 {
+				t.Fatalf("multi-room rejected Wait leaked presence into free-room: err=%v peers=%+v", err, whoFree.Peers)
+			}
+			// 3. Single-room and multi-room Watch (must emit zero events!)
+			emitted := 0
+			if err := h.Watch(context.Background(), hub.WatchRequest{
+				Rooms:  []hub.RoomCursor{{Room: "free-room", Since: 0}, {Room: room, Since: 0}},
+				From:   handle,
+				Origin: attacker,
+			}, func(hub.WatchEvent) error {
+				emitted++
+				return nil
+			}); !errors.Is(err, hub.ErrHandleInUse) || emitted != 0 {
+				t.Fatalf("state=%s attacker=%+v Watch: got err=%v emitted=%d, want ErrHandleInUse / 0", wantState, attacker, err, emitted)
+			}
+			// 4. Leave (must fail closed without removing holder's presence!)
+			if _, err := h.Leave(hub.LeaveRequest{Room: room, From: handle, Origin: attacker}); !errors.Is(err, hub.ErrHandleInUse) {
+				t.Fatalf("state=%s attacker=%+v Leave: got err=%v, want ErrHandleInUse", wantState, attacker, err)
+			}
+		}
+
+		// Verify holder's presence is completely untouched and not duplicated, and no spoofed messages landed.
+		who, err := h.Who(room)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(who.Peers) != 1 || who.Peers[0].From != handle || who.Peers[0].State != wantState ||
+			who.Peers[0].Origin.KeyID != holder.KeyID || who.Peers[0].Origin.DeviceID != holder.DeviceID || who.Peers[0].Origin.UID != holder.UID {
+			t.Fatalf("holder presence altered during cross-origin spoof attempts: got %+v, want single %s peer for %+v", who.Peers, wantState, holder)
+		}
+		rd, err := h.Read(hub.ReadRequest{Room: room, Since: 0})
+		if err != nil || len(rd.Messages) != wantMsgs {
+			t.Fatalf("room messages altered by spoof attempts: got %d want %d (err=%v)", len(rd.Messages), wantMsgs, err)
+		}
+	}
+
+	attackersAgainstA := []hub.Origin{originBDiffKey, originCDiffUID, originLoopB, originNdx1, originUnauthLocal, originUnauthLoop}
+
+	t.Run("working_listening_reconnecting_reject_cross_origin_and_no_dedup_pollution", func(t *testing.T) {
+		h, fc := newTestHub(t, hub.Config{
+			WorkingLease: 60 * time.Second,
+			TimeoutGrace: 10 * time.Second,
+		})
+
+		// (a) working state (via Post)
+		if _, err := h.Post(hub.PostRequest{Room: "r1", From: "alice", Text: "legit-1", Note: "coding", Origin: originA}); err != nil {
+			t.Fatal(err)
+		}
+		assertAllOpsRejected(t, h, "r1", "alice", originA, hub.PresenceWorking, 1, attackersAgainstA)
+
+		// Verify rejected Post with OpID="spoof-op-0-working" did NOT pollute dedup LRU!
+		legitB, err := h.Post(hub.PostRequest{Room: "r1", From: "bob", Text: "legit-bob", OpID: "spoof-op-0-working", Origin: originBDiffKey})
+		if err != nil || legitB.Deduplicated || legitB.Message.Seq != 2 {
+			t.Fatalf("rejected spoof Post polluted dedup cache: err=%v resp=%+v", err, legitB)
+		}
+		if _, err := h.Leave(hub.LeaveRequest{Room: "r1", From: "bob", Origin: originBDiffKey}); err != nil {
+			t.Fatal(err)
+		}
+
+		// (b) listening state (via active blocking Wait)
+		waitDone := make(chan hub.WaitResponse, 1)
+		waitCtx, waitCancel := context.WithCancel(context.Background())
+		defer waitCancel()
+		go func() {
+			r, err := h.Wait(waitCtx, hub.WaitRequest{
+				Rooms:   []hub.RoomCursor{{Room: "r1", Since: 2}},
+				From:    "alice",
+				Timeout: 30 * time.Second,
+				Origin:  originASameOtherPID,
+			})
+			if err == nil {
+				waitDone <- r
+			}
+		}()
+		for h.Health().ActiveWaiters == 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		assertAllOpsRejected(t, h, "r1", "alice", originA, hub.PresenceListening, 2, attackersAgainstA)
+		select {
+		case unexpected := <-waitDone:
+			t.Fatalf("spoof Post woke active listener: %+v", unexpected)
+		default:
+		}
+
+		// (c) reconnecting state (via clean 0-msg Wait timeout)
+		fc.Advance(30 * time.Second)
+		toResp := <-waitDone
+		if toResp.Status != hub.StatusTimeout {
+			t.Fatalf("expected timeout, got %+v", toResp)
+		}
+		assertAllOpsRejected(t, h, "r1", "alice", originA, hub.PresenceReconnecting, 2, attackersAgainstA)
+
+		// After reconnecting grace expires (+10s), alice is immediately usable by originBDiffKey!
+		fc.Advance(10 * time.Second)
+		takeover, err := h.Post(hub.PostRequest{Room: "r1", From: "alice", Text: "after-expiry", Origin: originBDiffKey})
+		if err != nil || takeover.Message.Seq != 3 {
+			t.Fatalf("expected handle available after reconnecting expiry, got err=%v resp=%+v", err, takeover)
+		}
+	})
+
+	t.Run("empty_room_active_listener_blocks_spoof_without_creating_room", func(t *testing.T) {
+		h, _ := newTestHub(t, hub.Config{})
+		waitCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		waitDone := make(chan hub.WaitResponse, 1)
+		go func() {
+			r, err := h.Wait(waitCtx, hub.WaitRequest{
+				Rooms:   []hub.RoomCursor{{Room: "empty-room", Since: 0}},
+				From:    "alice",
+				Timeout: 30 * time.Second,
+				Origin:  originA,
+			})
+			if err == nil {
+				waitDone <- r
+			}
+		}()
+		for h.Health().ActiveWaiters == 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if _, err := h.Post(hub.PostRequest{Room: "empty-room", From: "alice", Text: "spoof", Origin: originBDiffKey}); !errors.Is(err, hub.ErrHandleInUse) {
+			t.Fatalf("expected ErrHandleInUse in empty room, got %v", err)
+		}
+		if rooms := h.ListRooms(); len(rooms.Rooms) != 0 {
+			t.Fatalf("rejected spoof Post created empty room: %+v", rooms.Rooms)
+		}
+		select {
+		case r := <-waitDone:
+			t.Fatalf("spoof Post woke listener in empty room: %+v", r)
+		default:
+		}
+		// Abrupt cancel immediately drops presence -> handle becomes usable immediately!
+		cancel()
+		for h.Health().ActiveWaiters != 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if _, err := h.Post(hub.PostRequest{Room: "empty-room", From: "alice", Text: "now-free", Origin: originBDiffKey}); err != nil {
+			t.Fatalf("expected handle available immediately after abrupt disconnect, got %v", err)
+		}
+	})
+
+	t.Run("remote_ndx_ip_loopback_and_anonymous_fr14_waiters", func(t *testing.T) {
+		h, _ := newTestHub(t, hub.Config{})
+
+		// Remote ndx_ip peer 1 holds "remote-h" -> rejected for peer 2, local, loopback, and unauth.
+		if _, err := h.Post(hub.PostRequest{Room: "fed", From: "remote-h", Text: "hi", Origin: originNdx1}); err != nil {
+			t.Fatal(err)
+		}
+		assertAllOpsRejected(t, h, "fed", "remote-h", originNdx1, hub.PresenceWorking, 1,
+			[]hub.Origin{originNdx2, originA, originLoopA, originUnauthLocal})
+		// Same ndx_ip peer 1 succeeds.
+		if _, err := h.Post(hub.PostRequest{Room: "fed", From: "remote-h", Text: "hi-2", Origin: originNdx1}); err != nil {
+			t.Fatalf("same ndx_ip peer failed: %v", err)
+		}
+
+		// Authenticated loopback holds "lb-h" -> different key rejected, same KeyID over local allowed.
+		if _, err := h.Post(hub.PostRequest{Room: "lb", From: "lb-h", Text: "from-tcp", Origin: originLoopA}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Post(hub.PostRequest{Room: "lb", From: "lb-h", Text: "spoof", Origin: originLoopB}); !errors.Is(err, hub.ErrHandleInUse) {
+			t.Fatalf("different loopback key expected ErrHandleInUse, got %v", err)
+		}
+		if _, err := h.Post(hub.PostRequest{Room: "lb", From: "lb-h", Text: "spoof-local", Origin: originBDiffKey}); !errors.Is(err, hub.ErrHandleInUse) {
+			t.Fatalf("different local key against loopback holder expected ErrHandleInUse, got %v", err)
+		}
+		if _, err := h.Post(hub.PostRequest{Room: "lb", From: "lb-h", Text: "same-key-uds", Origin: originA}); err != nil {
+			t.Fatalf("same KeyID bridging loopback->local must succeed, got %v", err)
+		}
+
+		// Two distinct ndx_ip peers with empty From="" (FR-14 anonymous waits) must NOT collide.
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		err1 := make(chan error, 1)
+		err2 := make(chan error, 1)
+		go func() {
+			_, err := h.Wait(ctx1, hub.WaitRequest{Rooms: []hub.RoomCursor{{Room: "anon-fed", Since: 0}}, Timeout: 5 * time.Second, Origin: originNdx1})
+			err1 <- err
+		}()
+		go func() {
+			_, err := h.Wait(ctx2, hub.WaitRequest{Rooms: []hub.RoomCursor{{Room: "anon-fed", Since: 0}}, Timeout: 5 * time.Second, Origin: originNdx2})
+			err2 <- err
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for h.Health().ActiveWaiters < 2 {
+			if time.Now().After(deadline) {
+				t.Fatalf("expected 2 anonymous ndx_ip waiters, got %d", h.Health().ActiveWaiters)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel1()
+		cancel2()
+		if err := <-err1; !errors.Is(err, context.Canceled) {
+			t.Fatalf("anon waiter 1 err=%v, want context.Canceled", err)
+		}
+		if err := <-err2; !errors.Is(err, context.Canceled) {
+			t.Fatalf("anon waiter 2 err=%v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("legitimate_same_origin_multi_handle_different_room_and_release", func(t *testing.T) {
+		h, fc := newTestHub(t, hub.Config{WorkingLease: 60 * time.Second})
+
+		// Same origin A holds two distinct handles concurrently in room "r1" across varying PIDs.
+		if _, err := h.Post(hub.PostRequest{Room: "r1", From: "al-neon-1", Text: "one", Origin: originA}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Post(hub.PostRequest{Room: "r1", From: "al-neon-2", Text: "two", Origin: originASameOtherPID}); err != nil {
+			t.Fatal(err)
+		}
+		// Same origin A can also Post/Wait/Leave under al-neon-1 with a new PID.
+		if _, err := h.Post(hub.PostRequest{Room: "r1", From: "al-neon-1", Text: "one-again", Origin: originASameOtherPID}); err != nil {
+			t.Fatal(err)
+		}
+		// Different origin B CAN use "al-neon-1" in a DIFFERENT room "r2" simultaneously!
+		if _, err := h.Post(hub.PostRequest{Room: "r2", From: "al-neon-1", Text: "other-room", Origin: originBDiffKey}); err != nil {
+			t.Fatalf("handle reservation must be per-room, got %v", err)
+		}
+
+		// Explicit Leave releases al-neon-1 in r1 while keeping al-neon-2 reserved!
+		if lv, err := h.Leave(hub.LeaveRequest{Room: "r1", From: "al-neon-1", Origin: originASameOtherPID}); err != nil || !lv.Removed {
+			t.Fatalf("Leave al-neon-1: resp=%+v err=%v", lv, err)
+		}
+		if _, err := h.Post(hub.PostRequest{Room: "r1", From: "al-neon-1", Text: "b-takes-1", Origin: originBDiffKey}); err != nil {
+			t.Fatalf("expected al-neon-1 usable after Leave, got %v", err)
+		}
+		if _, err := h.Post(hub.PostRequest{Room: "r1", From: "al-neon-2", Text: "b-blocked-2", Origin: originBDiffKey}); !errors.Is(err, hub.ErrHandleInUse) {
+			t.Fatalf("al-neon-2 must remain reserved, got %v", err)
+		}
+
+		// Working lease expiry releases al-neon-2.
+		fc.Advance(61 * time.Second)
+		if _, err := h.Post(hub.PostRequest{Room: "r1", From: "al-neon-2", Text: "b-takes-2", Origin: originBDiffKey}); err != nil {
+			t.Fatalf("expected al-neon-2 usable after working lease expiry, got %v", err)
+		}
+
+		// Post with Leave=true and Kind=handoff release handle immediately.
+		if _, err := h.Post(hub.PostRequest{Room: "r1", From: "temp-a", Text: "bye", Leave: true, Origin: originA}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Post(hub.PostRequest{Room: "r1", From: "temp-a", Text: "handoff", Kind: hub.KindHandoff, Origin: originBDiffKey}); err != nil {
+			t.Fatalf("expected temp-a usable after Leave=true post, got %v", err)
+		}
+		if _, err := h.Post(hub.PostRequest{Room: "r1", From: "temp-a", Text: "reclaimed", Origin: originA}); err != nil {
+			t.Fatalf("expected temp-a usable after handoff post, got %v", err)
+		}
+	})
+
+	t.Run("unauthenticated_insecure_no_auth_preserves_best_effort", func(t *testing.T) {
+		h, _ := newTestHub(t, hub.Config{})
+		if _, err := h.Post(hub.PostRequest{Room: "insec", From: "shared", Text: "from-local-unauth", Origin: originUnauthLocal}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Post(hub.PostRequest{Room: "insec", From: "shared", Text: "from-loop-unauth", Origin: originUnauthLoop}); err != nil {
+			t.Fatalf("unauthenticated origins must preserve best-effort semantics, got %v", err)
+		}
+		if _, err := h.Leave(hub.LeaveRequest{Room: "insec", From: "shared", Origin: originUnauthLoop}); err != nil {
+			t.Fatalf("unauthenticated Leave failed: %v", err)
+		}
+	})
+}

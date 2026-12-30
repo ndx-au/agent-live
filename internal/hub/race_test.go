@@ -2,6 +2,7 @@ package hub_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -165,6 +166,184 @@ func TestHubConcurrencyRaceAndZeroGoroutineLeaks(t *testing.T) {
 	for runtime.NumGoroutine() > baseGoroutines+2 {
 		if time.Now().After(deadline) {
 			t.Fatalf("goroutine leak suspected: before=%d after=%d", baseGoroutines, runtime.NumGoroutine())
+		}
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestHighWaterOverflowRotationAndHandleReservationRace exercises concurrent
+// room churn, clear/clear-all/reap overflow epoch rotations, epoch-bearing and
+// bare-numeric Wait/Watch loops, and cross-origin FR-46 handle contention under
+// -race with zero goroutine leaks.
+func TestHighWaterOverflowRotationAndHandleReservationRace(t *testing.T) {
+	baseGoroutines := runtime.NumGoroutine()
+
+	h, err := hub.New(hub.Config{
+		MaxRooms:       4,
+		MaxMsgsPerRoom: 32,
+		RoomIdleTTL:    20 * time.Millisecond,
+		ReapInterval:   10 * time.Millisecond,
+		WorkingLease:   40 * time.Millisecond,
+		TimeoutGrace:   20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+
+	// 1. Seed a live room that remains active across churn & overflow rotations.
+	originLive := localOrigin(1000, 10, "live-key")
+	if _, err := h.Post(hub.PostRequest{Room: "live-keep", From: "keeper", Text: "seed", Origin: originLive}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Churn goroutines: create, post, clear single rooms, clear-all, and reap
+	// across distinct room names to trigger repeated overflow epoch_id rotations.
+	for c := 0; c < 3; c++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			orig := localOrigin(1000, uint32(20+id), fmt.Sprintf("churn-key-%d", id))
+			for i := 0; i < 30; i++ {
+				room := fmt.Sprintf("churn-%d-%d", id, i%8)
+				_, _ = h.Post(hub.PostRequest{
+					Room:   room,
+					From:   fmt.Sprintf("churner-%d", id),
+					Text:   fmt.Sprintf("c-%d-%d", id, i),
+					Leave:  true,
+					Origin: orig,
+				})
+				if i%2 == 0 {
+					_, _ = h.Clear(hub.ClearRequest{Room: room})
+				}
+				if i%11 == 0 {
+					_ = h.ReapIdle()
+				}
+			}
+		}(c)
+	}
+
+	// 3. Concurrent epoch-bearing Wait and Watch loops observing overflow rotations.
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			orig := localOrigin(1000, uint32(50+id), fmt.Sprintf("wait-key-%d", id))
+			for iter := 0; iter < 15; iter++ {
+				ep := h.EpochID()
+				wCtx, wCancel := context.WithTimeout(ctx, 25*time.Millisecond)
+				resp, err := h.Wait(wCtx, hub.WaitRequest{
+					Rooms:         []hub.RoomCursor{{Room: "live-keep", FromLatest: true}},
+					From:          fmt.Sprintf("ep-waiter-%d", id),
+					ExpectedEpoch: ep,
+					Timeout:       20 * time.Millisecond,
+					Origin:        orig,
+				})
+				wCancel()
+				if err != nil {
+					continue
+				}
+				if resp.Status == hub.StatusReset && !resp.CursorReset {
+					t.Errorf("Wait returned StatusReset without CursorReset=true: %+v", resp)
+				}
+			}
+		}(w)
+	}
+
+	for s := 0; s < 2; s++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			orig := localOrigin(1000, uint32(70+id), fmt.Sprintf("watch-key-%d", id))
+			for iter := 0; iter < 8; iter++ {
+				ep := h.EpochID()
+				wCtx, wCancel := context.WithTimeout(ctx, 25*time.Millisecond)
+				_ = h.Watch(wCtx, hub.WatchRequest{
+					Rooms:         []hub.RoomCursor{{Room: "live-keep", FromLatest: true}},
+					From:          fmt.Sprintf("ep-watcher-%d", id),
+					ExpectedEpoch: ep,
+					Origin:        orig,
+				}, func(ev hub.WatchEvent) error {
+					if ev.EpochID == "" {
+						t.Errorf("WatchEvent emitted empty epoch_id: %+v", ev)
+					}
+					return nil
+				})
+				wCancel()
+			}
+		}(s)
+	}
+
+	// 4. Concurrent FR-46 active-handle anti-spoofing contention:
+	// originA holds "contested" (plus concurrent handles "multi-1", "multi-2") and
+	// periodically releases via Leave; originB concurrently attempts Post/Wait/Watch/Leave
+	// against "contested" and verifies only nil or ErrHandleInUse/ErrResourceExhausted.
+	originA := localOrigin(1000, 90, "owner-a")
+	originB := localOrigin(1000, 91, "contender-b")
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			_, _ = h.Post(hub.PostRequest{Room: "live-keep", From: "contested", Text: "a", Origin: originA})
+			_, _ = h.Post(hub.PostRequest{Room: "live-keep", From: "multi-1", Text: "m1", Origin: originA})
+			_, _ = h.Post(hub.PostRequest{Room: "live-keep", From: "multi-2", Text: "m2", Origin: originA})
+			if i%5 == 0 {
+				_, _ = h.Leave(hub.LeaveRequest{Room: "live-keep", From: "contested", Origin: originA})
+			}
+		}
+		_, _ = h.Leave(hub.LeaveRequest{Room: "live-keep", From: "contested", Origin: originA})
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			_, err := h.Post(hub.PostRequest{Room: "live-keep", From: "contested", Text: "b", OpID: fmt.Sprintf("b-op-%d", i), Origin: originB})
+			if err != nil && !errors.Is(err, hub.ErrHandleInUse) && !errors.Is(err, hub.ErrResourceExhausted) {
+				t.Errorf("unexpected contender Post error: %v", err)
+			}
+			_, err = h.Wait(context.Background(), hub.WaitRequest{
+				Rooms:   []hub.RoomCursor{{Room: "live-keep", FromLatest: true}},
+				From:    "contested",
+				Timeout: 0,
+				Origin:  originB,
+			})
+			if err != nil && !errors.Is(err, hub.ErrHandleInUse) && !errors.Is(err, hub.ErrResourceExhausted) {
+				t.Errorf("unexpected contender Wait error: %v", err)
+			}
+			_, err = h.Leave(hub.LeaveRequest{Room: "live-keep", From: "contested", Origin: originB})
+			if err != nil && !errors.Is(err, hub.ErrHandleInUse) {
+				t.Errorf("unexpected contender Leave error: %v", err)
+			}
+		}
+	}()
+
+	// 5. Concurrent readers of EpochID / Read / Tail / ListRooms / Who / Health.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			ep := h.EpochID()
+			if len(ep) != 32 {
+				t.Errorf("invalid EpochID length %d (%q)", len(ep), ep)
+			}
+			_, _ = h.Read(hub.ReadRequest{Room: "live-keep", Since: 0, ExpectedEpoch: ep})
+			_, _ = h.Tail(hub.TailRequest{Room: "live-keep", Limit: 5, ExpectedEpoch: ep})
+			_ = h.ListRooms()
+			_, _ = h.Who("live-keep")
+			_ = h.Health()
+		}
+	}()
+
+	wg.Wait()
+	cancel()
+	h.Shutdown()
+
+	deadline := time.Now().Add(1 * time.Second)
+	for runtime.NumGoroutine() > baseGoroutines+2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutine leak suspected after overflow/handle race test: before=%d after=%d", baseGoroutines, runtime.NumGoroutine())
 		}
 		runtime.GC()
 		time.Sleep(10 * time.Millisecond)

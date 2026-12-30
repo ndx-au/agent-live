@@ -37,6 +37,7 @@ var (
 	ErrMessageTooLarge   = errors.New("message exceeds max_msg_bytes")
 	ErrResourceExhausted = errors.New("resource exhausted")
 	ErrShuttingDown      = errors.New("hub shutting down")
+	ErrHandleInUse       = errors.New("handle already in use by another origin")
 )
 
 // MessageKind classifies a v1 chat message (FR-07).
@@ -145,6 +146,61 @@ func (o Origin) presencePrincipal() string {
 		return fmt.Sprintf("ndx_ip:%s", o.DeviceID)
 	default:
 		return string(o.Type)
+	}
+}
+
+// isAuthenticated reports whether o carries a verified cryptographic or remote
+// overlay identity (local with key_id, loopback with key_id, or ndx_ip with
+// device_id). Unauthenticated --insecure-no-auth origins return false.
+func (o Origin) isAuthenticated() bool {
+	switch o.Type {
+	case OriginLocal, OriginLoopback:
+		return o.KeyID != ""
+	case OriginNdxIP:
+		return o.DeviceID != ""
+	default:
+		return false
+	}
+}
+
+// sameAuthenticatedHandleOwner reports whether caller represents the same
+// authenticated origin principal as holder for active-handle anti-spoofing
+// reservation (FR-46).
+//   - Local (uid, key_id) vs Local (uid, key_id): equal iff UID and KeyID match.
+//   - Loopback (key_id) vs Loopback (key_id): equal iff KeyID matches.
+//   - Local (uid, key_id) vs Loopback (key_id): equal iff both local transports
+//     are authenticated by the exact same Ed25519 KeyID.
+//   - NdxIP (device_id) vs NdxIP (device_id): equal iff DeviceID matches.
+//   - Cross-domain (local/loopback vs ndx_ip) or an unauthenticated caller
+//     against an authenticated holder: never equal.
+func sameAuthenticatedHandleOwner(holder, caller Origin) bool {
+	if !holder.isAuthenticated() {
+		return true
+	}
+	if !caller.isAuthenticated() {
+		return false
+	}
+	switch holder.Type {
+	case OriginLocal:
+		switch caller.Type {
+		case OriginLocal:
+			return holder.UID == caller.UID && holder.KeyID == caller.KeyID
+		case OriginLoopback:
+			return holder.KeyID == caller.KeyID
+		default:
+			return false
+		}
+	case OriginLoopback:
+		switch caller.Type {
+		case OriginLoopback, OriginLocal:
+			return holder.KeyID == caller.KeyID
+		default:
+			return false
+		}
+	case OriginNdxIP:
+		return caller.Type == OriginNdxIP && holder.DeviceID == caller.DeviceID
+	default:
+		return false
 	}
 }
 

@@ -10,17 +10,36 @@ import (
 	"time"
 )
 
+// randRead is overridden only in internal unit tests to exercise distinct-epoch retries.
+var randRead = rand.Read
+
+// generateEpochID creates a cryptographically random 128-bit lowercase hex
+// epoch identifier guaranteed distinct from prev.
+func generateEpochID(prev string) (string, error) {
+	var raw [16]byte
+	for {
+		if _, err := randRead(raw[:]); err != nil {
+			return "", fmt.Errorf("generate epoch_id: %w", err)
+		}
+		candidate := hex.EncodeToString(raw[:])
+		if candidate != prev {
+			return candidate, nil
+		}
+	}
+}
+
 // Hub is the shared, race-free, strictly in-memory inter-agent chat engine.
 // All transports route through a single Hub instance.
 type Hub struct {
 	cfg       Config
-	epochID   string
 	startedAt time.Time
 
 	mu                 sync.Mutex
+	epochID            string
 	shuttingDown       bool
 	shutdownCh         chan struct{}
 	rooms              map[string]*msgRoom
+	deletedHighWater   map[string]uint64 // FR-38: strictly in-memory, bounded at cfg.MaxRooms
 	presence           map[string]*presenceTable
 	waiters            map[string]map[*waiter]struct{}
 	totalBufferedBytes int
@@ -41,19 +60,20 @@ func New(cfg Config) (*Hub, error) {
 	if err != nil {
 		return nil, err
 	}
-	var rawEpoch [16]byte
-	if _, err := rand.Read(rawEpoch[:]); err != nil {
-		return nil, fmt.Errorf("generate epoch_id: %w", err)
+	epochID, err := generateEpochID("")
+	if err != nil {
+		return nil, err
 	}
 	h := &Hub{
-		cfg:             norm,
-		epochID:         hex.EncodeToString(rawEpoch[:]),
-		startedAt:       norm.Clock.Now(),
-		shutdownCh:      make(chan struct{}),
-		rooms:           make(map[string]*msgRoom),
-		presence:        make(map[string]*presenceTable),
-		waiters:         make(map[string]map[*waiter]struct{}),
-		msgArrivalOrder: make(map[string]map[uint64]uint64),
+		cfg:              norm,
+		epochID:          epochID,
+		startedAt:        norm.Clock.Now(),
+		shutdownCh:       make(chan struct{}),
+		rooms:            make(map[string]*msgRoom),
+		deletedHighWater: make(map[string]uint64),
+		presence:         make(map[string]*presenceTable),
+		waiters:          make(map[string]map[*waiter]struct{}),
+		msgArrivalOrder:  make(map[string]map[uint64]uint64),
 	}
 	if !norm.DisableBackgroundReaper {
 		h.reaperStop = make(chan struct{})
@@ -63,8 +83,10 @@ func New(cfg Config) (*Hub, error) {
 	return h, nil
 }
 
-// EpochID returns the Hub's per-boot 128-bit lowercase hex epoch identifier.
+// EpochID returns the Hub's current 128-bit lowercase hex epoch identifier.
 func (h *Hub) EpochID() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	return h.epochID
 }
 
@@ -91,8 +113,74 @@ func (h *Hub) ReapIdle() int {
 	return h.reapIdleLocked(h.cfg.Clock.Now())
 }
 
+type deletedRoomRecord struct {
+	name      string
+	latestSeq uint64
+}
+
+func (h *Hub) nextSeqForRoomLocked(name string, r *msgRoom) uint64 {
+	if r != nil {
+		return r.latestSeq + 1
+	}
+	if hw := h.deletedHighWater[name]; hw > 0 {
+		return hw + 1
+	}
+	return 1
+}
+
+// rotateEpochLocked atomically assigns a fresh 128-bit hex epoch_id distinct
+// from the prior epoch, discards obsolete deleted-room high-water records while
+// preserving all live rooms and sequences intact, and wakes all active waiters
+// and watchers across every room (FR-38).
+func (h *Hub) rotateEpochLocked() {
+	next, err := generateEpochID(h.epochID)
+	if err != nil {
+		panic(err)
+	}
+	h.epochID = next
+	h.deletedHighWater = make(map[string]uint64)
+	h.wakeAllWaitersLocked()
+}
+
+// recordDeletedRoomsLocked tracks high-water sequences for cleared/reaped rooms
+// in a bounded in-memory table (capacity cfg.MaxRooms). If inserting new entries
+// would exceed cfg.MaxRooms, it atomically rotates epoch_id instead of allowing
+// unbounded growth (FR-38).
+func (h *Hub) recordDeletedRoomsLocked(deleted []deletedRoomRecord) {
+	if len(deleted) == 0 {
+		return
+	}
+	newEntries := 0
+	seen := make(map[string]struct{}, len(deleted))
+	for _, rec := range deleted {
+		if rec.latestSeq == 0 {
+			continue
+		}
+		if _, dup := seen[rec.name]; dup {
+			continue
+		}
+		seen[rec.name] = struct{}{}
+		if _, exists := h.deletedHighWater[rec.name]; !exists {
+			newEntries++
+		}
+	}
+	if len(h.deletedHighWater)+newEntries > h.cfg.MaxRooms {
+		h.rotateEpochLocked()
+		return
+	}
+	for _, rec := range deleted {
+		if rec.latestSeq == 0 {
+			continue
+		}
+		if rec.latestSeq > h.deletedHighWater[rec.name] {
+			h.deletedHighWater[rec.name] = rec.latestSeq
+		}
+	}
+}
+
 func (h *Hub) reapIdleLocked(now time.Time) int {
 	reaped := 0
+	var deleted []deletedRoomRecord
 	for name, pt := range h.presence {
 		pt.prune(now)
 		if len(pt.entries) == 0 && len(pt.lastFromByDevice) == 0 && h.rooms[name] == nil {
@@ -115,6 +203,9 @@ func (h *Hub) reapIdleLocked(now time.Time) int {
 			lastActive = pt.lastPeerEnd
 		}
 		if now.Sub(lastActive) >= h.cfg.RoomIdleTTL {
+			if r.latestSeq > 0 {
+				deleted = append(deleted, deletedRoomRecord{name: name, latestSeq: r.latestSeq})
+			}
 			h.totalBufferedBytes -= r.bufferedBytes
 			h.totalBufferedMsgs -= uint64(len(r.msgs))
 			delete(h.rooms, name)
@@ -125,6 +216,7 @@ func (h *Hub) reapIdleLocked(now time.Time) int {
 			reaped++
 		}
 	}
+	h.recordDeletedRoomsLocked(deleted)
 	return reaped
 }
 
@@ -152,6 +244,12 @@ func (h *Hub) roomPeersLocked(room string, now time.Time) []PeerPresence {
 func (h *Hub) wakeRoomLocked(room string) {
 	for w := range h.waiters[room] {
 		w.wake()
+	}
+}
+
+func (h *Hub) wakeAllWaitersLocked() {
+	for room := range h.waiters {
+		h.wakeRoomLocked(room)
 	}
 }
 
@@ -222,6 +320,15 @@ func (h *Hub) Post(req PostRequest) (PostResponse, error) {
 	}
 
 	now := h.cfg.Clock.Now()
+
+	// FR-46: Fail closed before dedup/resource mutation if another authenticated
+	// origin holds active presence for req.From in req.Room.
+	if pt := h.presence[req.Room]; pt != nil {
+		if err := pt.checkHandleOwnership(req.Room, req.Origin, req.From, now); err != nil {
+			return PostResponse{}, err
+		}
+	}
+
 	r, exists := h.rooms[req.Room]
 
 	// Check per-room idempotent deduplication before resource/room-creation checks
@@ -252,10 +359,9 @@ func (h *Hub) Post(req PostRequest) (PostResponse, error) {
 	}
 
 	// Construct candidate message to compute exact accounting size before mutation.
-	nextSeq := uint64(1)
+	nextSeq := h.nextSeqForRoomLocked(req.Room, r)
 	var sameRoomEvictBytes int
 	if exists {
-		nextSeq = r.latestSeq + 1
 		sameRoomEvictBytes = r.nextEvictedBytes(h.cfg.MaxMsgsPerRoom)
 	}
 	msg := Message{
@@ -280,11 +386,10 @@ func (h *Hub) Post(req PostRequest) (PostResponse, error) {
 		// might also have been idle if it had no posts for TTL and no peers).
 		r, exists = h.rooms[req.Room]
 		sameRoomEvictBytes = 0
-		nextSeq = 1
 		if exists {
-			nextSeq = r.latestSeq + 1
 			sameRoomEvictBytes = r.nextEvictedBytes(h.cfg.MaxMsgsPerRoom)
 		}
+		nextSeq = h.nextSeqForRoomLocked(req.Room, r)
 		msg.Seq = nextSeq
 		projectedTotal = h.totalBufferedBytes + msgSize - sameRoomEvictBytes
 		if projectedTotal > h.cfg.MaxTotalBytes {
@@ -292,11 +397,12 @@ func (h *Hub) Post(req PostRequest) (PostResponse, error) {
 		}
 	}
 
-	// Create room if needed.
+	// Create room if needed and consume any deleted-room high-water record (FR-38).
 	if !exists {
 		r = newMsgRoom(req.Room, h.cfg.OpIDLRUPerRoom, now)
 		h.rooms[req.Room] = r
 		h.msgArrivalOrder[req.Room] = make(map[uint64]uint64)
+		delete(h.deletedHighWater, req.Room)
 	}
 
 	// Update ring buffer & global byte/message accounting.
@@ -745,15 +851,28 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 	now := h.cfg.Clock.Now()
 
 	if h.shuttingDown {
+		epochID := h.epochID
 		cursors, _ := h.buildResetCursorsLocked(roomNames, make(map[string]uint64), false, now)
 		h.mu.Unlock()
 		resp := WaitResponse{
 			Status:  StatusShuttingDown,
-			EpochID: h.epochID,
+			EpochID: epochID,
 			Cursors: cursors,
 		}
 		populateWaitTopLevel(&resp, roomNames)
 		return resp, nil
+	}
+
+	// FR-46: Reject Wait across all requested rooms before mutating presence if
+	// another authenticated origin holds active presence for the caller's handle.
+	for _, name := range roomNames {
+		if pt := h.presence[name]; pt != nil {
+			resolvedFrom := pt.resolveFrom(req.Origin, req.From)
+			if err := pt.checkHandleOwnership(name, req.Origin, resolvedFrom, now); err != nil {
+				h.mu.Unlock()
+				return WaitResponse{}, err
+			}
+		}
 	}
 
 	curSince := make(map[string]uint64, len(roomNames))
@@ -772,11 +891,12 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 
 	// Immediate 0ms reset on expected_epoch mismatch or since > latest_seq (FR-05).
 	if req.ExpectedEpoch != "" && req.ExpectedEpoch != h.epochID {
+		epochID := h.epochID
 		cursors, _ := h.buildResetCursorsLocked(roomNames, curSince, true, now)
 		h.mu.Unlock()
 		resp := WaitResponse{
 			Status:      StatusReset,
-			EpochID:     h.epochID,
+			EpochID:     epochID,
 			CursorReset: true,
 			Cursors:     cursors,
 		}
@@ -784,10 +904,11 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 		return resp, nil
 	}
 	if cursors, anyReset := h.buildResetCursorsLocked(roomNames, curSince, false, now); anyReset {
+		epochID := h.epochID
 		h.mu.Unlock()
 		resp := WaitResponse{
 			Status:      StatusReset,
-			EpochID:     h.epochID,
+			EpochID:     epochID,
 			CursorReset: true,
 			Cursors:     cursors,
 		}
@@ -813,10 +934,11 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 			cs.Peers = h.roomPeersLocked(name, now)
 			cursors[name] = cs
 		}
+		epochID := h.epochID
 		h.mu.Unlock()
 		resp := WaitResponse{
 			Status:   StatusOK,
-			EpochID:  h.epochID,
+			EpochID:  epochID,
 			Evicted:  anyEvicted,
 			HasMore:  anyHasMore,
 			Messages: batch,
@@ -839,10 +961,11 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 			cs.Peers = h.roomPeersLocked(name, now)
 			cursors[name] = cs
 		}
+		epochID := h.epochID
 		h.mu.Unlock()
 		resp := WaitResponse{
 			Status:   StatusTimeout,
-			EpochID:  h.epochID,
+			EpochID:  epochID,
 			Evicted:  anyEvicted,
 			Messages: []Message{},
 			Cursors:  cursors,
@@ -891,13 +1014,14 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 		case <-shutdownCh:
 			h.mu.Lock()
 			tNow := h.cfg.Clock.Now()
+			epochID := h.epochID
 			h.unregisterWaiterLocked(roomNames, w)
 			finishPresenceLocked("", 0, true, tNow)
 			cursors, _ := h.buildResetCursorsLocked(roomNames, curSince, false, tNow)
 			h.mu.Unlock()
 			resp := WaitResponse{
 				Status:   StatusShuttingDown,
-				EpochID:  h.epochID,
+				EpochID:  epochID,
 				Evicted:  anyEvicted,
 				Messages: []Message{},
 				Cursors:  cursors,
@@ -917,6 +1041,7 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 		case <-w.notify:
 			h.mu.Lock()
 			tNow := h.cfg.Clock.Now()
+			epochID := h.epochID
 			if h.shuttingDown {
 				h.unregisterWaiterLocked(roomNames, w)
 				finishPresenceLocked("", 0, true, tNow)
@@ -924,10 +1049,27 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 				h.mu.Unlock()
 				resp := WaitResponse{
 					Status:   StatusShuttingDown,
-					EpochID:  h.epochID,
+					EpochID:  epochID,
 					Evicted:  anyEvicted,
 					Messages: []Message{},
 					Cursors:  cursors,
+				}
+				populateWaitTopLevel(&resp, roomNames)
+				return resp, nil
+			}
+			// Check whether overflow epoch rotation invalidated an epoch-bearing cursor (FR-38).
+			if req.ExpectedEpoch != "" && req.ExpectedEpoch != epochID {
+				h.unregisterWaiterLocked(roomNames, w)
+				finishPresenceLocked(PresenceReconnecting, h.cfg.TimeoutGrace, false, tNow)
+				resetCursors, _ := h.buildResetCursorsLocked(roomNames, curSince, true, tNow)
+				h.mu.Unlock()
+				resp := WaitResponse{
+					Status:      StatusReset,
+					EpochID:     epochID,
+					Evicted:     anyEvicted,
+					CursorReset: true,
+					Messages:    []Message{},
+					Cursors:     resetCursors,
 				}
 				populateWaitTopLevel(&resp, roomNames)
 				return resp, nil
@@ -944,7 +1086,8 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 				h.mu.Unlock()
 				resp := WaitResponse{
 					Status:      StatusReset,
-					EpochID:     h.epochID,
+					EpochID:     epochID,
+					Evicted:     anyEvicted,
 					CursorReset: true,
 					Messages:    []Message{},
 					Cursors:     resetCursors,
@@ -970,7 +1113,7 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 				h.mu.Unlock()
 				resp := WaitResponse{
 					Status:   StatusOK,
-					EpochID:  h.epochID,
+					EpochID:  epochID,
 					Evicted:  anyEvicted,
 					HasMore:  hasMore,
 					Messages: batch,
@@ -984,6 +1127,7 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 		case <-timer.C():
 			h.mu.Lock()
 			tNow := h.cfg.Clock.Now()
+			epochID := h.epochID
 			h.unregisterWaiterLocked(roomNames, w)
 			if h.shuttingDown {
 				finishPresenceLocked("", 0, true, tNow)
@@ -991,10 +1135,26 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 				h.mu.Unlock()
 				resp := WaitResponse{
 					Status:   StatusShuttingDown,
-					EpochID:  h.epochID,
+					EpochID:  epochID,
 					Evicted:  anyEvicted,
 					Messages: []Message{},
 					Cursors:  cursors,
+				}
+				populateWaitTopLevel(&resp, roomNames)
+				return resp, nil
+			}
+			// Check whether overflow epoch rotation invalidated an epoch-bearing cursor concurrently with timer expiry (FR-38).
+			if req.ExpectedEpoch != "" && req.ExpectedEpoch != epochID {
+				finishPresenceLocked(PresenceReconnecting, h.cfg.TimeoutGrace, false, tNow)
+				resetCursors, _ := h.buildResetCursorsLocked(roomNames, curSince, true, tNow)
+				h.mu.Unlock()
+				resp := WaitResponse{
+					Status:      StatusReset,
+					EpochID:     epochID,
+					Evicted:     anyEvicted,
+					CursorReset: true,
+					Messages:    []Message{},
+					Cursors:     resetCursors,
 				}
 				populateWaitTopLevel(&resp, roomNames)
 				return resp, nil
@@ -1010,7 +1170,7 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 				h.mu.Unlock()
 				resp := WaitResponse{
 					Status:      StatusReset,
-					EpochID:     h.epochID,
+					EpochID:     epochID,
 					Evicted:     anyEvicted,
 					CursorReset: true,
 					Messages:    []Message{},
@@ -1037,7 +1197,7 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 				h.mu.Unlock()
 				resp := WaitResponse{
 					Status:   StatusOK,
-					EpochID:  h.epochID,
+					EpochID:  epochID,
 					Evicted:  anyEvicted,
 					HasMore:  hasMore,
 					Messages: batch,
@@ -1056,7 +1216,7 @@ func (h *Hub) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 			h.mu.Unlock()
 			resp := WaitResponse{
 				Status:   StatusTimeout,
-				EpochID:  h.epochID,
+				EpochID:  epochID,
 				Evicted:  anyEvicted,
 				Messages: []Message{},
 				Cursors:  cursors,
@@ -1083,11 +1243,24 @@ func (h *Hub) Watch(ctx context.Context, req WatchRequest, emit func(WatchEvent)
 	now := h.cfg.Clock.Now()
 
 	if h.shuttingDown {
+		epochID := h.epochID
 		h.mu.Unlock()
 		return emit(WatchEvent{
 			Status:  StatusShuttingDown,
-			EpochID: h.epochID,
+			EpochID: epochID,
 		})
+	}
+
+	// FR-46: Reject Watch across all requested rooms before mutating presence if
+	// another authenticated origin holds active presence for the caller's handle.
+	for _, name := range roomNames {
+		if pt := h.presence[name]; pt != nil {
+			resolvedFrom := pt.resolveFrom(req.Origin, req.From)
+			if err := pt.checkHandleOwnership(name, req.Origin, resolvedFrom, now); err != nil {
+				h.mu.Unlock()
+				return err
+			}
+		}
 	}
 
 	curSince := make(map[string]uint64, len(roomNames))
@@ -1105,17 +1278,19 @@ func (h *Hub) Watch(ctx context.Context, req WatchRequest, emit func(WatchEvent)
 	}
 
 	if req.ExpectedEpoch != "" && req.ExpectedEpoch != h.epochID {
+		epochID := h.epochID
 		cursors, _ := h.buildResetCursorsLocked(roomNames, curSince, true, now)
 		h.mu.Unlock()
 		cs := cursors[roomNames[0]]
 		return emit(WatchEvent{
 			Status:      StatusReset,
-			EpochID:     h.epochID,
+			EpochID:     epochID,
 			Cursor:      &cs,
 			CursorReset: true,
 		})
 	}
 	if cursors, anyReset := h.buildResetCursorsLocked(roomNames, curSince, false, now); anyReset {
+		epochID := h.epochID
 		h.mu.Unlock()
 		var resetCursor RoomCursorState
 		for _, name := range roomNames {
@@ -1126,7 +1301,7 @@ func (h *Hub) Watch(ctx context.Context, req WatchRequest, emit func(WatchEvent)
 		}
 		return emit(WatchEvent{
 			Status:      StatusReset,
-			EpochID:     h.epochID,
+			EpochID:     epochID,
 			Cursor:      &resetCursor,
 			CursorReset: true,
 		})
@@ -1173,11 +1348,23 @@ func (h *Hub) Watch(ctx context.Context, req WatchRequest, emit func(WatchEvent)
 		for {
 			h.mu.Lock()
 			tNow := h.cfg.Clock.Now()
+			epochID := h.epochID
 			if h.shuttingDown {
 				h.mu.Unlock()
 				return true, emit(WatchEvent{
 					Status:  StatusShuttingDown,
-					EpochID: h.epochID,
+					EpochID: epochID,
+				})
+			}
+			if req.ExpectedEpoch != "" && req.ExpectedEpoch != epochID {
+				resetCursors, _ := h.buildResetCursorsLocked(roomNames, curSince, true, tNow)
+				h.mu.Unlock()
+				cs := resetCursors[roomNames[0]]
+				return true, emit(WatchEvent{
+					Status:      StatusReset,
+					EpochID:     epochID,
+					Cursor:      &cs,
+					CursorReset: true,
 				})
 			}
 			if resetCursors, anyReset := h.buildResetCursorsLocked(roomNames, curSince, false, tNow); anyReset {
@@ -1191,7 +1378,7 @@ func (h *Hub) Watch(ctx context.Context, req WatchRequest, emit func(WatchEvent)
 				}
 				return true, emit(WatchEvent{
 					Status:      StatusReset,
-					EpochID:     h.epochID,
+					EpochID:     epochID,
 					Cursor:      &resetCursor,
 					CursorReset: true,
 				})
@@ -1216,7 +1403,7 @@ func (h *Hub) Watch(ctx context.Context, req WatchRequest, emit func(WatchEvent)
 				evFlags[m.Room] = false
 				if err := emit(WatchEvent{
 					Status:  StatusOK,
-					EpochID: h.epochID,
+					EpochID: epochID,
 					Message: &m,
 					Cursor:  &cs,
 					Evicted: ev,
@@ -1239,7 +1426,7 @@ func (h *Hub) Watch(ctx context.Context, req WatchRequest, emit func(WatchEvent)
 		case <-shutdownCh:
 			return emit(WatchEvent{
 				Status:  StatusShuttingDown,
-				EpochID: h.epochID,
+				EpochID: h.EpochID(),
 			})
 		case <-ctx.Done():
 			return ctx.Err()
@@ -1320,6 +1507,10 @@ func (h *Hub) Leave(req LeaveRequest) (LeaveResponse, error) {
 	if pt == nil {
 		return LeaveResponse{Removed: false, EpochID: h.epochID}, nil
 	}
+	// FR-46: Reject Leave if another authenticated origin holds active presence for req.From.
+	if err := pt.checkHandleOwnership(req.Room, req.Origin, req.From, now); err != nil {
+		return LeaveResponse{}, err
+	}
 	removed := pt.remove(req.Origin, req.From, now)
 	if len(pt.entries) == 0 && len(pt.lastFromByDevice) == 0 && h.rooms[req.Room] == nil {
 		delete(h.presence, req.Room)
@@ -1360,13 +1551,22 @@ func (h *Hub) Clear(req ClearRequest) (ClearResponse, error) {
 
 func (h *Hub) clearLocked(req ClearRequest) (clearedRooms int, clearedMsgs uint64) {
 	if req.All {
+		var deleted []deletedRoomRecord
+		clearedNames := make([]string, 0, len(h.rooms))
 		for name, r := range h.rooms {
 			clearedRooms++
 			clearedMsgs += uint64(len(r.msgs))
+			if r.latestSeq > 0 {
+				deleted = append(deleted, deletedRoomRecord{name: name, latestSeq: r.latestSeq})
+			}
 			h.totalBufferedBytes -= r.bufferedBytes
 			h.totalBufferedMsgs -= uint64(len(r.msgs))
 			delete(h.rooms, name)
 			delete(h.msgArrivalOrder, name)
+			clearedNames = append(clearedNames, name)
+		}
+		h.recordDeletedRoomsLocked(deleted)
+		for _, name := range clearedNames {
 			h.wakeRoomLocked(name)
 		}
 		return clearedRooms, clearedMsgs
@@ -1374,10 +1574,15 @@ func (h *Hub) clearLocked(req ClearRequest) (clearedRooms int, clearedMsgs uint6
 	if r, ok := h.rooms[req.Room]; ok {
 		clearedRooms = 1
 		clearedMsgs = uint64(len(r.msgs))
+		var deleted []deletedRoomRecord
+		if r.latestSeq > 0 {
+			deleted = append(deleted, deletedRoomRecord{name: req.Room, latestSeq: r.latestSeq})
+		}
 		h.totalBufferedBytes -= r.bufferedBytes
 		h.totalBufferedMsgs -= uint64(len(r.msgs))
 		delete(h.rooms, req.Room)
 		delete(h.msgArrivalOrder, req.Room)
+		h.recordDeletedRoomsLocked(deleted)
 		h.wakeRoomLocked(req.Room)
 	}
 	return clearedRooms, clearedMsgs
@@ -1424,9 +1629,7 @@ func (h *Hub) Shutdown() {
 	if h.reaperStop != nil {
 		close(h.reaperStop)
 	}
-	for room := range h.waiters {
-		h.wakeRoomLocked(room)
-	}
+	h.wakeAllWaitersLocked()
 	h.mu.Unlock()
 
 	h.reaperWG.Wait()
