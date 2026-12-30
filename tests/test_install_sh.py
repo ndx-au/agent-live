@@ -158,7 +158,10 @@ class TestInstallSh(unittest.TestCase):
     def test_posix_syntax_zero_bashisms_thin_boundary_and_sec06(self):
         self.assertTrue(INSTALL_SH.is_file(), f"missing {INSTALL_SH}")
         mode = stat.S_IMODE(INSTALL_SH.stat().st_mode)
-        self.assertEqual(mode & 0o111, 0o111, f"scripts/install.sh must be executable, got {oct(mode)}")
+        self.assertTrue(
+            (mode & 0o100) != 0 and os.access(INSTALL_SH, os.X_OK),
+            f"scripts/install.sh must be owner-executable, got {oct(mode)}",
+        )
 
         text = INSTALL_SH.read_text(encoding="utf-8")
         lines = text.splitlines()

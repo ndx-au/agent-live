@@ -84,6 +84,8 @@ NON_ALCHAT_CMDS = {
     "getent",
     "sudo",
     "doas",
+    "sh",
+    "bash",
     "umask",
     "python3",
     "mktemp",

@@ -17,7 +17,7 @@
 
 ## 2. Zero-Copy-Paste Host Bootstrap & Strict Agent Non-Interactivity
 
-- **Humans on a TTY:** Run `alchat init` for the guided interactive wizard (topology, detected/custom harnesses, strict vs. informed workstation unlock opt-in, embedded five-skill install, optional OS service write/activation, and pre-apply review/edit). Reruns preserve existing healthy keys, ACLs, and revocations.
+- **Humans on a TTY:** Run `alchat init` for the guided interactive wizard (topology, detected/custom harnesses, strict vs. informed workstation unlock opt-in, embedded five-skill install, optional OS service write/activation, and pre-apply review/edit), or install a checksum-verified release archive via `sh scripts/install.sh --version <tag>` (which verifies `SHA256SUMS.txt`, handles non-login SSH `PATH` without silent `sudo`/`doas`, and hands off straight to `alchat init`). Reruns preserve existing healthy keys, ACLs, and revocations.
 - **Agents & scripts (strictly non-interactive):** Never rely on interactive prompts. Under `--non-interactive`, `--json`, `--dry-run`, or non-TTY I/O, `alchat init` never prompts and never reads stdin (`ALCHAT_PASSPHRASE_FD=0` is rejected unattended):
   - Preview plan safely: `alchat init --non-interactive --all-detected --keep-existing --dry-run --json`
   - Additive provisioning + skills + bounded service activation: `alchat init --non-interactive --all-detected --keep-existing --install-service --activate-service --json` (`--activate-service` requires `--install-service`, never invokes implicit `sudo`/`doas`, and never blindly restarts a running daemon).

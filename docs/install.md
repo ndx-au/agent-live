@@ -29,6 +29,23 @@ install -m 0755 alchat /usr/local/bin/alchat
 alchat version
 ```
 
+### 1.1 Thin Portable POSIX Remote-SSH Installer (`scripts/install.sh`)
+
+For release deployments (including remote SSH targets on Linux, macOS, WSL2, and OpenBSD), `scripts/install.sh` is a strict POSIX `/bin/sh` delivery wrapper that verifies `SHA256SUMS.txt` fail-closed, installs the `alchat` binary atomically (handling minimal non-login SSH `PATH` without silent `sudo`/`doas`), and hands off directly to `alchat init` without duplicating any wizard, keygen, skill, or config logic:
+
+```sh
+# Interactive TTY over SSH (verifies SHA256SUMS.txt, installs ~/.local/bin/alchat, runs alchat init)
+sh scripts/install.sh --version v0.1.0-beta.1
+
+# Offline / airgapped local artifact directory with unattended additive upgrade
+sh scripts/install.sh --version v0.1.0-beta.1 --from-dir /path/to/release -- --non-interactive --keep-existing --json
+
+# Binary-only verified install (prints secret-free manual next-step command if ~/.local/bin is not in PATH)
+sh scripts/install.sh --version v0.1.0-beta.1 --from-dir /path/to/release --binary-only
+```
+
+If the target binary directory (`sh scripts/install.sh --bin-dir <dir>`, default `$HOME/.local/bin`) is unwritable, `scripts/install.sh` fails closed without invoking `sudo` or `doas` and prints explicit manual remediation commands.
+
 ---
 
 ## 2. Quickstart: Bootstrap Host, Harness Keys, Skills & Service (`alchat init` / `alchat key`)
