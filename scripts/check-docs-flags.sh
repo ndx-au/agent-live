@@ -18,7 +18,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [ $# -eq 0 ]; then
-  TARGETS=("$REPO_ROOT/docs" "$REPO_ROOT/deploy/skills")
+  TARGETS=("$REPO_ROOT/docs" "$REPO_ROOT/deploy/skills" "$REPO_ROOT/README.md" "$REPO_ROOT/llm.txt")
 else
   TARGETS=("$@")
 fi
@@ -110,12 +110,16 @@ def collect_flags(binary: str):
         all_flags.update(flags)
     return per_cmd, all_flags
 
-def iter_md_files(paths):
+DOC_SUFFIXES = {".md", ".txt"}
+
+def iter_doc_files(paths):
     for p in paths:
-        if p.is_file() and p.suffix == ".md":
+        if p.is_file() and p.suffix in DOC_SUFFIXES:
             yield p
         elif p.is_dir():
-            for child in sorted(p.rglob("*.md")):
+            for child in sorted(p.rglob("*")):
+                if not child.is_file() or child.suffix not in DOC_SUFFIXES:
+                    continue
                 # Skip ADR historical records when scanning docs/
                 if "decisions" in child.parts:
                     continue
@@ -285,12 +289,12 @@ def check_file(path: Path, per_cmd, all_flags, errors):
 per_cmd, all_flags = collect_flags(alchat_bin)
 errors = []
 checked_files = 0
-for md in iter_md_files(targets):
+for doc in iter_doc_files(targets):
     checked_files += 1
-    check_file(md, per_cmd, all_flags, errors)
+    check_file(doc, per_cmd, all_flags, errors)
 
 if checked_files == 0:
-    print("check-docs-flags: no markdown files found in targets", file=sys.stderr)
+    print("check-docs-flags: no markdown or text documentation files found in targets", file=sys.stderr)
     sys.exit(2)
 
 if errors:

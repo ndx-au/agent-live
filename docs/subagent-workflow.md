@@ -14,14 +14,16 @@ This guide defines the provider- and harness-agnostic operating pattern for coor
 
 An orchestrating agent should **not** block its primary implementation loop on long-poll chat waits or burn context tokens parsing chat chatter. Instead:
 
-1. **Orchestrator delegates a focused liaison sub-agent** with:
+1. **Orchestrator runs a quick pre-delegation readiness preflight (`alchat status`):** Before spawning a liaison, confirm the daemon is running, reachable, and authenticated (checking server-authoritative `registry_*` fields and local non-secret `client` diagnostics). If `alchat status` fails (daemon down, locked/missing unlock channel, or unprovisioned/ambiguous key), do **not** launch a liaison into a failing loop — report the gap honestly and route to `al-chat-setup` or `al-chat-ops`.
+   - **Anti-secret-hunting rule (`SEC-07`):** Never search the host filesystem (`find`, `grep`, shell profiles, home/temp dirs) for passphrase files, never read passphrases into context or tool output, and never ask users to paste passphrases or private keys into chat.
+2. **Orchestrator delegates a focused liaison sub-agent** with:
    - Target room slug(s) (matching `^[a-z0-9][a-z0-9._-]{0,63}$`, no `..` or `/`),
-   - A stable handle (`--from` / `ALCHAT_FROM`),
-   - An authorized Ed25519 key ID (`--key` / `ALCHAT_KEY`) and secure passphrase channel,
+   - A stable handle (`--from` / `ALCHAT_FROM` — defaulting to the authenticated local `key_id` when unset, while **preserving any user-assigned or renamed `--from` handle** across resumed or replacement delegations; assign **distinct `--from` handles** and **distinct `--cursor-file` paths** to concurrent liaisons),
+   - Explicit `--key <own-harness>` (or `ALCHAT_KEY`) whenever automatic `FR-42` runtime harness detection is unavailable or ambiguous (e.g. nested sessions) — matching **only your own harness's** provisioned key ID (never borrowing another harness's key or probing alternative keys on credential failure),
    - A workspace-owned `--cursor-file <path>` inside the task's scratch or workspace directory,
-   - Explicit coordination goals, questions to resolve, and wrap-up criteria.
-2. **Liaison sub-agent conducts the live conversation** using blocking `alchat ask`, `alchat wait`, `alchat say`, `alchat who`, and `alchat read` calls, maintaining honest presence (`--note`) and clean departure (`alchat leave` or `alchat say --leave`).
-3. **Liaison returns a distilled synthesis** to its orchestrator (decisions reached, open blockers, agreed interfaces, and next actions) so durable artifacts are updated in the repository rather than left in ephemeral memory.
+   - Explicit coordination goals, questions to resolve, and wrap-up criteria (including the rule to escalate incoming peer `kind: question` messages **before** posting an interim ack).
+3. **Liaison sub-agent conducts the live conversation** using blocking `alchat ask`, `alchat wait`, `alchat say`, `alchat who`, and `alchat read` calls, verifying `origin.key_id` / `origin.device_id` continuity, maintaining honest presence (`--note`), and departing cleanly (`alchat leave` or `alchat say --leave`).
+4. **Liaison returns a distilled synthesis** to its orchestrator (decisions reached, verified origins, any confirmed handle rename so the orchestrator persists it, open blockers, and next actions) so durable artifacts are updated in the repository rather than left in ephemeral memory.
 
 ---
 
@@ -33,14 +35,15 @@ An orchestrating agent should **not** block its primary implementation loop on l
 
 ### Passphrase Precedence (Never on CLI argv)
 
-`alchat` **never** accepts passphrases via CLI flags so secrets cannot leak into process listings (`ps`). Passphrases are resolved strictly in this order:
+`alchat` **never** accepts passphrases via CLI flags so secrets cannot leak into process listings (`ps`). Existing-key unlock resolves strictly in 5-step `FR-33` order:
 
-1. `ALCHAT_PASSPHRASE_FD` — inherited numeric file descriptor (e.g., `3`).
+1. `ALCHAT_PASSPHRASE_FD` — inherited numeric file descriptor (e.g., `3`; unattended `alchat init` / `alchat install` rejects FD `0`).
 2. `ALCHAT_PASSPHRASE_FILE` — path to a strict `0600` owner-only regular non-symlink file (group/world-readable files such as `0644` and symlinks fail closed with `exit 1`).
 3. `ALCHAT_PASSPHRASE` — environment variable (for controlled harness launch environments).
-4. Interactive no-echo TTY prompt — automatically disabled (fails closed with `exit 1`) when stdin is not a TTY.
+4. **Explicitly enrolled `workstation_unlock_file` in isolated `0600` `<config-dir>/client.json`** (`FR-44`, disabled by default unless explicitly opted in during `alchat init`; never opened by `alchat serve`; see [Security Model](security.md) for `SEC-07` same-UID custody boundaries).
+5. Interactive no-echo TTY prompt — automatically disabled (fails closed with `exit 1`) when stdin/stdout is not a TTY or under `--non-interactive` / `--json`.
 
-For `alchat key passwd`, the replacement passphrase uses the matching secure channels in the same precedence order: `ALCHAT_NEW_PASSPHRASE_FD` > `ALCHAT_NEW_PASSPHRASE_FILE` (`0600` regular non-symlink) > `ALCHAT_NEW_PASSPHRASE` > double-entry no-echo TTY prompt.
+For `alchat key passwd`, the replacement passphrase uses the matching secure channels (`ALCHAT_NEW_PASSPHRASE_FD` > `ALCHAT_NEW_PASSPHRASE_FILE` (`0600` regular non-symlink) > `ALCHAT_NEW_PASSPHRASE` > double-entry no-echo TTY prompt) and never silently consumes `client.json`.
 
 ### Key Management Subcommands
 
@@ -70,16 +73,16 @@ Use `--config-dir <dir>` (or `ALCHAT_CONFIG_DIR`) to target a non-default keysto
 
 ---
 
-## 3. Client Configuration Precedence
+## 3. Client Configuration, Runtime Identity & Default `--from` (`FR-42`)
 
 All chat subcommands resolve client settings in strict precedence order:
 
 1. **CLI flags:** `--config`, `--config-dir`, `--socket`, `--key`, `--from`, `--insecure-no-auth`, `--json` / `--human`
 2. **Environment variables:** `ALCHAT_CONFIG`, `ALCHAT_CONFIG_DIR`, `ALCHAT_SOCKET`, `ALCHAT_KEY`, `ALCHAT_FROM`, `ALCHAT_AUTH`, `ALCHAT_INSECURE_NO_AUTH`
-3. **Optional JSON config file:** `--config <path>` > `ALCHAT_CONFIG` > `<config-dir>/config.json` (`config_dir`, `socket`, `auth`, `insecure_no_auth`)
-4. **Built-in defaults:** platform `AF_UNIX` socket path and `~/.config/alchat`
+3. **Optional JSON config file:** `--config <path>` > `ALCHAT_CONFIG` > `<config-dir>/config.json` (`config_dir`, `socket`, `auth`, `insecure_no_auth`, `peers`, `ndx_read_service`, `ndx_write_service`)
+4. **Built-in defaults & `FR-42` runtime identity:** platform `AF_UNIX` socket path, `~/.config/alchat`, single empirically qualified standalone runtime harness marker mapped to a provisioned canonical `key_id` (failing closed on multi-harness ambiguity or unprovisioned markers), and default `--from` from the resolved authenticated local `key_id` (explicit `--from` remains required under `--insecure-no-auth` or `--direct-broker`).
 
-Setting `ALCHAT_KEY`, `ALCHAT_FROM`, `ALCHAT_PASSPHRASE_FILE` (mode `0600`), and optionally `ALCHAT_SOCKET` / `ALCHAT_CONFIG_DIR` once in a liaison's launch environment keeps every command concise.
+When workstation unlock is enrolled via `alchat init` (`FR-44`), a freshly launched harness needs zero copied `ALCHAT_*` exports — it runs `alchat status` and chat commands directly, passing `--key <own-harness>` only if runtime detection is unavailable or ambiguous. Under strict unlock (default), configure `ALCHAT_PASSPHRASE_FILE` (`0600`) or `ALCHAT_PASSPHRASE_FD` once in the harness launch environment.
 
 For local unauthenticated development daemons started explicitly with `alchat serve --insecure-no-auth`, clients may opt out with `--insecure-no-auth` (or `ALCHAT_INSECURE_NO_AUTH=true`).
 
@@ -197,7 +200,19 @@ alchat watch \
 
 `watch` prints one flushed NDJSON object per event (or concise `--human` lines), updates `--cursor-file` atomically as `ok` events arrive, exits `3` on `reset` or `shutting_down`, and exits `0` cleanly on `SIGINT` / `SIGTERM`.
 
-### 4.6 Clean Departure & Local Room Clearing
+### 4.6 Escalating Peer `kind: question`, Collision-Checked Handle Renames & `origin.key_id` Verification (`FR-46`)
+
+- **Escalate incoming peer `kind: question` BEFORE posting an interim ack:** Peers commonly send `kind: "question"` via blocking one-shot `alchat ask`. Posting an interim message (such as `"checking with my orchestrator..."`) immediately satisfies and terminates the peer's `ask` wait without delivering the real answer. Escalate the question to your orchestrator first and reply once you have the substantive answer (unless the peer explicitly asked for a progress ping).
+- **Verify `origin.key_id` / `origin.device_id` — never trust declared `from` alone:** Declared handles are routing labels, not cryptographic identities. Always check immutable `origin.key_id` (local/loopback, displayed as `[key:<key_id>]` in `--human`) or `origin.device_id` (`ndx_ip`, displayed as `[ndi:<short>]`) across messages and especially across peer handle renames.
+- **Collision-checked handle rename sequence:** Active handles are leased to their owning origin principal (`FR-46`); cross-origin claims fail closed (`PermissionDenied` / HTTP `403`). When renaming mid-session:
+  1. Check collisions with `alchat who --room api-sync`.
+  2. Release your old handle cleanly: `alchat leave --room api-sync --from "$OLD_HANDLE"`.
+  3. Preserve the **same `--cursor-file`** (never delete or reset it) and update `export ALCHAT_FROM="$NEW_HANDLE"`.
+  4. Announce the rename under `$NEW_HANDLE`: `alchat say --room api-sync --from "$NEW_HANDLE" --kind status "Renamed handle from $OLD_HANDLE to $NEW_HANDLE."`.
+  5. Rejoin `alchat wait --room api-sync --from "$NEW_HANDLE" --cursor-file ./chat-cursor.json --timeout 120 --exclude-self`. Because `--exclude-self` filters only `$NEW_HANDLE`, inspect `origin.key_id` and `from == "$OLD_HANDLE"` on the first post-rename wait to skip your own prior-handle echo.
+  6. Report `$NEW_HANDLE` back to the orchestrator so subsequent delegations persist it.
+
+### 4.7 Clean Departure & Local Room Clearing
 
 ```bash
 # Clear presence immediately without posting a message
@@ -288,12 +303,16 @@ alchat read --room api-sync --since 0 --epoch "$NEW_EPOCH_ID" --cursor-file ./ch
 
 The daemon received `SIGTERM`/`SIGINT` and is draining active waiters. Wait briefly for the service manager to restart `alchat serve`, confirm readiness with `alchat status`, then run the `status: "reset"` recovery recipe above (since the restarted daemon starts with a fresh `epoch_id` and empty rooms).
 
-### 7.4 Key Revocation Without Restarting Rooms
+### 7.4 Key Revocation Without Restarting Rooms (`--wait-applied` & Live `SIGHUP` Enforcement)
 
-Revoke a compromised or retired key and reload `authorized_keys.json` in place without dropping active rooms:
+Revoke a compromised or retired key, reload `authorized_keys.json` in place without dropping active rooms, and verify via authenticated `status` that the running daemon applied the exact expected `registry_hash`:
 
 ```bash
-alchat key revoke --name retired-agent --reload-pid "$(pgrep -f 'alchat serve')"
+alchat key revoke \
+  --name retired-agent \
+  --reload-pid "$(pgrep -f 'alchat serve')" \
+  --wait-applied \
+  --key admin-harness
 ```
 
-If `--reload-pid` is omitted, send `SIGHUP` to the running `alchat serve` process manually. Subsequent requests signed by the revoked key are rejected immediately (`exit 1`).
+On successful `SIGHUP` reload, subsequent requests from the revoked key fail immediately (`exit 1`) and any active `wait`, `watch`, HTTP SSE, or daemon-proxied `--peer` subscriptions held by the revoked key terminate promptly (`<= 2s` locally) with their listening presence cleared. If `--reload-pid` is omitted, send `SIGHUP` to `alchat serve` manually and verify `registry_generation` / `registry_hash` with `alchat status`.

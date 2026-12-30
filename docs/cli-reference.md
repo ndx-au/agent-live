@@ -1,6 +1,6 @@
 # CLI Reference (`alchat`)
 
-Complete reference for the `alchat` binary (`serve`, `init`/`install`, `key`, `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `leave`, `clear`, `status`, `version`), covering `M1` local `AF_UNIX`, `M2` opt-in loopback/HTTP/metrics transports, and `M3` `ndx-ip` overlay federation (`--peer`, `--direct-broker`, `--ndx-ingress-socket`), verified against `alchat <subcommand> --help` and live execution.
+Complete reference for the `alchat` binary (`serve`, `init`/`install`, `key`, `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `leave`, `clear`, `status`, `version`), covering `M1` local `AF_UNIX`, `M2` opt-in loopback/HTTP/metrics transports, `M3` `ndx-ip` overlay federation (`--peer`, `--direct-broker`, `--ndx-ingress-socket`), and `M4` zero-copy-paste bootstrap, runtime identity, embedded skills, and authorization integrity, verified against `alchat <subcommand> --help` and live execution.
 
 > **Flag placement rule:** Go's `flag` package stops parsing flags at the first positional argument. On `alchat say` and `alchat ask`, place **all flags before the message text** (e.g., `alchat say --json --room general --from bot "hello"`). Trailing positional tokens matching a recognized `alchat` flag on `say`/`ask` (for example `alchat say --room general --from bot "hello" --peer remote` or `alchat say --room general --from bot "hello" -json`) fail closed with an actionable diagnostic rather than being sent as literal text. Quoted strings containing flag-like substrings (such as `alchat say --room general --from bot "Ran go test --race"`) remain valid message text; use `--` before literal flag tokens (for example `alchat say --room general --from bot -- "hello" --peer remote`) or `--stdin`.
 
@@ -15,7 +15,26 @@ Both `alchat serve` and client subcommands resolve settings in strict 4-tier pre
 3. **Optional JSON config file:** `--config <path>` > `ALCHAT_CONFIG` > `<config-dir>/config.json`
 4. **Built-in safe defaults:** platform `AF_UNIX` socket (`$XDG_RUNTIME_DIR/alchat/live.sock` or `/tmp/alchat-<uid>/live.sock`, always `< 104` bytes) and `$XDG_CONFIG_HOME/alchat` (fallback `~/.config/alchat`)
 
-> `alchat serve` parses `config.json` strictly (unknown fields fail closed). Client subcommands read `config_dir`, `socket`, `auth`, `insecure_no_auth`, `ndx_read_service`, `ndx_write_service`, and `peers` from a shared `config.json` and ignore server-only keys.
+> `alchat serve` parses `config.json` strictly (unknown fields fail closed). Client subcommands read `config_dir`, `socket`, `auth`, `insecure_no_auth`, `ndx_read_service`, `ndx_write_service`, and `peers` from a shared `config.json` and ignore server-only keys. Optional workstation convenience unlock (`FR-44`) is loaded **exclusively** from owner-only `0600` regular non-symlink `<config-dir>/client.json` — never from `--config` or `ALCHAT_CONFIG`, and never opened or `stat`'d by `alchat serve`.
+
+### 1.1 Runtime Identity (`FR-42`), Default `--from` & `FR-33` Passphrase Precedence
+
+- **Client key identity precedence (`FR-42`):** Authenticated local CLI commands resolve `key_id` strictly in order:
+  1. Explicit `--key <key_id>`
+  2. `ALCHAT_KEY` environment variable
+  3. **Single empirically qualified standalone runtime harness marker** mapped to a canonical `key_id` provisioned in `<config-dir>` (`CLAUDECODE` / `CLAUDE_CODE_ENTRYPOINT` → `claude-code`; `CODEX_THREAD_ID` / `CODEX_SANDBOX` → `codex`; `ANTIGRAVITY_CONVERSATION_ID` / `ANTIGRAVITY_AGENT` / `ANTIGRAVITY_TRAJECTORY_ID` → `antigravity`; `PI_CODING_AGENT` / `PI_SESSION_ID` → `pi`; `HERMES_SESSION_ID` / `HERMES_SESSION_KEY` → `hermes`; `OPENCODE` / `OPENCODE_CLIENT` → `opencode`; `CURSOR_AGENT` / `CURSOR_TRACE_ID` → `cursor`).
+  - Simultaneous markers from two or more distinct harnesses (e.g. nested sessions) or unprovisioned markers **fail closed** with actionable diagnostics before dialing. Installed binaries on `$PATH`, config directories, config-path env vars (such as `HERMES_HOME` or `CODEX_HOME`), API keys, and keystore cardinality are never used for runtime identity, and clients never probe alternative keys after credential failure.
+- **Default `--from` handle precedence (`FR-42`):** Commands requiring a sender or presence handle (`say`, `ask`, `wait`, `watch`, `leave`) resolve strictly in order:
+  1. Explicit `--from <handle>`
+  2. `ALCHAT_FROM` environment variable
+  3. Resolved authenticated local `key_id` (validated against `FR-07` handle rules).
+  - Explicitly empty `--from ""` or `ALCHAT_FROM=""` fails closed. Commands running without an authenticated local key (`--insecure-no-auth` or `--direct-broker`) still require an explicit `--from` / `ALCHAT_FROM`.
+- **Passphrase acquisition precedence (`FR-33` / `FR-44`, never CLI argv):**
+  1. `ALCHAT_PASSPHRASE_FD` — inherited numeric file descriptor (unattended `alchat init` / `alchat install` rejects FD `0` to prevent accidental stdin reads; use FD `>= 3`).
+  2. `ALCHAT_PASSPHRASE_FILE` — strict `0600` owner-only regular non-symlink file.
+  3. `ALCHAT_PASSPHRASE` — environment variable.
+  4. **Explicitly enrolled `<config-dir>/client.json` `workstation_unlock_file`** (`FR-44`; disabled by default unless opted in via `alchat init --workstation-unlock-file <path>` or the interactive wizard; FD-validated `0600` regular non-symlink; fails closed if misconfigured without silently falling through; never silently consumed for `alchat key passwd` replacement passphrases).
+  5. Interactive no-echo TTY prompt (disabled / fails closed when stdin/stdout is non-TTY or under `--non-interactive` / `--json`).
 
 ### Environment Variables
 
@@ -26,14 +45,14 @@ Both `alchat serve` and client subcommands resolve settings in strict 4-tier pre
 | `ALCHAT_SOCKET` | Daemon + Client | `AF_UNIX` socket path (`< 104` bytes) |
 | `ALCHAT_AUTH` | Daemon + Client | Authentication mode (`required`) |
 | `ALCHAT_INSECURE_NO_AUTH` | Daemon + Client | Boolean (`true`/`false`) opt-out of Ed25519 auth |
-| `ALCHAT_KEY` | Client | Ed25519 `key_id` used to sign requests |
-| `ALCHAT_FROM` | Client | Default sender/waiter handle (`--from`) |
-| `ALCHAT_PASSPHRASE_FD` | Client + `key` + `init` | Numeric FD supplying key unlock/create passphrase (priority 1) |
+| `ALCHAT_KEY` | Client | Ed25519 `key_id` used to sign requests (overrides `FR-42` runtime detection) |
+| `ALCHAT_FROM` | Client | Default sender/waiter handle (`--from`; overrides authenticated local `key_id` default) |
+| `ALCHAT_PASSPHRASE_FD` | Client + `key` + `init` | Numeric FD supplying key unlock/create passphrase (priority 1; FD `0` rejected in unattended `init`/`install`) |
 | `ALCHAT_PASSPHRASE_FILE` | Client + `key` + `init` | `0600` regular non-symlink file supplying passphrase (priority 2) |
-| `ALCHAT_PASSPHRASE` | Client + `key` + `init` | Environment passphrase (priority 3; TTY is priority 4) |
+| `ALCHAT_PASSPHRASE` | Client + `key` + `init` | Environment passphrase (priority 3; opt-in `client.json` `workstation_unlock_file` is priority 4; TTY is priority 5) |
 | `ALCHAT_NEW_PASSPHRASE_FD` | `key passwd` | Numeric FD for replacement passphrase (priority 1) |
 | `ALCHAT_NEW_PASSPHRASE_FILE` | `key passwd` | `0600` file for replacement passphrase (priority 2) |
-| `ALCHAT_NEW_PASSPHRASE` | `key passwd` | Env var for replacement passphrase (priority 3; TTY is priority 4) |
+| `ALCHAT_NEW_PASSPHRASE` | `key passwd` | Env var for replacement passphrase (priority 3; TTY is priority 4; never consumes `client.json`) |
 | `ALCHAT_SOCKET_MODE` | Daemon | `0600` (default) or `0660` (shared-group) |
 | `ALCHAT_ALLOW_UID` | Daemon | Comma-separated allowed peer UIDs |
 | `ALCHAT_ALLOW_GID` | Daemon | Comma-separated allowed peer GIDs |
@@ -137,20 +156,33 @@ Runs the stateless `AF_UNIX` gRPC chat daemon. Reloads `authorized_keys.json` at
 
 ### `alchat init [flags]` (alias: `alchat install [flags]`)
 
-Scans the host for installed standard harnesses (`claude-code`, `codex`, `antigravity`, `pi`, `hermes`, `opencode`, `cursor`), generates encrypted Ed25519 keypairs, updates `authorized_keys.json`, and optionally writes an OS service unit.
+Scans the host for installed standard harnesses (`claude-code`, `codex`, `antigravity`, `pi`, `hermes`, `opencode`, `cursor`), generates encrypted Ed25519 keypairs, updates `authorized_keys.json`, installs/reconciles the embedded canonical five-skill bundle (`FR-43`), optionally enrolls or disables `FR-44` workstation unlock in isolated `0600` `<config-dir>/client.json`, and optionally writes and activates an OS service unit.
+
+On eligible interactive TTYs (`stdin` and `stdout` both TTYs, without `--non-interactive`, `--json`, `--dry-run`, or explicit flags), `alchat init` runs a guided pure-stdlib wizard (4 decisions + review/edit on fresh hosts; 1–2 response delta menu preserving existing healthy identities on reruns). Under `--non-interactive`, `--json`, `--dry-run`, or non-TTY I/O, it **never prompts** and never reads ordinary stdin (`ALCHAT_PASSPHRASE_FD=0` is rejected unattended).
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--harnesses <list>` | none | Comma-separated or repeatable harness key IDs (detected or custom) |
 | `--all-detected` | `false` | Authorize all standard harnesses detected on this host |
-| `--non-interactive` | `false` | Disable prompts; fails closed without `--harnesses` or `--all-detected` |
+| `--non-interactive` | `false` | Disable prompts; requires `--harnesses`, `--all-detected`, or an explicit maintenance flag (`--skills-only`, `--install-service`, `--workstation-unlock-file`, `--disable-workstation-unlock`) |
+| `--keep-existing` | `false` | Preserve existing healthy identities, room ACLs, and revocations; generate keys only for missing harnesses (conflicts with `--force`) |
+| `--dry-run` | `false` | Validate and emit the install plan (`status: "planned"`) without mutating files or prompting for passphrases |
+| `--no-skills` | `false` | Skip installing/reconciling the embedded canonical five-skill bundle (conflicts with `--skills-only`) |
+| `--skills-only` | `false` | Reconcile only the embedded five-skill bundle (zero key, passphrase, `authorized_keys.json`, or OS service mutations; conflicts with `--no-skills`) |
+| `--workstation-unlock-file <path>` | none | Explicitly enroll `FR-44` workstation convenience unlock in isolated `0600` `<config-dir>/client.json` (conflicts with `--disable-workstation-unlock`; see [Security Model](security.md) for `SEC-07` same-UID custody boundaries) |
+| `--disable-workstation-unlock` | `false` | Remove managed `<config-dir>/client.json` workstation unlock enrollment without altering keys or deleting credential files (conflicts with `--workstation-unlock-file`) |
 | `--config-dir <dir>` | `~/.config/alchat` | Config/keystore directory |
 | `--rooms <glob,...>` | `*` | Allowed room glob(s) for newly generated keys (CSV or repeatable) |
-| `--force` | `false` | Overwrite existing encrypted keyfiles and registry entries |
+| `--force` | `false` | Overwrite existing encrypted keyfiles and registry entries (conflicts with `--keep-existing`) |
 | `--install-service` | `false` | Render and write OS service unit (`systemd`, `launchd`, or `rc.d`) |
+| `--activate-service` | `false` | Perform bounded non-interactive enable/start after writing the OS service unit (requires `--install-service`; never invokes implicit `sudo`/`doas`; never blindly restarts an already-running daemon) |
 | `--service-scope <scope>` | OS default | `user` or `system` (requires `--install-service`) |
 | `--service-dir <dir>` | OS default | Override output directory for rendered service unit (requires `--install-service`) |
 | `--json` / `--human` | auto | Force JSON or human output |
+
+<!-- planned-flags:start -->
+> **Planned (`P10`):** Outbound `ndx-netd` broker configuration integration on `alchat init` (`--ndx-broker-socket`) is planned for `P10` (preserving ADR 0001 `ndx-netd` isolation). `--ndx-broker-socket` is already implemented on `alchat serve`.
+<!-- planned-flags:end -->
 
 ### `alchat key <subcommand> [flags]`
 
@@ -177,7 +209,7 @@ All chat subcommands (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `le
 | `--config <path>` | Path to optional JSON config file |
 | `--config-dir <dir>` | Config/keystore directory (default `~/.config/alchat`) |
 | `--socket <path>` | `AF_UNIX` socket path |
-| `--key <key_id>` | Ed25519 harness key ID (env: `ALCHAT_KEY`) |
+| `--key <key_id>` | Ed25519 harness key ID (precedence: `--key` > `ALCHAT_KEY` > single qualified runtime harness marker mapped to a provisioned key) |
 | `--insecure-no-auth` | Connect without Ed25519 signing (for local `--insecure-no-auth` daemons only) |
 | `--json` / `--human` | Force machine-readable JSON or concise human output |
 | `--peer <alias-or-ndi>` | Target remote `ndx-ip` peer alias or canonical `ndi:` device ID via local daemon proxy (`M3`; supported on `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`; not supported on `clear`, `leave`, or `status`; explicit empty/whitespace `--peer ""` and repeated `--peer` assignments fail closed pre-dial) |
@@ -194,7 +226,7 @@ Posts a signed message (inline positional text or stdin). Enforces the client-si
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--room <slug>` | *(required)* | Target room slug |
-| `--from <handle>` | `ALCHAT_FROM` | Sender handle |
+| `--from <handle>` | `ALCHAT_FROM` or local `key_id` | Sender handle (`FR-42`; explicit handle required under `--insecure-no-auth` or `--direct-broker`) |
 | `--to <handle>` | none | Optional target peer handle |
 | `--kind <kind>` | `chat` | `chat`, `question`, `decision`, `status`, or `handoff` |
 | `--reply-to <seq>` | `0` | Optional sequence number being replied to |
@@ -211,7 +243,7 @@ Sequentially posts a signed message (`Post`) and then blocks in `Wait` starting 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--room <slug>` | *(required)* | Target room slug |
-| `--from <handle>` | `ALCHAT_FROM` | Sender and waiter handle |
+| `--from <handle>` | `ALCHAT_FROM` or local `key_id` | Sender and waiter handle (`FR-42`; explicit handle required under `--insecure-no-auth` or `--direct-broker`) |
 | `--to <handle>` | none | Optional target peer handle |
 | `--kind <kind>` | `question` | `chat`, `question`, `decision`, `status`, or `handoff` |
 | `--reply-to <seq>` | `0` | Optional sequence number being replied to |
@@ -235,7 +267,7 @@ Blocks for unread messages across one (`--room`) or multiple (`--rooms`) rooms. 
 | --- | --- | --- |
 | `--room <slug>` | none | Single room slug (mutually exclusive with `--rooms`) |
 | `--rooms <r1,r2,...>` | none | Comma-separated room slugs (mutually exclusive with `--room`) |
-| `--from <handle>` | `ALCHAT_FROM` | Waiter handle |
+| `--from <handle>` | `ALCHAT_FROM` or local `key_id` | Waiter handle (`FR-42`; explicit handle required under `--insecure-no-auth` or `--direct-broker`) |
 | `--since <spec>` | cursor/0 | Starting sequence: `0`, `<N>`, or `latest` |
 | `--cursor-file <path>` | none | Workspace-owned atomic JSON cursor file (`0600`) |
 | `--epoch <id>` | cursor epoch | Expected daemon `epoch_id` |
@@ -277,7 +309,7 @@ Lists active peer presence in a room. Requires `--room <slug>` (plus common clie
 
 ### `alchat leave [flags]`
 
-Clears caller presence lease in a room immediately. Strictly local-only (does not accept `--peer` or `--direct-broker`). Requires `--room <slug>` and `--from <handle>` (or `ALCHAT_FROM`), plus common local client flags.
+Clears caller presence lease in a room immediately. Strictly local-only (does not accept `--peer` or `--direct-broker`). Requires `--room <slug>` and resolves `--from <handle>` via `--from` > `ALCHAT_FROM` > authenticated local `key_id` (`FR-42`; explicit handle required under `--insecure-no-auth`), plus common local client flags.
 
 ### `alchat clear [flags]`
 
@@ -285,7 +317,12 @@ Clears local room buffer(s). Strictly local-only (does not accept `--peer` or `-
 
 ### `alchat status [flags]`
 
-Reports authenticated daemon-wide operational metadata: readiness, version, `epoch_id`, auth mode, endpoints, active rooms/waiters/peers, buffered messages/bytes, evictions, dedup hits, uptime, heap allocation, and server-authoritative loaded registry state (`registry_generation`, canonical SHA-256 `registry_hash`, `registry_loaded_at`; zero/empty under `--insecure-no-auth`). Discloses zero room names, handles, message bodies, private keys, or passphrases. Strictly local-only (does not accept `--peer` or `--direct-broker`). Accepts common local client flags.
+Reports authenticated daemon-wide operational metadata **plus** non-secret local client diagnostics:
+
+- **Server-authoritative daemon & registry state:** readiness, version, `epoch_id`, auth mode, endpoints, active rooms/waiters/peers, buffered messages/bytes, evictions, dedup hits, uptime, heap allocation, and loaded registry metadata (`registry_generation`, canonical SHA-256 `registry_hash`, `registry_loaded_at`; zero/empty under `--insecure-no-auth`).
+- **Additive local `client` diagnostics (`FR-42`, `SEC-05`, `SEC-07`):** `client.key_id`, `client.key_source` (`flag | env | runtime | none`), `client.from`, `client.from_source` (`flag | env | key_id | none`), and `client.unlock_source` (`fd | file | env | workstation_unlock_file | tty | none`). Structurally separate from server-verified authorization and registry truth; discloses **zero room names, handles of other peers, message bodies, private keys, passphrases, credential file paths, or raw runtime marker values**.
+
+Strictly local-only (does not accept `--peer` or `--direct-broker`). Accepts common local client flags.
 
 ---
 
@@ -298,6 +335,7 @@ Reports authenticated daemon-wide operational metadata: readiness, version, `epo
 - **`Message`:** `{ "seq": uint64, "room": string, "from": string, "to"?: string, "ts": RFC3339Millis, "text": string, "kind": "chat|question|decision|status|handoff", "reply_to"?: uint64, "op_id"?: string, "origin"?: Origin }`
 - **`PeerPresence`:** `{ "room": string, "from": string, "origin"?: Origin, "state": "listening|working|reconnecting", "note"?: string, "updated_ts": RFC3339Millis }`
 - **`RoomCursorState`:** `{ "room": string, "oldest_seq": uint64, "latest_seq": uint64, "next_seq": uint64, "evicted": bool, "cursor_reset": bool, "has_more": bool, "peers": PeerPresence[] }`
+- **`ClientStatus`:** `{ "key_id"?: string, "key_source": "flag|env|runtime|none", "from"?: string, "from_source": "flag|env|key_id|none", "unlock_source": "fd|file|env|workstation_unlock_file|tty|none" }`
 
 ### Subcommand Envelopes
 
@@ -312,8 +350,8 @@ Reports authenticated daemon-wide operational metadata: readiness, version, `epo
 | `who` | `status`, `epoch_id`, `room`, `peers` |
 | `leave` | `status`, `epoch_id`, `room`, `from`, `removed` |
 | `clear` | `status`, `epoch_id`, `cleared_rooms`, `cleared_messages` |
-| `status` | `status`, `version`, `epoch_id`, `auth_required`, `auth_mode`, `endpoints`, `active_rooms`, `buffered_messages`, `buffered_bytes`, `active_waiters`, `active_peers`, `evictions_total`, `dedup_hits_total`, `uptime_ms`, `heap_alloc_bytes`, `registry_generation`, `registry_hash`, `registry_loaded_at` |
-| `init` / `install` | `status`, `config_dir`, `authorized_keys_file?`, `detected_harnesses`, `selected_harnesses`, `provisioned`, `service?` |
+| `status` | `status`, `version`, `epoch_id`, `auth_required`, `auth_mode`, `endpoints`, `active_rooms`, `buffered_messages`, `buffered_bytes`, `active_waiters`, `active_peers`, `evictions_total`, `dedup_hits_total`, `uptime_ms`, `heap_alloc_bytes`, `registry_generation`, `registry_hash`, `registry_loaded_at`, `client` (`ClientStatus`) |
+| `init` / `install` | `status` (`ok` \| `planned`), `dry_run?`, `config_dir`, `authorized_keys_file?`, `detected_harnesses`, `selected_harnesses`, `provisioned`, `preserved?`, `service?`, `plan?`, `warnings?`, `extensions?` |
 | `key gen` | `status`, `key_id`, `harness?`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked`, `key_file`, `authorized_keys_file` |
 | `key list` | `status`, `authorized_keys_file`, `keys` |
 | `key revoke` | `status`, `key_id`, `revoked`, `disk_updated`, `authorized_keys_file`, `reload_signaled`, `reload_pid?`, `wait_applied?`, `applied`, `expected_registry_hash`, `observed_registry_hash?`, `registry_generation?`, `registry_loaded_at?`, `error?` |

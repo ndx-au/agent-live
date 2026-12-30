@@ -1,8 +1,8 @@
 # Installing & Operating `agent-live` (`alchat`)
 
-`alchat` ships as a single static, pure-Go (`CGO_ENABLED=0`) binary containing the daemon (`alchat serve`), interactive harness-scanning installer (`alchat init` / `alchat install`), key manager (`alchat key`), and client CLI (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `leave`, `clear`, `status`).
+`alchat` ships as a single static, pure-Go (`CGO_ENABLED=0`) binary containing the daemon (`alchat serve`), guided & scripted host installer (`alchat init` / `alchat install`), key manager (`alchat key`), client CLI (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `leave`, `clear`, `status`), and the **embedded canonical five-skill bundle (`//go:embed`)** usable offline with zero repository checkout or network access.
 
-The daemon stores **zero chat messages, rooms, or presence records on disk**. Only configuration and cryptographic identity files live under `~/.config/alchat/` (or `--config-dir`), with public keys in `authorized_keys.json` (`0600`) and encrypted Ed25519 private keys in `keys/<key_id>.key.enc` (`0600`).
+The daemon stores **zero chat messages, rooms, or presence records on disk**. Only configuration and cryptographic identity files live under `~/.config/alchat/` (or `--config-dir`), with public keys in `authorized_keys.json` (`0600`), encrypted Ed25519 private keys in `keys/<key_id>.key.enc` (`0600`), and optional client-only workstation unlock enrollment in isolated `client.json` (`0600`, never accessed by `alchat serve`).
 
 ---
 
@@ -31,25 +31,91 @@ alchat version
 
 ---
 
-## 2. Quickstart: Initialize Harness Keys (`alchat init` / `alchat key`)
+## 2. Quickstart: Bootstrap Host, Harness Keys, Skills & Service (`alchat init` / `alchat key`)
 
 `alchat serve` enforces Ed25519 client authentication **by default** (`--auth=required`) and refuses to start if `authorized_keys.json` is missing, empty, world/group-readable, or has zero active keys.
 
-### Interactive Harness-Scanning Setup (`alchat init` / `alchat install`)
+### 2.1 Guided Interactive TTY Wizard (`alchat init` / `alchat install`)
+
+On an eligible interactive terminal (`stdin` and `stdout` both TTYs, without `--non-interactive`, `--json`, `--dry-run`, or explicit flags), `alchat init` runs a zero-dependency pure-stdlib wizard sharing the exact same planner as scripted runs (`FR-45`):
+
+- **Fresh host:** Walks through 4 concise decisions — (1) local-only vs. cross-host `ndx-ip` topology, (2) detected and custom harnesses to authorize, (3) strict unlock default vs. informed workstation convenience unlock (`FR-44`), and (4) optional OS service install & bounded activation — followed by a pre-apply `[y/N, or "edit"]` review screen covering room ACLs, embedded skills, and credential path, ending with readiness status and a secret-free equivalent `--non-interactive` command.
+- **Existing host rerun:** Presents a concise 1–2 response delta menu preserving existing healthy identities, room ACLs, and revocations while letting you add newly detected harnesses, reconcile embedded skills, or change unlock/service settings.
 
 ```bash
-# Scan the host for installed agent harnesses, pick which harnesses to authorize,
-# write encrypted Ed25519 keys to ~/.config/alchat/keys/<key_id>.key.enc (0600),
-# register public keys in ~/.config/alchat/authorized_keys.json (0600),
-# and optionally install the OS daemon service:
+# Guided interactive bootstrap (fresh host wizard or existing-host delta menu)
 alchat init
-
-# Scripted / non-interactive example (passphrase read via ALCHAT_PASSPHRASE_FILE
-# or ALCHAT_PASSPHRASE_FD / ALCHAT_PASSPHRASE — never passed on CLI argv):
-alchat init --harnesses claude-code,codex --non-interactive --install-service
 ```
 
-### Manual Key Generation (`alchat key`)
+### 2.2 Scripted & Repeatable Runs (`--non-interactive`, `--keep-existing`, `--dry-run`)
+
+Under `--non-interactive`, `--json`, `--dry-run`, or non-TTY I/O, `alchat init` **never prompts** and **never reads ordinary stdin** (`ALCHAT_PASSPHRASE_FD=0` is rejected fail-closed unattended; supply FD `>= 3`, a `0600` `ALCHAT_PASSPHRASE_FILE`, or `ALCHAT_PASSPHRASE`):
+
+```bash
+# Validate and inspect the exact install plan with zero file mutations and zero passphrase prompts
+alchat init --non-interactive --all-detected --keep-existing --dry-run --json
+
+# Additive scripted setup: preserve existing healthy keys/ACLs/revocations,
+# generate only missing harness keys, install embedded skills, and write + activate OS service
+alchat init \
+  --non-interactive \
+  --harnesses claude-code,codex \
+  --keep-existing \
+  --install-service \
+  --activate-service \
+  --json
+
+# Explicit zero-harness maintenance operations succeed without unnecessary passphrase prompts
+alchat init --non-interactive --skills-only --json
+alchat init --non-interactive --disable-workstation-unlock --json
+```
+
+- `--keep-existing` preserves existing healthy identities, `allowed_rooms` ACLs, and revocations while provisioning only missing harnesses (mutually exclusive with `--force`).
+- `--dry-run` emits a validated plan (`status: "planned"`, `dry_run: true`, `will_mutate`, `needs_passphrase`, planned keys/skills/service) without writing files or prompting for passphrases.
+
+### 2.3 Offline Embedded Five-Skill Bundle (`--skills-only`, `--no-skills`)
+
+Every static `alchat` binary embeds all five canonical `al-chat-*` skills (`al-chat-orchestrator`, `al-chat-liaison`, `al-chat-setup`, `al-chat-ops`, `al-chat-wargame`) via `//go:embed` (`FR-43`), requiring zero repository checkout or network access.
+
+By default, `alchat init` installs and reconciles the embedded bundle into every selected (or existing) harness's verified global skills directory, deduplicating shared destinations (`~/.agents/skills` for `codex` and `pi`; `$XDG_CONFIG_HOME/opencode/skills` for `opencode`) and reporting custom/unsupported harnesses honestly without failing healthy targets:
+
+- Maintains an owner-only `0600` `.alchat-skills-manifest.json` per destination recording `bundle_version` and managed relative file SHA-256 digests.
+- Idempotently upgrades unchanged managed files while preserving locally modified or conflicting unmanaged files with warnings.
+- Refuses unsafe symlinked or wrong-owner destinations fail-closed.
+- Warns **without auto-deleting** if a deprecated legacy `alchat/` skill directory exists on disk (legacy `alchat/` is never embedded or installed).
+- Use `--skills-only` to reconcile skills without regenerating keys, prompting for passphrases, altering `authorized_keys.json`, or mutating OS services; use `--no-skills` to skip skill installation (`--skills-only` and `--no-skills` conflict).
+
+See [deploy/skills/README.md](../deploy/skills/README.md) for the full destination table and manual project-local copy instructions.
+
+### 2.4 Strict Unlock Default vs. Informed Workstation Unlock (`--workstation-unlock-file`, `--disable-workstation-unlock`)
+
+Strict `FR-33` unlock remains the **default** (`ALCHAT_PASSPHRASE_FD` > `ALCHAT_PASSPHRASE_FILE` > `ALCHAT_PASSPHRASE` > TTY). For zero-copy-paste single-user workstation ergonomics (`FR-44`, `OPS-06`), operators can explicitly opt in to workstation convenience unlock:
+
+```bash
+# Enroll a managed 0600 workstation unlock credential in isolated <config-dir>/client.json
+alchat init \
+  --non-interactive \
+  --all-detected \
+  --keep-existing \
+  --workstation-unlock-file "$HOME/.config/alchat/workstation.pass" \
+  --install-service \
+  --activate-service
+
+# Disable workstation unlock anytime (removes client.json reference; preserves keys and credential file)
+alchat init --non-interactive --disable-workstation-unlock
+```
+
+- **Isolated `0600` `<config-dir>/client.json` (`C2` boundary):** Enrollment is written exclusively to an owner-only `0600` regular non-symlink `<config-dir>/client.json` (validated via FD checks, independent of arbitrary `--config` / `ALCHAT_CONFIG`) and is **never opened, read, or `stat`'d by `alchat serve`**.
+- **Honest `SEC-07` same-UID custody:** Workstation unlock protects against unauthenticated socket clients lacking credential access, but does **not** guarantee credential confidentiality against arbitrary other processes executing under the **same OS user UID** with equivalent filesystem access (Linux `yama.ptrace_scope=1` restricts debugger/memory attachment, not same-UID reads of a `0600` file). Authentication (`--auth=required`) remains mandatory under both postures. See [Security Model](security.md) and [ADR 0002](decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md).
+
+### 2.5 Bounded Service Installation & Activation (`--install-service`, `--activate-service`)
+
+- `--install-service` renders and writes the OS service unit (`systemd`, macOS `launchd`, or OpenBSD `rc.d`), optionally customized via `--service-scope <user|system>` and `--service-dir <dir>`.
+- `--activate-service` (requires `--install-service`) performs bounded non-interactive enable/start for supported scopes:
+  - **Never invokes implicit `sudo` or `doas`:** unprivileged system-scope activation fails cleanly with exact manual next steps rather than escalating.
+  - **Never blindly restarts an already-running daemon:** if an `alchat` daemon is already active, `--activate-service` preserves live in-memory rooms and reports accurate readiness and manual reload/restart commands.
+
+### 2.6 Manual Key Generation (`alchat key`)
 
 ```bash
 # Create an encrypted Ed25519 keypair and register its public key
@@ -59,7 +125,7 @@ alchat key gen --name worker-a --harness custom --rooms '*'
 alchat key list --human
 ```
 
-> **Security invariant:** The daemon reads **only** `authorized_keys.json` and never opens `keys/*.key.enc`. On dedicated system service installs (`/etc/alchat`), copy only `authorized_keys.json` (`0600`, owned by the daemon user inside a `0700` directory) and keep encrypted private keys under each authorized user's `~/.config/alchat/keys/`.
+> **Security invariant (`C2`):** The daemon reads **only** `authorized_keys.json` (and daemon config) and never opens `keys/*.key.enc`, `<config-dir>/client.json`, or workstation credential files. On dedicated system service installs (`/etc/alchat`), copy only `authorized_keys.json` (`0600`, owned by the daemon user inside a `0700` directory) and keep encrypted private keys under each authorized user's `~/.config/alchat/keys/`.
 
 ---
 
@@ -322,6 +388,9 @@ Configuration precedence (`OPS-02`): **CLI flags > `ALCHAT_*` environment variab
 | `socket activation failed` (`LISTEN_FDS` error) | `LISTEN_FDS > 1`, malformed `LISTEN_PID`/`LISTEN_FDS`, or FD `3` is not a listening `AF_UNIX` `SOCK_STREAM` socket | Verify the `.socket` unit exposes a single `ListenStream=` Unix path and check `journalctl -u alchat`. |
 | `invalid grpc_listen ...: non-loopback address rejected` (or `http_listen`) | `--grpc-listen` / `--http-listen` (or `ALCHAT_GRPC_LISTEN`, `ALCHAT_HTTP_LISTEN`, `grpc_listen`, `http_listen`) names a wildcard (`0.0.0.0`, `[::]`), an empty host (`:18788`), a non-loopback IP or a hostname other than `localhost` | Use an explicit loopback address such as `127.0.0.1:18788` or `[::1]:18788`. The daemon exits `1` before it binds any socket. |
 | `bind loopback ... listener failed` | The loopback port is already in use | Choose a free port. The daemon closes and unlinks every socket it already bound, then exits `1`. |
+| `ambiguous runtime harness identity: multiple harnesses detected (...)` | Simultaneous runtime markers from two or more harnesses (e.g., nested harness session) | Explicitly pass `--key <own-harness>` (or `ALCHAT_KEY=<own-harness>`) matching your own harness; never probe or borrow another harness's key. |
+| `runtime harness identity ... is not provisioned` | Current harness has no keyfile or `authorized_keys.json` entry in `<config-dir>` | Run `alchat init --non-interactive --harnesses <id> --keep-existing` or `alchat key gen --name <id>`, or pass an explicit `--key`. |
+| `client.json` / `workstation_unlock_file` permission or symlink error | Managed `<config-dir>/client.json` or enrolled credential file is group/world-accessible, wrong-owner, or a symlink | Fix permissions (`chmod 0700 ~/.config/alchat` and `chmod 0600` on regular non-symlink files) or remove enrollment via `alchat init --non-interactive --disable-workstation-unlock`. |
 
 ---
 

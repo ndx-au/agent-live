@@ -83,6 +83,53 @@ class TestDocsFlagsAndLinks(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0, "expected known-bad flag to fail")
             self.assertIn("--definitely-not-a-flag", proc.stderr)
 
+    def test_known_bad_control_llm_txt_fake_flag_fails(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            good_llm = Path(scratch) / "good-llm.txt"
+            good_llm.write_text(
+                "# Scratch Orientation\n\nRun `alchat status --json` or:\n\n```bash\nalchat say --room general --from bot \"hi\"\n```\n",
+                encoding="utf-8",
+            )
+            good_proc = subprocess.run(
+                ["bash", str(CHECK_SCRIPT), str(self.alchat_bin), str(good_llm)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                good_proc.returncode,
+                0,
+                f"expected valid scratch llm.txt to pass:\nstdout:\n{good_proc.stdout}\nstderr:\n{good_proc.stderr}",
+            )
+
+            bad_llm = Path(scratch) / "llm.txt"
+            bad_llm.write_text(
+                "# Scratch Orientation\n\n```bash\nalchat say --room general --from bot --definitely-not-a-flag \"hi\"\n```\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["bash", str(CHECK_SCRIPT), str(self.alchat_bin), str(bad_llm)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, "expected known-bad flag in llm.txt to fail")
+            self.assertIn("--definitely-not-a-flag", proc.stderr)
+
+            bad_inline_llm = Path(scratch) / "inline-llm.txt"
+            bad_inline_llm.write_text(
+                "# Scratch Orientation\n\nPass `--definitely-not-a-flag` to break things.\n",
+                encoding="utf-8",
+            )
+            inline_proc = subprocess.run(
+                ["bash", str(CHECK_SCRIPT), str(self.alchat_bin), str(bad_inline_llm)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(inline_proc.returncode, 0, "expected inline known-bad flag in llm.txt to fail")
+            self.assertIn("--definitely-not-a-flag", inline_proc.stderr)
+
     def test_known_bad_control_wrong_subcommand_flag_fails(self):
         with tempfile.TemporaryDirectory() as scratch:
             bad_doc = Path(scratch) / "wrong-subcmd.md"
@@ -138,21 +185,71 @@ class TestDocsFlagsAndLinks(unittest.TestCase):
     def test_relative_markdown_links_resolve(self):
         link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
         missing = []
+        files_to_check = [ROOT / "README.md", ROOT / "llm.txt"]
         for base in (ROOT / "docs", ROOT / "deploy" / "skills"):
-            for md in sorted(base.rglob("*.md")):
-                text = md.read_text(encoding="utf-8")
-                # Strip fenced code blocks before checking links
-                text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
-                for target in link_re.findall(text):
-                    if target.startswith(("http://", "https://", "mailto:", "#")):
-                        continue
-                    rel_path = target.split("#", 1)[0]
-                    if not rel_path:
-                        continue
-                    resolved = (md.parent / rel_path).resolve()
-                    if not resolved.exists():
-                        missing.append(f"{md.relative_to(ROOT)} -> {target}")
+            files_to_check.extend(sorted(base.rglob("*.md")))
+        for md in files_to_check:
+            text = md.read_text(encoding="utf-8")
+            # Strip fenced code blocks before checking links
+            text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+            for target in link_re.findall(text):
+                if target.startswith(("http://", "https://", "mailto:", "#")):
+                    continue
+                rel_path = target.split("#", 1)[0]
+                if not rel_path:
+                    continue
+                resolved = (md.parent / rel_path).resolve()
+                if not resolved.exists():
+                    missing.append(f"{md.relative_to(ROOT)} -> {target}")
         self.assertEqual(missing, [], f"broken markdown links: {missing}")
+
+    def test_root_readme_and_llm_txt_default_scan_and_sec06_hygiene(self):
+        readme = ROOT / "README.md"
+        llm_txt = ROOT / "llm.txt"
+        self.assertTrue(readme.is_file(), "root README.md must exist")
+        self.assertTrue(llm_txt.is_file(), "root llm.txt must exist")
+
+        readme_head = "\n".join(readme.read_text(encoding="utf-8").splitlines()[:6])
+        self.assertIn("llm.txt", readme_head, "README.md must keep prominent top AI-agent banner pointing to llm.txt")
+
+        script_text = CHECK_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('"$REPO_ROOT/README.md"', script_text)
+        self.assertIn('"$REPO_ROOT/llm.txt"', script_text)
+
+        hygiene_re = re.compile(
+            "|".join(
+                [
+                    r"\." + "l" + r"an\b",
+                    "t" + r"s\.n" + r"et\b",
+                    r"100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9]+\.[0-9]+",
+                    "-----BEGIN " + r"[A-Z ]*" + "PRIVATE KEY-----",
+                    "/" + "home/",
+                    "/" + "mnt/build",
+                    "agents@" + r"ndx\.video",
+                ]
+            )
+        )
+        # Sanity check that the composed SEC-06 pattern still catches private leaks.
+        for sample in (
+            "host." + "l" + "an",
+            "node.tail.t" + "s.n" + "et",
+            "100.6" + "4.0.1",
+            "-----BEGIN " + "OPENSSH " + "PRIVATE KEY-----",
+            "/" + "home/user",
+            "/" + "mnt/build/job",
+            "agents@" + "ndx.video",
+        ):
+            self.assertIsNotNone(hygiene_re.search(sample), f"SEC-06 regex missed sample {sample!r}")
+        violations = []
+        scan_files = [readme, llm_txt]
+        for base in (ROOT / "docs", ROOT / "deploy" / "skills"):
+            scan_files.extend(sorted(base.rglob("*.md")))
+        for doc in scan_files:
+            for lineno, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), start=1):
+                m = hygiene_re.search(line)
+                if m:
+                    violations.append(f"{doc.relative_to(ROOT)}:{lineno}: matched {m.group(0)!r}")
+        self.assertEqual(violations, [], f"SEC-06 public-repo hygiene violations: {violations}")
 
     @staticmethod
     def _check_parent_routing_legacy_redirect(text: str) -> list[str]:
@@ -276,6 +373,25 @@ This legacy single-file skill has been split into four focused, portable skills 
             "alchat say --peer",
         ):
             self.assertIn(cmd, verify_section, f"Section 5 Verify Setup missing `{cmd}`")
+
+        # P09 bootstrap coverage & offline self-containment in al-chat-setup.
+        for token in (
+            "--keep-existing",
+            "--dry-run",
+            "--skills-only",
+            "--no-skills",
+            "--workstation-unlock-file",
+            "--disable-workstation-unlock",
+            "--activate-service",
+            ".alchat-skills-manifest.json",
+            "client.json",
+            "workstation_unlock_file",
+            "unlock_source",
+            "key_source",
+            "from_source",
+        ):
+            self.assertIn(token, setup_text, f"al-chat-setup missing P09 guidance token {token}")
+        self.assertNotIn("../../../docs/", setup_text)
 
     @staticmethod
     def _check_no_to_flag_on_wait_watch_prose(text: str) -> list[str]:
