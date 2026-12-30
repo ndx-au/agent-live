@@ -19,10 +19,6 @@ import (
 
 type principalCtxKey struct{}
 
-// wildcardRoomProbe matches only a wildcard room ACL (e.g. "*") and fails on
-// scoped globs like "proj-*", "general", "?", or "[a-z]*".
-var wildcardRoomProbe = []string{"*", "00", "aa", "zz", "_"}
-
 func withPrincipal(ctx context.Context, p auth.Principal) context.Context {
 	return context.WithValue(ctx, principalCtxKey{}, p)
 }
@@ -75,29 +71,30 @@ func extractIncomingHeaders(ctx context.Context) (auth.RequestHeaders, error) {
 	}, nil
 }
 
-// extractTargetRooms extracts all room scopes from a ChatService request for
-// allowed_rooms ACL enforcement. Clear(all=true) requires wildcard room access.
-func extractTargetRooms(req any) []string {
+// extractRoomScope extracts all room scopes from a ChatService request for
+// allowed_rooms ACL enforcement. Clear(all=true) requires explicit wildcard
+// room capability ("*") enforced via auth.VerifyInput.RequireAllRooms.
+func extractRoomScope(req any) (rooms []string, requireAllRooms bool) {
 	switch r := req.(type) {
 	case *agentlivev1.PostRequest:
 		if r.GetRoom() != "" {
-			return []string{r.GetRoom()}
+			return []string{r.GetRoom()}, false
 		}
 	case *agentlivev1.ReadRequest:
 		if r.GetRoom() != "" {
-			return []string{r.GetRoom()}
+			return []string{r.GetRoom()}, false
 		}
 	case *agentlivev1.TailRequest:
 		if r.GetRoom() != "" {
-			return []string{r.GetRoom()}
+			return []string{r.GetRoom()}, false
 		}
 	case *agentlivev1.WhoRequest:
 		if r.GetRoom() != "" {
-			return []string{r.GetRoom()}
+			return []string{r.GetRoom()}, false
 		}
 	case *agentlivev1.LeaveRequest:
 		if r.GetRoom() != "" {
-			return []string{r.GetRoom()}
+			return []string{r.GetRoom()}, false
 		}
 	case *agentlivev1.WaitRequest:
 		rooms := make([]string, 0, len(r.GetRooms()))
@@ -106,7 +103,7 @@ func extractTargetRooms(req any) []string {
 				rooms = append(rooms, rc.GetRoom())
 			}
 		}
-		return rooms
+		return rooms, false
 	case *agentlivev1.WatchRequest:
 		rooms := make([]string, 0, len(r.GetRooms()))
 		for _, rc := range r.GetRooms() {
@@ -114,16 +111,16 @@ func extractTargetRooms(req any) []string {
 				rooms = append(rooms, rc.GetRoom())
 			}
 		}
-		return rooms
+		return rooms, false
 	case *agentlivev1.ClearRequest:
 		if r.GetAll() {
-			return wildcardRoomProbe
+			return nil, true
 		}
 		if r.GetRoom() != "" {
-			return []string{r.GetRoom()}
+			return []string{r.GetRoom()}, false
 		}
 	}
-	return nil
+	return nil, false
 }
 
 func safeRoomAttr(req any) string {
@@ -202,12 +199,14 @@ func (s *Server) verifyProtoRequest(ctx context.Context, fullMethod string, req 
 	if err != nil {
 		return auth.Principal{}, fmt.Errorf("%w: canonical proto serialization failed", auth.ErrUnauthenticated)
 	}
+	rooms, requireAllRooms := extractRoomScope(req)
 	return s.verifier.VerifyRequest(auth.VerifyInput{
-		Headers: hdrs,
-		Method:  AuthMethodGRPC,
-		Target:  fullMethod,
-		Body:    body,
-		Rooms:   extractTargetRooms(req),
+		Headers:         hdrs,
+		Method:          AuthMethodGRPC,
+		Target:          fullMethod,
+		Body:            body,
+		Rooms:           rooms,
+		RequireAllRooms: requireAllRooms,
 	})
 }
 
@@ -220,15 +219,15 @@ func (s *Server) unaryAuthAndLogInterceptor(
 	start := time.Now()
 	cred, hasCred := uds.PeerCredFromContext(ctx)
 
-	if isHealthMethod(info.FullMethod) {
-		return handler(ctx, req)
-	}
 	if !hasCred {
 		s.logger.Warn("rpc rejected: missing kernel peer credentials",
 			"method", info.FullMethod,
 			"grpc_code", codes.Unauthenticated.String(),
 		)
 		return nil, status.Error(codes.Unauthenticated, "missing kernel peer credentials")
+	}
+	if isHealthMethod(info.FullMethod) {
+		return handler(ctx, req)
 	}
 
 	var keyID string
@@ -282,15 +281,15 @@ func (s *Server) streamAuthAndLogInterceptor(
 	ctx := ss.Context()
 	cred, hasCred := uds.PeerCredFromContext(ctx)
 
-	if isHealthMethod(info.FullMethod) {
-		return handler(srv, ss)
-	}
 	if !hasCred {
 		s.logger.Warn("stream rejected: missing kernel peer credentials",
 			"method", info.FullMethod,
 			"grpc_code", codes.Unauthenticated.String(),
 		)
 		return status.Error(codes.Unauthenticated, "missing kernel peer credentials")
+	}
+	if isHealthMethod(info.FullMethod) {
+		return handler(srv, ss)
 	}
 
 	if !s.cfg.InsecureNoAuth {
@@ -351,14 +350,14 @@ func (s *Server) streamAuthAndLogInterceptor(
 
 type authServerStream struct {
 	grpc.ServerStream
-	server       *Server
-	fullMethod   string
-	uid          uint32
-	ctx          context.Context
-	start        time.Time
-	initialDone  bool
-	keyID        string
-	rooms        string
+	server      *Server
+	fullMethod  string
+	uid         uint32
+	ctx         context.Context
+	start       time.Time
+	initialDone bool
+	keyID       string
+	rooms       string
 }
 
 func (a *authServerStream) Context() context.Context {

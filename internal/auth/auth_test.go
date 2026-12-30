@@ -911,3 +911,71 @@ func TestClockSkewInt64OverflowAndExtremeTimestamps(t *testing.T) {
 		t.Errorf("negative ts=-1 near epoch got %v, want ErrClockSkew", err)
 	}
 }
+
+func TestAllowsAllRoomsExplicitWildcardOnly(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		keyID   string
+		rooms   []string
+		wantAll bool
+	}{
+		{keyID: "wild-only", rooms: []string{"*"}, wantAll: true},
+		{keyID: "wild-mixed", rooms: []string{"proj-*", "*"}, wantAll: true},
+		{keyID: "charclass", rooms: []string{"[0az_*]*"}, wantAll: false},
+		{keyID: "multiglob", rooms: []string{"0*", "a*", "z*", "_*", `\*`}, wantAll: false},
+		{keyID: "prefix", rooms: []string{"proj-*"}, wantAll: false},
+		{keyID: "question", rooms: []string{"?"}, wantAll: false},
+		{keyID: "double-star", rooms: []string{"**"}, wantAll: false},
+	}
+
+	reg := auth.NewRegistry()
+	kps := make(map[string]*auth.KeyPair, len(cases))
+	for _, tc := range cases {
+		kp, err := auth.GenerateKeyPair(tc.keyID, now)
+		if err != nil {
+			t.Fatalf("GenerateKeyPair(%q): %v", tc.keyID, err)
+		}
+		kps[tc.keyID] = kp
+		entry, err := reg.Add(tc.keyID, "test", kp.PublicKey, tc.rooms, now)
+		if err != nil {
+			t.Fatalf("reg.Add(%q): %v", tc.keyID, err)
+		}
+		if got := entry.AllowsAllRooms(); got != tc.wantAll {
+			t.Fatalf("AuthorizedKey(%q, %v).AllowsAllRooms() = %v, want %v", tc.keyID, tc.rooms, got, tc.wantAll)
+		}
+	}
+
+	verifier, err := auth.NewVerifier(reg, auth.VerifierConfig{
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	for _, tc := range cases {
+		hdr, err := auth.SignRequest(kps[tc.keyID], "GRPC", "/agentlive.v1.ChatService/Clear", []byte("all"), now)
+		if err != nil {
+			t.Fatalf("SignRequest(%q): %v", tc.keyID, err)
+		}
+		p, err := verifier.VerifyRequest(auth.VerifyInput{
+			Headers:         hdr,
+			Method:          "GRPC",
+			Target:          "/agentlive.v1.ChatService/Clear",
+			Body:            []byte("all"),
+			RequireAllRooms: true,
+		})
+		if tc.wantAll {
+			if err != nil {
+				t.Fatalf("%s (%v): expected RequireAllRooms to succeed, got %v", tc.keyID, tc.rooms, err)
+			}
+			if !p.AllowsAllRooms {
+				t.Fatalf("%s: expected Principal.AllowsAllRooms=true", tc.keyID)
+			}
+		} else {
+			if !errors.Is(err, auth.ErrPermissionDenied) {
+				t.Fatalf("%s (%v): expected ErrPermissionDenied for RequireAllRooms, got %v", tc.keyID, tc.rooms, err)
+			}
+		}
+	}
+}

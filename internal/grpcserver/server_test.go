@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -1071,5 +1072,201 @@ func TestZeroSecretAndBodyLogAudit(t *testing.T) {
 		if strings.Contains(logs, forbidden) {
 			t.Fatalf("SEC-05 VIOLATION: forbidden sentinel %q leaked into slog output:\n%s", forbidden, logs)
 		}
+	}
+}
+
+func TestClearAllRequiresExplicitWildcardNotProbeBypass(t *testing.T) {
+	admin := makeKeyPair(t, "admin")
+	charClass := makeKeyPair(t, "scoped-charclass")
+	multiGlob := makeKeyPair(t, "scoped-multiglob")
+
+	reg := auth.NewRegistry()
+	if _, err := reg.Add("admin", "claude-code", admin.PublicKey, []string{"*"}, time.Now().UTC()); err != nil {
+		t.Fatalf("add admin: %v", err)
+	}
+	// F01 regression patterns that previously bypassed the 5-string probe heuristic.
+	if _, err := reg.Add("scoped-charclass", "codex", charClass.PublicKey, []string{"[0az_*]*"}, time.Now().UTC()); err != nil {
+		t.Fatalf("add scoped-charclass: %v", err)
+	}
+	if _, err := reg.Add("scoped-multiglob", "pi", multiGlob.PublicKey, []string{"0*", "a*", "z*", "_*", `\*`}, time.Now().UTC()); err != nil {
+		t.Fatalf("add scoped-multiglob: %v", err)
+	}
+
+	th := startTestServer(t, reg, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ccAdmin, err := DialUnix(th.sockPath, admin)
+	if err != nil {
+		t.Fatalf("DialUnix admin: %v", err)
+	}
+	defer ccAdmin.Close()
+	ccCharClass, err := DialUnix(th.sockPath, charClass)
+	if err != nil {
+		t.Fatalf("DialUnix scoped-charclass: %v", err)
+	}
+	defer ccCharClass.Close()
+	ccMultiGlob, err := DialUnix(th.sockPath, multiGlob)
+	if err != nil {
+		t.Fatalf("DialUnix scoped-multiglob: %v", err)
+	}
+	defer ccMultiGlob.Close()
+
+	cAdmin := agentlivev1.NewChatServiceClient(ccAdmin)
+	cCharClass := agentlivev1.NewChatServiceClient(ccCharClass)
+	cMultiGlob := agentlivev1.NewChatServiceClient(ccMultiGlob)
+
+	if _, err := cAdmin.Post(ctx, &agentlivev1.PostRequest{
+		Room: "secret-room",
+		From: "admin-agent",
+		Text: "protected room content",
+	}); err != nil {
+		t.Fatalf("admin Post secret-room: %v", err)
+	}
+
+	// Both restricted keys must fail Read("secret-room") AND Clear(all=true) with PermissionDenied.
+	for _, tc := range []struct {
+		name   string
+		client agentlivev1.ChatServiceClient
+	}{
+		{name: "charclass_[0az_*]*", client: cCharClass},
+		{name: "multiglob_probe_match", client: cMultiGlob},
+	} {
+		if _, err := tc.client.Read(ctx, &agentlivev1.ReadRequest{Room: "secret-room"}); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("%s Read(secret-room): expected PermissionDenied, got %v", tc.name, err)
+		}
+		if _, err := tc.client.Clear(ctx, &agentlivev1.ClearRequest{All: true}); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("%s Clear(all=true): expected PermissionDenied, got %v", tc.name, err)
+		}
+	}
+
+	// Confirm secret-room remained completely intact after blocked Clear(all=true) attempts.
+	rr, err := cAdmin.Read(ctx, &agentlivev1.ReadRequest{Room: "secret-room", Since: 0})
+	if err != nil {
+		t.Fatalf("admin Read secret-room: %v", err)
+	}
+	if len(rr.GetMessages()) != 1 || rr.GetMessages()[0].GetText() != "protected room content" {
+		t.Fatalf("secret-room was unexpectedly altered: %+v", rr.GetMessages())
+	}
+
+	// Explicit wildcard key ("*") succeeds on Clear(all=true).
+	cl, err := cAdmin.Clear(ctx, &agentlivev1.ClearRequest{All: true})
+	if err != nil {
+		t.Fatalf("admin Clear(all=true): %v", err)
+	}
+	if cl.GetClearedRooms() != 1 || cl.GetClearedMessages() != 1 {
+		t.Fatalf("admin Clear(all=true) got rooms=%d msgs=%d, want 1/1", cl.GetClearedRooms(), cl.GetClearedMessages())
+	}
+}
+
+type fakeHealthStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (f *fakeHealthStream) Context() context.Context {
+	return f.ctx
+}
+
+func TestHealthInterceptorRequiresPeerCred(t *testing.T) {
+	alice := makeKeyPair(t, "alice")
+	reg := auth.NewRegistry()
+	if _, err := reg.Add("alice", "claude-code", alice.PublicKey, []string{"*"}, time.Now().UTC()); err != nil {
+		t.Fatalf("add alice: %v", err)
+	}
+	verifier, err := auth.NewVerifier(reg, auth.VerifierConfig{})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+	h, err := hub.New(hub.DefaultConfig())
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer h.Shutdown()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	srvAuth, err := New(Config{Hub: h, Verifier: verifier, Logger: logger})
+	if err != nil {
+		t.Fatalf("New auth server: %v", err)
+	}
+	srvInsec, err := New(Config{Hub: h, InsecureNoAuth: true, Logger: logger})
+	if err != nil {
+		t.Fatalf("New insecure server: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		srv  *Server
+	}{
+		{name: "auth_required", srv: srvAuth},
+		{name: "insecure_no_auth", srv: srvInsec},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Unary Health.Check without PeerCred in context MUST fail closed with Unauthenticated.
+			unaryCalled := false
+			_, err := tc.srv.unaryAuthAndLogInterceptor(
+				context.Background(),
+				&grpc_health_v1.HealthCheckRequest{},
+				&grpc.UnaryServerInfo{FullMethod: "/grpc.health.v1.Health/Check"},
+				func(ctx context.Context, req any) (any, error) {
+					unaryCalled = true
+					return &grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}, nil
+				},
+			)
+			if status.Code(err) != codes.Unauthenticated {
+				t.Fatalf("Health.Check without PeerCred: expected Unauthenticated, got %v", err)
+			}
+			if unaryCalled {
+				t.Fatal("Health.Check handler invoked despite missing PeerCred")
+			}
+
+			// Stream Health.Watch without PeerCred in context MUST fail closed with Unauthenticated.
+			streamCalled := false
+			err = tc.srv.streamAuthAndLogInterceptor(
+				nil,
+				&fakeHealthStream{ctx: context.Background()},
+				&grpc.StreamServerInfo{FullMethod: "/grpc.health.v1.Health/Watch"},
+				func(srv any, stream grpc.ServerStream) error {
+					streamCalled = true
+					return nil
+				},
+			)
+			if status.Code(err) != codes.Unauthenticated {
+				t.Fatalf("Health.Watch without PeerCred: expected Unauthenticated, got %v", err)
+			}
+			if streamCalled {
+				t.Fatal("Health.Watch handler invoked despite missing PeerCred")
+			}
+
+			// With PeerCred present in context, Health.Check and Health.Watch succeed without Ed25519 metadata (FR-21).
+			credCtx := peer.NewContext(context.Background(), &peer.Peer{
+				AuthInfo: uds.AuthInfo{Cred: uds.PeerCred{UID: uint32(os.Geteuid()), GID: uint32(os.Getegid())}},
+			})
+			unaryCalled = false
+			if _, err := tc.srv.unaryAuthAndLogInterceptor(
+				credCtx,
+				&grpc_health_v1.HealthCheckRequest{},
+				&grpc.UnaryServerInfo{FullMethod: "/grpc.health.v1.Health/Check"},
+				func(ctx context.Context, req any) (any, error) {
+					unaryCalled = true
+					return &grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}, nil
+				},
+			); err != nil || !unaryCalled {
+				t.Fatalf("Health.Check with PeerCred failed: err=%v called=%v", err, unaryCalled)
+			}
+
+			streamCalled = false
+			if err := tc.srv.streamAuthAndLogInterceptor(
+				nil,
+				&fakeHealthStream{ctx: credCtx},
+				&grpc.StreamServerInfo{FullMethod: "/grpc.health.v1.Health/Watch"},
+				func(srv any, stream grpc.ServerStream) error {
+					streamCalled = true
+					return nil
+				},
+			); err != nil || !streamCalled {
+				t.Fatalf("Health.Watch with PeerCred failed: err=%v called=%v", err, streamCalled)
+			}
+		})
 	}
 }

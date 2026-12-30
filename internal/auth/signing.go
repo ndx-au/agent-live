@@ -143,18 +143,20 @@ func SignRequestWithNonce(kp *KeyPair, method, target string, body []byte, now t
 
 // Principal identifies a verified Ed25519 client key.
 type Principal struct {
-	KeyID       string
-	Harness     string
-	Fingerprint string
+	KeyID          string
+	Harness        string
+	Fingerprint    string
+	AllowsAllRooms bool
 }
 
 // VerifyInput specifies a request to verify.
 type VerifyInput struct {
-	Headers RequestHeaders
-	Method  string
-	Target  string
-	Body    []byte
-	Rooms   []string // every target room that must be allowed by allowed_rooms ACL
+	Headers         RequestHeaders
+	Method          string
+	Target          string
+	Body            []byte
+	Rooms           []string // every target room that must be allowed by allowed_rooms ACL
+	RequireAllRooms bool     // when true, key must hold explicit wildcard room access ("*")
 }
 
 // VerifierStats captures concurrency-safe verification counters for observability.
@@ -420,7 +422,7 @@ func (v *Verifier) VerifyRequest(in VerifyInput) (Principal, error) {
 	v.nonceMu.Unlock()
 
 	// Room ACL authorization check.
-	if !vk.meta.PermitsRooms(in.Rooms) {
+	if (in.RequireAllRooms && !vk.meta.AllowsAllRooms()) || !vk.meta.PermitsRooms(in.Rooms) {
 		v.failureTotal.Add(1)
 		v.roomDenied.Add(1)
 		return Principal{}, fmt.Errorf("%w: key %q not authorized for requested room(s)", ErrPermissionDenied, hdr.KeyID)
@@ -428,9 +430,10 @@ func (v *Verifier) VerifyRequest(in VerifyInput) (Principal, error) {
 
 	v.successTotal.Add(1)
 	return Principal{
-		KeyID:       vk.meta.KeyID,
-		Harness:     vk.meta.Harness,
-		Fingerprint: vk.meta.Fingerprint,
+		KeyID:          vk.meta.KeyID,
+		Harness:        vk.meta.Harness,
+		Fingerprint:    vk.meta.Fingerprint,
+		AllowsAllRooms: vk.meta.AllowsAllRooms(),
 	}, nil
 }
 

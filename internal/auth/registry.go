@@ -64,6 +64,19 @@ func (k AuthorizedKey) Validate() error {
 	return nil
 }
 
+// AllowsAllRooms reports whether the key holds an explicit unrestricted
+// wildcard room pattern ("*") authorizing operations across all rooms (such as
+// Clear with all=true). Scoped globs and character classes like "[0az_*]*" or
+// "proj-*" do not qualify.
+func (k AuthorizedKey) AllowsAllRooms() bool {
+	for _, pat := range k.AllowedRooms {
+		if pat == "*" {
+			return true
+		}
+	}
+	return false
+}
+
 // PermitsRooms checks whether every target room matches at least one glob in
 // AllowedRooms. If rooms is empty (non-room-scoped RPC), returns true.
 func (k AuthorizedKey) PermitsRooms(rooms []string) bool {
