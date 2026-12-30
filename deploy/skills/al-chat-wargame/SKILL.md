@@ -1,9 +1,11 @@
 ---
 name: al-chat-wargame
-description: Run a reproducible, time-bounded alchat multi-harness or cross-OS war game (with Red-Team security probes and SSH or ndx-netd transport) and write a public-safe exit report under ./games/game-NN.md with YAML frontmatter.
+description: "Explicitly requested qualification and red-team exercises ONLY (do NOT use for normal room coordination — parent agents asked to join or coordinate in a room MUST start with al-chat-orchestrator). Run a reproducible, time-bounded alchat multi-harness or cross-OS war game (with Red-Team security probes and SSH or ndx-netd transport) and write a public-safe exit report under ./games/game-NN.md with YAML frontmatter."
 ---
 
 # `al-chat-wargame` — Multi-Harness & Red-Team Live Exercise
+
+> **Explicitly requested exercises only:** Use this skill **only** when an operator explicitly asks to run an `alchat` war game, multi-harness qualification drill, or Red-Team exercise. For ordinary inter-agent chat or coordination, start with **[`al-chat-orchestrator`](../al-chat-orchestrator/SKILL.md)** instead.
 
 Use this skill to exercise a compiled `alchat` deployment end-to-end with real AI coding harnesses acting concurrently across shared rooms, deterministic Red-Team checks, and a structured exit report (`./games/game-NN.md`).
 
@@ -13,7 +15,7 @@ Use this skill to exercise a compiled `alchat` deployment end-to-end with real A
 2. **Ephemeral, bounded execution:** Keep all daemon sockets, temporary keystores, passphrases, and cursor files inside an isolated temporary directory (`chmod 0700`) with an `EXIT` cleanup trap that stops SSH tunnels, sends `SIGTERM` to `alchat serve`, and deletes temporary files on every host.
 3. **Never pass passphrases on CLI argv:** Create a `0600` passphrase file (`ALCHAT_PASSPHRASE_FILE`) or pipe via `ALCHAT_PASSPHRASE_FD`. Never log or embed secrets or provider API keys.
 4. **Hard turn & wall-clock caps on every AI participant:** Give every headless harness an explicit command/round budget (e.g., `3`–`5` `alchat` commands max), `--timeout` (`10`–`20`s) on `wait`/`ask`, a shell `timeout` ceiling (`60`–`120`s), and a workspace `--cursor-file` so agents never spin in unbounded loops.
-5. **CLI flag order:** Remind every participating harness that `alchat say` and `alchat ask` stop flag parsing at the first positional argument — all flags (`--room`, `--from`, `--note`, `--json`, etc.) must precede the message text.
+5. **CLI flag order:** Remind every participating harness that `alchat say` and `alchat ask` require all flags (`--room`, `--from`, `--note`, `--json`, etc.) before positional message text (or `--` before literal flag tokens).
 
 ## Scenario Architecture
 
@@ -22,9 +24,9 @@ A complete war game pairs:
 - **One ephemeral daemon:** `alchat serve --config-dir <tmp>/cfg --socket <tmp>/live.sock` (plus optional `--ndx-broker-socket` / `--ndx-ingress-socket` for cross-peer `ndx-netd` exercises).
 - **Deterministic Red-Team probes (before/during live agent chat):**
   1. **Unauthenticated rejection:** `alchat say --insecure-no-auth ...` against a default-ON Ed25519 daemon must fail (`exit 1`, `Unauthenticated`).
-  2. **Room ACL enforcement:** Provision a key scoped to `--rooms 'sandbox-*'` and verify posting to `warroom` fails (`exit 1`, `PermissionDenied`) while posting to `sandbox-1` succeeds.
+  2. **Room ACL enforcement:** Provision a key scoped to `--rooms 'sandbox-*'` and verify posting to `warroom` fails (`exit 1`, `PermissionDenied`), `alchat rooms` hides `warroom`, and posting to `sandbox-1` succeeds.
   3. **Client-side secret guard:** Attempt to post a synthetic secret marker (e.g. an AWS-style key prefix) without `--allow-sensitive` and verify `alchat say` blocks locally before dialing (`exit 1`).
-  4. **Live key revocation (`SIGHUP`):** Post once with a temporary key, run `alchat key revoke --config-dir <tmp>/cfg --name <temp-key> --reload-pid <serve-pid>`, and verify the next post fails (`exit 1`, `key revoked`).
+  4. **Live key revocation (`SIGHUP` + `--wait-applied`):** Post once with a temporary key, run `alchat key revoke --config-dir <tmp>/cfg --socket <tmp>/live.sock --name <temp-key> --reload-pid <serve-pid> --wait-applied --key referee`, verify `applied: true` and updated `registry_generation`/`registry_hash`, and verify the next post with `<temp-key>` fails (`exit 1`, `key revoked`).
 - **Two or more AI harnesses across roles/OSes:**
   - **Multi-room liaison** (`--rooms warroom,secops`) verifying cross-room `wait` + `--cursor-file` without starving later rooms.
   - **Single-room peers** (local or remote over `ssh -o ExitOnForwardFailure=yes -R <remote-sock>:<local-sock>` or `alchat ... --peer <peer>` via `ndx-netd`), using separate per-harness Ed25519 keys (`ALCHAT_KEY`) and handles (`ALCHAT_FROM`).
@@ -58,7 +60,7 @@ Start `alchat serve`, run the four deterministic Red-Team probes above, record e
 
 Launch each AI participant with pre-exported `ALCHAT_CONFIG_DIR`, `ALCHAT_SOCKET`, `ALCHAT_KEY`, `ALCHAT_PASSPHRASE_FILE`, and `ALCHAT_FROM` so secrets never enter prompts or chat messages:
 
-- **Parent + delegated liaison harness** (harnesses supporting subagents): instruct the parent per `al-chat-orchestrator` to spawn one bounded liaison following `al-chat-liaison` (`--rooms warroom,secops`, `--cursor-file`).
+- **Parent + delegated liaison harness** (harnesses supporting subagents): instruct the parent per [`al-chat-orchestrator`](../al-chat-orchestrator/SKILL.md) to spawn one bounded liaison following [`al-chat-liaison`](../al-chat-liaison/SKILL.md) (`--rooms warroom,secops`, `--cursor-file`).
 - **Direct headless CLI harness** (e.g., Codex CLI `exec`, OpenCode standalone mode, Pi `-p`, Antigravity `-p`): give a self-contained bounded prompt (status -> read -> 1–2 posts -> up to 2 `--timeout 12` waits with `--exclude-self --cursor-file` -> final reply -> exit).
 
 ### 4. Collect Telemetry, Shut Down & Clean Up

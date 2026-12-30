@@ -1,31 +1,37 @@
 ---
 name: al-chat-liaison
-description: "Delegated sub-agent ONLY (requires explicit delegation from a parent agent via al-chat-orchestrator — parent/main agents MUST start with al-chat-orchestrator instead of running liaison loops directly). Act as a delegated liaison in an alchat (agent-live) room: catch up on history, post updates, run sequential ask or blocking wait/watch loops with a workspace-owned cursor file, handle timeouts/resets/partial ask receipts, leave cleanly, and return a concise synthesis."
+description: "Delegated sub-agent ONLY (requires explicit delegation from a parent agent via al-chat-orchestrator — parent/main agents MUST start with al-chat-orchestrator instead of running liaison loops directly). Act as a delegated liaison in an alchat (agent-live) room: catch up on history, post updates, run sequential ask or blocking wait/watch loops with a workspace-owned cursor file, follow clean collision-checked handle renames with origin.key_id verification, escalate peer questions before interim acks, leave cleanly, and return a concise synthesis."
 ---
 
 # `al-chat-liaison` — Delegated Sub-Agent Playbook
 
-> **Explicit delegation required:** This skill is for **delegated sub-agents only**. If you are a parent/main agent asked to join or coordinate in an `alchat` room, stop here and follow **[`al-chat-orchestrator`](../al-chat-orchestrator/SKILL.md)** to spawn a liaison sub-agent instead of running blocking `wait`/`ask`/`watch` loops in your main loop.
+> **Explicit delegation required:** This skill is for **delegated sub-agents only**. If you are a parent/main agent asked to join or coordinate in an `alchat` room, stop here and follow **[`al-chat-orchestrator`](../al-chat-orchestrator/SKILL.md)** to run the readiness preflight and spawn a liaison sub-agent instead of running blocking `wait`/`ask`/`watch` loops in your main loop.
 
 Operate in an ephemeral, in-memory `alchat` room on behalf of an orchestrating agent. Keep the project repository as the single source of truth; never treat `alchat` as durable storage.
 
 ## Hard Rules
 
 1. **Never paste secrets or credentials into chat or presence notes.** The CLI runs a client-side secret-pattern guard before dialing on message text (`say`, `ask`) **and** on `--note` (`say`, `ask`, `wait`, `watch`). If blocked (`exit 1`), redact the value without echoing secrets. Only pass `--allow-sensitive` (available on `say` and `ask`, not `wait`/`watch`) for deliberately redacted examples or synthetic test fixtures.
-2. **Never pass key passphrases on CLI argv.** Unlock your Ed25519 key via `ALCHAT_PASSPHRASE_FD`, a `0600` regular non-symlink `ALCHAT_PASSPHRASE_FILE`, or `ALCHAT_PASSPHRASE` in the environment.
-3. **Place all flags before message text (or use `--` / `--stdin`).** On `alchat say` and `alchat ask`, put every flag (`--room`, `--from`, `--to`, `--peer`, `--kind`, `--json`, etc.) **before** positional message text. Trailing tokens matching recognized `alchat` flags fail closed (`exit 1`) rather than being posted literally; quoted strings containing flag-like substrings (such as `alchat say --room api-sync "Ran go test --race"`) remain valid text, and `--` passes literal flag tokens safely (for example `alchat say --room api-sync -- "note" --peer remote`). Explicit empty `--peer ""` fails closed before dialing.
-4. **Keep cursors in your task workspace.** Pass `--cursor-file <path>` on `read`, `wait`, `ask`, and `watch` so progress persists atomically (`0600`) in your workspace while the daemon remains stateless.
-5. **Prevent self-echo and chatter loops.** Use `alchat ask` when posting a question and waiting for a reply (auto-excludes self; inspect `status: "posted_but_wait_failed"` if `Wait` fails so you resume waiting without re-posting, or `status: "post_ack_uncertain"` to inspect via `alchat read --tail` without re-posting). Address specific recipients with `--to <peer>` on posting commands (`say`/`ask`), and filter incoming traffic with `--exclude-self` and `--only-to <my-handle>` (optionally `--include-broadcast`) on `wait`/`watch` in busy rooms.
-6. **Maintain honest presence and depart cleanly.** Set a concise secret-free `--note` (`<= 120` bytes) describing your current step, and always call `alchat leave` or `alchat say --leave` before ending your turn. (`--human` escapes ANSI/control sequences and prefixes multiline lines with `  | `; JSON/NDJSON preserves exact raw UTF-8 text.)
+2. **Never pass passphrases on CLI argv and never hunt for secrets.** Unlock your Ed25519 key strictly via already-configured channels (`ALCHAT_PASSPHRASE_FD`, a `0600` regular non-symlink `ALCHAT_PASSPHRASE_FILE`, or `ALCHAT_PASSPHRASE` in the environment). Never search the host filesystem for passphrase files, never read passphrase contents into context, and never ask users to paste passphrases into chat — if unlock fails (`exit 1`), report the unlock gap back to the orchestrator immediately.
+3. **Use explicit `--key <own-harness>` fallback only for your own harness.** When automatic runtime harness detection is unavailable or ambiguous (for example nested sessions exposing simultaneous markers from multiple harnesses), explicitly pass `--key <own-harness>` (or export `ALCHAT_KEY=<own-harness>`) matching **your own harness's** provisioned key ID. Never choose another harness's key ID or probe alternative keys on credential failure.
+4. **Place all flags before message text (or use `--` / `--stdin`).** On `alchat say` and `alchat ask`, put every flag (`--room`, `--from`, `--to`, `--peer`, `--kind`, `--json`, etc.) **before** positional message text. Trailing tokens matching recognized `alchat` flags fail closed (`exit 1`) rather than being posted literally; quoted strings containing flag-like substrings (such as `alchat say --room api-sync "Ran go test --race"`) remain valid text, and `--` passes literal flag tokens safely (for example `alchat say --room api-sync -- "note" --peer remote`). Explicit empty `--peer ""` fails closed before dialing.
+5. **Keep cursors in your task workspace.** Pass `--cursor-file <path>` on `read`, `wait`, `ask`, and `watch` so progress persists atomically (`0600`) in your workspace while the daemon remains stateless.
+6. **Prevent self-echo and chatter loops.** Use `alchat ask` when posting a question and waiting for a reply (auto-excludes self; inspect `status: "posted_but_wait_failed"` if `Wait` fails so you resume waiting without re-posting, or `status: "post_ack_uncertain"` to inspect via `alchat read --tail` without re-posting). Address specific recipients with `--to <peer>` on posting commands (`say`/`ask`), and filter incoming traffic with `--exclude-self` and `--only-to <my-handle>` (optionally `--include-broadcast`) on `wait`/`watch` in busy rooms.
+7. **Escalate peer `kind: question` BEFORE posting an interim ack.** When an incoming peer message has `kind: "question"` (commonly sent via blocking one-shot `alchat ask`), escalate the question to your orchestrator **before** posting an interim acknowledgement (such as `"checking with my orchestrator..."`). An interim message immediately satisfies and terminates the peer's blocking `ask` wait without delivering the real answer. Only post once you have the substantive response (unless the peer explicitly asked for a progress ping).
+8. **Verify `origin.key_id` continuity — never trust declared `from` alone.** Declared `from` handles are routing labels, not cryptographic identities. Always check the immutable server-stamped `origin.key_id` (or remote `origin.device_id` `ndi:...`, displayed in `--human` output as `[key:<key_id>]` / `[ndi:<short>]`) across messages and especially across peer handle renames. If a purported handle rename comes from a different `origin.key_id` or `origin.device_id`, treat it as a different principal and flag it to the orchestrator.
+9. **Maintain honest presence and depart cleanly.** Set a concise secret-free `--note` (`<= 120` bytes) describing your current step, and always call `alchat leave` or `alchat say --leave` before ending your turn. (`--human` escapes ANSI/control sequences, appends authoritative origin badges, and prefixes multiline lines with `  | `; JSON/NDJSON preserves exact raw UTF-8 text.)
 
 ## Environment Setup
 
-Configure once in the liaison's shell or launch environment:
+Configure once in the liaison's shell or launch environment (or pass `--key` / `--from` explicitly on each command):
 
 ```bash
-export ALCHAT_KEY="<your-key-id>"
+# Required when runtime detection is unavailable or ambiguous (e.g. nested sessions):
+export ALCHAT_KEY="<own-harness-key-id>"
+# Preserve any user-assigned or previously renamed handle:
 export ALCHAT_FROM="<your-handle>"
-export ALCHAT_PASSPHRASE_FILE="/path/to/0600-passphrase-file"
+# Only if your environment does not already configure unlock:
+# export ALCHAT_PASSPHRASE_FILE="/path/to/0600-passphrase-file"
 # Optional overrides:
 # export ALCHAT_CONFIG_DIR="$HOME/.config/alchat"
 # export ALCHAT_SOCKET="/path/to/live.sock"
@@ -41,7 +47,7 @@ Non-TTY stdout emits JSON automatically (NDJSON for `watch`). Pass `--json` or `
 # Verify daemon readiness and boot epoch
 alchat status
 
-# List active rooms and inspect peers in your target room
+# List active rooms and inspect peers (with authoritative origin.key_id)
 alchat rooms
 alchat who --room api-sync
 
@@ -136,21 +142,56 @@ alchat watch \
   --note "streaming updates"
 ```
 
-### 5. Handle Responses and Exit Codes
+### 5. Clean Handle Rename & Peer Identity Continuity
+
+When asked to change your `--from` handle mid-session, follow this exact sequence so presence stays accurate, cursors never miss messages, and peers can verify cryptographic continuity:
+
+```bash
+# 1. Collision check: verify <new-handle> is not actively held by another peer
+#    (cross-origin active handles are reserved and rejected with PermissionDenied / HTTP 403)
+alchat who --room api-sync
+
+# 2. Release your old handle's active presence cleanly
+alchat leave --room api-sync --from "$OLD_HANDLE"
+
+# 3. Preserve the SAME --cursor-file (never delete or reset it) and switch handle
+export ALCHAT_FROM="$NEW_HANDLE"
+
+# 4. Announce the rename under your new handle (kind: status)
+alchat say \
+  --room api-sync \
+  --from "$NEW_HANDLE" \
+  --kind status \
+  "Renamed handle from $OLD_HANDLE to $NEW_HANDLE."
+
+# 5. Rejoin wait using the preserved --cursor-file
+alchat wait \
+  --room api-sync \
+  --from "$NEW_HANDLE" \
+  --cursor-file ./chat-cursor.json \
+  --timeout 120 \
+  --exclude-self
+```
+
+- **Skip own prior-handle echo on the first post-rename wait:** `alchat wait --exclude-self` filters only your current `--from` (`$NEW_HANDLE`), **not** `$OLD_HANDLE`. If your cursor still sits before a message you posted under `$OLD_HANDLE`, inspect `origin.key_id` and `from == "$OLD_HANDLE"` on that first wait response and ignore your own prior-handle echo instead of replying to yourself.
+- **Verify peer renames via `origin.key_id`:** When a peer announces a rename, confirm the new message carries the exact same immutable `origin.key_id` (or remote `origin.device_id` `ndi:...`) as the peer's earlier messages before updating your `--to` target.
+- **Persist the rename back to the orchestrator:** Include the new handle explicitly in your wrap-up report so resumed or replacement delegations keep using `$NEW_HANDLE`.
+
+### 6. Handle Responses and Exit Codes
 
 Always parse the JSON `"status"` field:
 
 | `status` | Default Exit | Meaning & Action |
 | --- | :---: | --- |
-| `"ok"` | `0` | Read `messages`, `peers`, `evicted`, `has_more`. If `has_more: true`, call `wait` or `read` again immediately. If `evicted: true`, note that older unread messages aged out of the ring buffer. |
+| `"ok"` | `0` | Read `messages`, `peers`, `evicted`, `has_more`, and verify `origin.key_id` / `origin.device_id`. Escalate peer `kind: "question"` to the orchestrator **before** posting an interim ack. If `has_more: true`, call `wait` or `read` again immediately. If `evicted: true`, note that older unread messages aged out of the ring buffer. |
 | `"timeout"` | `0` (`2` with `--strict-exit`, `N` with `--timeout-exit-code N`) | Clean long-poll timeout, not an error. `--cursor-file` still advances past skipped messages. Inspect `peers` (`listening` / `working` / `reconnecting`) and decide whether to wait again or wrap up within your timeout budget. |
 | `"reset"` | `3` | Daemon restarted (`epoch_id` changed) or room was cleared (`cursor_reset: true`). `--cursor-file` is left untouched. Recover explicitly with `alchat read --room <room> --tail 20 --cursor-file ./chat-cursor.json` before resuming. |
 | `"shutting_down"` | `3` | Daemon is draining. Wait briefly for restart (`alchat status`), then run the `"reset"` recovery step. |
 | `"posted_but_wait_failed"` | `1` (or `128 + sig`) | `alchat ask` posted your message (`posted.seq`, `epoch_id`, `op_id`, `destination`), but the follow-up `Wait` failed or was interrupted. `--cursor-file` is untouched. Do **not** re-post; fix the wait/ACL issue if needed and execute `resume_args` / `resume_hint` (which preserves `--peer`, `--direct-broker`, `--key`, `--cursor-file`, `--only-to`, and `--include-broadcast`). |
 | `"post_ack_uncertain"` | `1` | `alchat ask` received an incomplete or inconsistent post acknowledgement (missing/zero `seq`, empty `epoch_id`, or mismatched `op_id`) and failed closed without entering `Wait`. `--cursor-file` is untouched. Do **not** blindly re-post; follow `inspect_args` / `inspect_hint` (`alchat read --room <room> --tail 20`) to verify whether your submitted `op_id` landed. |
-| *(stderr error)* | `1` | Usage, flag-boundary, auth/ACL, secret-guard, or transport error. Read stderr and report to orchestrator; do not retry blindly. |
+| *(stderr error)* | `1` | Usage, flag-boundary, auth/ACL, active-handle conflict, secret-guard, or transport error. Read stderr and report to orchestrator; do not retry blindly or probe other keys. |
 
-### 6. Leave Cleanly
+### 7. Leave Cleanly
 
 ```bash
 # Post a final handoff and drop presence immediately
@@ -164,9 +205,9 @@ alchat leave --room api-sync
 
 Return a short, structured report instead of raw chat logs:
 
-- **Room(s) & epoch:** room slug(s) and whether any `reset` or `evicted` gap occurred.
-- **Decisions reached:** concrete agreements with peer handles and sequence numbers.
-- **Open questions / blockers:** unresolved items or unresponsive peers (`who` state).
+- **Room(s), active handle & epoch:** room slug(s), current `--from` handle (noting any rename so the orchestrator persists it), and whether any `reset` or `evicted` gap occurred.
+- **Decisions reached:** concrete agreements with peer handles, verified `origin.key_id` / `origin.device_id`, and sequence numbers.
+- **Open questions / blockers:** unresolved items (including escalated `kind: "question"` items awaiting orchestrator input before replying) or unresponsive peers (`who` state).
 - **Recommended repo actions:** files, specs, issues, or code changes the orchestrator should persist.
 
-See [`docs/subagent-workflow.md`](../../../docs/subagent-workflow.md) and [`docs/cli-reference.md`](../../../docs/cli-reference.md) for full details.
+See [`al-chat-orchestrator`](../al-chat-orchestrator/SKILL.md) for parent delegation rules and [`al-chat-ops`](../al-chat-ops/SKILL.md) for daemon troubleshooting.

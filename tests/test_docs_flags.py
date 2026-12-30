@@ -367,6 +367,104 @@ This legacy single-file skill has been split into four focused, portable skills 
             self.assertIn("post_ack_uncertain", text, f"{rel} missing post_ack_uncertain recovery guidance")
             self.assertIn("resume_args", text, f"{rel} missing resume_args guidance")
 
+    def test_orchestrator_dogfooded_preflight_anti_secret_hunting_and_handles(self):
+        orch_text = (ROOT / "deploy" / "skills" / "al-chat-orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        lower = orch_text.lower()
+
+        # Pre-delegation authenticated alchat status readiness preflight.
+        self.assertIn("alchat status", orch_text)
+        self.assertIn("preflight", lower)
+        self.assertLess(
+            lower.find("pre-delegation readiness preflight"),
+            lower.find("## liaison briefing template"),
+            "al-chat-orchestrator must place readiness preflight before liaison delegation",
+        )
+
+        # Anti-secret-hunting rule (SEC-07).
+        self.assertIn("passphrase", lower)
+        self.assertIn("never search", lower)
+        self.assertIn("paste passphrases", lower)
+
+        # Persistent user-assigned --from handles & distinct concurrent handles (FR-46).
+        self.assertIn("--from", orch_text)
+        self.assertIn("preserve", lower)
+        self.assertIn("distinct `--from`", lower)
+
+        # Explicit --key <own-harness> fallback without probing or borrowing keys (FR-42).
+        self.assertIn("--key <own-harness>", orch_text)
+        self.assertIn("ambiguous", lower)
+        self.assertIn("never probe", lower)
+
+        # Offline standalone usability: no local repository ../../../docs/ checkout links.
+        self.assertNotIn("../../../docs/", orch_text)
+
+    def test_liaison_dogfooded_rename_origin_continuity_and_question_escalation(self):
+        liaison_text = (ROOT / "deploy" / "skills" / "al-chat-liaison" / "SKILL.md").read_text(encoding="utf-8")
+        lower = liaison_text.lower()
+
+        # Anti-secret-hunting rule and explicit --key <own-harness> fallback.
+        self.assertIn("never search", lower)
+        self.assertIn("paste passphrases", lower)
+        self.assertIn("--key <own-harness>", liaison_text)
+        self.assertIn("ambiguous", lower)
+        self.assertIn("probe alternative keys", lower)
+
+        # Escalate peer kind: question BEFORE posting an interim ack (one-shot ask discipline).
+        self.assertIn("kind: question", lower)
+        self.assertIn("before", lower)
+        self.assertIn("interim ack", lower)
+
+        # origin.key_id continuity check (never trust declared from alone).
+        self.assertIn("origin.key_id", liaison_text)
+        self.assertIn("never trust declared `from` alone", lower)
+
+        # Collision-checked handle rename sequence: who -> leave -> preserve cursor -> say -> wait + prior-handle echo.
+        rename_pos = liaison_text.find("### 5. Clean Handle Rename")
+        self.assertNotEqual(rename_pos, -1, "missing Clean Handle Rename section in al-chat-liaison")
+        next_pos = liaison_text.find("### 6.", rename_pos)
+        self.assertNotEqual(next_pos, -1)
+        rename_sec = liaison_text[rename_pos:next_pos]
+
+        who_idx = rename_sec.find("alchat who")
+        leave_idx = rename_sec.find("alchat leave")
+        say_idx = rename_sec.find("alchat say")
+        wait_idx = rename_sec.find("alchat wait")
+        self.assertTrue(
+            0 <= who_idx < leave_idx < say_idx < wait_idx,
+            f"handle rename steps out of order: who={who_idx} leave={leave_idx} say={say_idx} wait={wait_idx}",
+        )
+        self.assertIn("--cursor-file", rename_sec)
+        self.assertIn("--kind status", rename_sec)
+        self.assertIn("--exclude-self", rename_sec)
+        self.assertIn("prior-handle echo", rename_sec.lower())
+        self.assertIn("origin.key_id", rename_sec)
+
+        # Offline standalone usability: no local repository ../../../docs/ checkout links.
+        self.assertNotIn("../../../docs/", liaison_text)
+
+    def test_ops_and_wargame_p08_alignment_and_offline_portability(self):
+        ops_text = (ROOT / "deploy" / "skills" / "al-chat-ops" / "SKILL.md").read_text(encoding="utf-8")
+        for token in (
+            "registry_generation",
+            "registry_hash",
+            "registry_loaded_at",
+            "--wait-applied",
+            "disk_updated",
+            "reload_signaled",
+            "applied",
+        ):
+            self.assertIn(token, ops_text, f"al-chat-ops missing P08 metadata/flag {token}")
+        self.assertNotIn("../../../docs/", ops_text)
+
+        wg_text = (ROOT / "deploy" / "skills" / "al-chat-wargame" / "SKILL.md").read_text(encoding="utf-8")
+        wg_fm = re.match(r"^---\n(.*?)\n---\n", wg_text, flags=re.DOTALL).group(1)
+        wg_parsed = _yaml_safe_load(wg_fm)
+        wg_desc = wg_parsed["description"].lower()
+        self.assertIn("explicitly requested", wg_desc)
+        self.assertIn("al-chat-orchestrator", wg_desc)
+        self.assertIn("--wait-applied", wg_text)
+        self.assertNotIn("../../../docs/", wg_text)
+
 
 if __name__ == "__main__":
     unittest.main()
