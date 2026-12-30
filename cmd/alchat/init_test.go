@@ -2,12 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"syscall"
@@ -96,16 +100,21 @@ func TestInitAndInstallRealBinaryEndToEndWithServe(t *testing.T) {
 	}
 	_ = os.Chmod(passFile, 0o600)
 
-	// 1. Real-binary interactive `alchat init`: select ONLY [1] claude-code and [4] pi + custom "custom-liaison".
-	// Unselected detected harnesses (codex, antigravity, opencode) MUST NOT be authorized!
-	cmd := exec.Command(bin, "init", "--config-dir", cfgDir)
+	// 1. Real-binary scripted `alchat init`: authorize ONLY claude-code, pi, and
+	// custom "custom-liaison". Unselected detected harnesses (codex, antigravity,
+	// opencode) MUST NOT be authorized! (Interactive mock-TTY subset selection is
+	// verified separately in TestInitMockTTYInteractiveSelection.)
+	cmd := exec.Command(bin, "init",
+		"--non-interactive",
+		"--harnesses", "claude-code,pi,custom-liaison",
+		"--config-dir", cfgDir,
+	)
 	cmd.Env = makeIsolatedEnv(fakeHome, fakeBin, "ALCHAT_PASSPHRASE_FILE="+passFile)
-	cmd.Stdin = strings.NewReader("1,4\ncustom-liaison\n")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("alchat init interactive failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+		t.Fatalf("alchat init scripted subset failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	}
 
 	// Non-TTY stdout must be pure valid JSON (interactive prompts routed to stderr).
@@ -441,10 +450,9 @@ func TestInitRealBinaryKnownBadControls(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		stdoutIsTTY := true
 
+		// Step 1: pure interactive mock TTY selection + no-echo TTY passphrase.
 		code := runInit("init", []string{
 			"--config-dir", cfgDir,
-			"--install-service",
-			"--service-dir", svcDir,
 		}, cli.IO{
 			Stdin:  strings.NewReader("2,4\n\n"),
 			Stdout: &stdout,
@@ -464,6 +472,34 @@ func TestInitRealBinaryKnownBadControls(t *testing.T) {
 		})
 		if code != 0 {
 			t.Fatalf("interactive mock TTY runInit exited %d\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+		}
+
+		// Step 2: explicit zero-harness --install-service maintenance requires ZERO prompts or passphrases.
+		var svcStdout, svcStderr bytes.Buffer
+		svcCode := runInit("init", []string{
+			"--config-dir", cfgDir,
+			"--install-service",
+			"--service-dir", svcDir,
+		}, cli.IO{
+			Stdin:  failOnRead{t: t},
+			Stdout: &svcStdout,
+			Stderr: &svcStderr,
+			LookupEnv: func(k string) (string, bool) {
+				if k == "PATH" {
+					return fakeBin, true
+				}
+				return "", false
+			},
+			HomeDir:    func() (string, error) { return fakeHome, nil },
+			IsStdinTTY: func() bool { return true },
+			StdoutTTY:  &stdoutIsTTY,
+			PromptTTY: func(string) ([]byte, error) {
+				t.Fatalf("zero-harness --install-service must not invoke PromptTTY")
+				return nil, nil
+			},
+		})
+		if svcCode != 0 {
+			t.Fatalf("zero-harness --install-service exited %d\nstdout:\n%s\nstderr:\n%s", svcCode, svcStdout.String(), svcStderr.String())
 		}
 
 		regRaw, _ := os.ReadFile(auth.RegistryPath(cfgDir))
@@ -499,6 +535,8 @@ func TestInitRealBinaryKnownBadControls(t *testing.T) {
 				"--harnesses",
 				"--all-detected",
 				"--non-interactive",
+				"--keep-existing",
+				"--dry-run",
 				"--config-dir",
 				"--rooms",
 				"--force",
@@ -749,6 +787,468 @@ func TestInitAllDetectedZeroHarnessesFailClosedRealBinary(t *testing.T) {
 			if tc.svc != "" {
 				if entries, readErr := os.ReadDir(tc.svc); readErr == nil && len(entries) > 0 {
 					t.Fatalf("%s: must not write service unit files in %s, found %v", tc.name, tc.svc, entries)
+				}
+			}
+		})
+	}
+}
+
+type failOnRead struct {
+	t *testing.T
+}
+
+func (r failOnRead) Read([]byte) (int, error) {
+	r.t.Helper()
+	r.t.Fatalf("Control 6e violation: Stdin.Read() was invoked when interactive prompting is disallowed")
+	return 0, errors.New("unexpected stdin read")
+}
+
+func hashDirTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := make(map[string]string)
+	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			return relErr
+		}
+		lfi, lstatErr := os.Lstat(p)
+		if lstatErr != nil {
+			return lstatErr
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			target, _ := os.Readlink(p)
+			out[rel] = "symlink:" + target
+			return nil
+		}
+		if lfi.IsDir() {
+			out[rel] = "dir:" + lfi.Mode().Perm().String()
+			return nil
+		}
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			return readErr
+		}
+		sum := sha256.Sum256(raw)
+		out[rel] = lfi.Mode().Perm().String() + ":" + hex.EncodeToString(sum[:])
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("hashDirTree(%s): %v", root, err)
+	}
+	return out
+}
+
+func TestInitMockTTYInteractiveSelection(t *testing.T) {
+	dir := shortTestDir(t)
+	fakeHome := filepath.Join(dir, "home")
+	fakeBin := filepath.Join(dir, "bin")
+	cfgDir := filepath.Join(dir, "cfg")
+
+	writeSyntheticExec(t, fakeBin, "claude")
+	writeSyntheticExec(t, fakeBin, "codex")
+	writeSyntheticExec(t, fakeBin, "agy")
+	for _, rel := range []string{".claude", ".agents", filepath.Join(".config", "opencode")} {
+		if err := os.MkdirAll(filepath.Join(fakeHome, rel), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+	}
+
+	passFile := filepath.Join(dir, "pass.txt")
+	if err := os.WriteFile(passFile, []byte("SYNTH_MOCK_TTY_SELECT_PASS_1122\n"), 0o600); err != nil {
+		t.Fatalf("write passFile: %v", err)
+	}
+	_ = os.Chmod(passFile, 0o600)
+
+	stdoutIsTTY := true
+	var stdout, stderr bytes.Buffer
+	code := runInit("init", []string{"--config-dir", cfgDir}, cli.IO{
+		Stdin:  strings.NewReader("1,4\ncustom-liaison\n"),
+		Stdout: &stdout,
+		Stderr: &stderr,
+		LookupEnv: func(k string) (string, bool) {
+			switch k {
+			case "PATH":
+				return fakeBin, true
+			case auth.EnvPassphraseFile:
+				return passFile, true
+			default:
+				return "", false
+			}
+		},
+		HomeDir:    func() (string, error) { return fakeHome, nil },
+		IsStdinTTY: func() bool { return true },
+		StdoutTTY:  &stdoutIsTTY,
+	})
+	if code != 0 {
+		t.Fatalf("mock TTY runInit exited %d\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+
+	reg, err := auth.LoadRegistry(cfgDir)
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	if len(reg.List()) != 3 {
+		t.Fatalf("expected 3 keys, got %+v", reg.List())
+	}
+	for _, want := range []string{"claude-code", "pi", "custom-liaison"} {
+		if _, ok := reg.Get(want); !ok {
+			t.Fatalf("missing selected key %q", want)
+		}
+	}
+	for _, excluded := range []string{"codex", "antigravity", "opencode"} {
+		if _, ok := reg.Get(excluded); ok {
+			t.Fatalf("unselected harness %q must not be authorized", excluded)
+		}
+	}
+}
+
+func TestInitRealBinaryDryRunKeepExistingAndMaintenance(t *testing.T) {
+	bin := buildAlchatBinary(t)
+	dir := shortTestDir(t)
+
+	fakeHome := filepath.Join(dir, "home")
+	fakeBin := filepath.Join(dir, "bin")
+	cfgDir := filepath.Join(dir, "cfg")
+	svcDir := filepath.Join(dir, "svc")
+	writeSyntheticExec(t, fakeBin, "claude")
+	writeSyntheticExec(t, fakeBin, "codex")
+	writeSyntheticExec(t, fakeBin, "pi")
+
+	passFile := filepath.Join(dir, "pass.txt")
+	if err := os.WriteFile(passFile, []byte("SYNTH_P09_E2E_PASS_554433\n"), 0o600); err != nil {
+		t.Fatalf("write passFile: %v", err)
+	}
+	_ = os.Chmod(passFile, 0o600)
+
+	// 1. --dry-run (JSON and --human) on an absent directory with NO passphrase env
+	// succeeds, reports a validated plan, and creates ZERO files or directories.
+	for _, sub := range []string{"init", "install"} {
+		cmd := exec.Command(bin, sub,
+			"--dry-run",
+			"--all-detected",
+			"--config-dir", cfgDir,
+			"--install-service",
+			"--service-scope", "user",
+			"--service-dir", svcDir,
+			"--json",
+		)
+		cmd.Env = makeIsolatedEnv(fakeHome, fakeBin)
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("alchat %s --dry-run --json failed: %v\nstdout:\n%s\nstderr:\n%s", sub, err, outBuf.String(), errBuf.String())
+		}
+		var dryRes installer.InstallResult
+		if err := json.Unmarshal(outBuf.Bytes(), &dryRes); err != nil {
+			t.Fatalf("alchat %s --dry-run JSON invalid: %v\n%s", sub, err, outBuf.String())
+		}
+		if dryRes.Status != "planned" || !dryRes.DryRun || dryRes.Plan == nil {
+			t.Fatalf("alchat %s --dry-run unexpected result: %+v", sub, dryRes)
+		}
+		if len(dryRes.Plan.Keys) != 3 || !dryRes.Plan.NeedsPassphrase || !dryRes.Plan.WillMutate {
+			t.Fatalf("alchat %s --dry-run unexpected plan: %+v", sub, dryRes.Plan)
+		}
+		if dryRes.Plan.Service == nil || dryRes.Plan.Service.Action != installer.ServiceActionWrite {
+			t.Fatalf("alchat %s --dry-run missing service plan: %+v", sub, dryRes.Plan.Service)
+		}
+		if _, statErr := os.Lstat(cfgDir); !os.IsNotExist(statErr) {
+			t.Fatalf("alchat %s --dry-run created configDir %s", sub, cfgDir)
+		}
+		if _, statErr := os.Lstat(svcDir); !os.IsNotExist(statErr) {
+			t.Fatalf("alchat %s --dry-run created svcDir %s", sub, svcDir)
+		}
+	}
+
+	humanDry := exec.Command(bin, "init", "--dry-run", "--harnesses", "claude-code", "--config-dir", cfgDir, "--human")
+	humanDry.Env = makeIsolatedEnv(fakeHome, fakeBin)
+	humanOut, err := humanDry.CombinedOutput()
+	if err != nil {
+		t.Fatalf("alchat init --dry-run --human failed: %v\n%s", err, string(humanOut))
+	}
+	if !strings.Contains(string(humanOut), "Dry-run plan") || !strings.Contains(string(humanOut), "claude-code: create") {
+		t.Fatalf("unexpected --dry-run --human output:\n%s", string(humanOut))
+	}
+	if _, statErr := os.Lstat(cfgDir); !os.IsNotExist(statErr) {
+		t.Fatalf("--dry-run --human created configDir %s", cfgDir)
+	}
+
+	// 2. Reject --keep-existing combined with --force fail-closed.
+	conflictCmd := exec.Command(bin, "init", "--non-interactive", "--keep-existing", "--force", "--harnesses", "claude-code", "--config-dir", cfgDir)
+	conflictCmd.Env = makeIsolatedEnv(fakeHome, fakeBin, "ALCHAT_PASSPHRASE_FILE="+passFile)
+	if out, err := conflictCmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected --keep-existing --force to fail closed, got success:\n%s", string(out))
+	}
+
+	// 3. Provision claude-code (with custom ACL) and codex, then revoke codex.
+	seed1 := exec.Command(bin, "init", "--non-interactive", "--harnesses", "claude-code", "--rooms", "proj-*,team-a", "--config-dir", cfgDir)
+	seed1.Env = makeIsolatedEnv(fakeHome, fakeBin, "ALCHAT_PASSPHRASE_FILE="+passFile)
+	if out, err := seed1.CombinedOutput(); err != nil {
+		t.Fatalf("seed claude-code: %v\n%s", err, string(out))
+	}
+	seed2 := exec.Command(bin, "init", "--non-interactive", "--harnesses", "codex", "--rooms", "sec-*", "--config-dir", cfgDir)
+	seed2.Env = makeIsolatedEnv(fakeHome, fakeBin, "ALCHAT_PASSPHRASE_FILE="+passFile)
+	if out, err := seed2.CombinedOutput(); err != nil {
+		t.Fatalf("seed codex: %v\n%s", err, string(out))
+	}
+	revokeCmd := exec.Command(bin, "key", "revoke", "--name", "codex", "--config-dir", cfgDir)
+	revokeCmd.Env = makeIsolatedEnv(fakeHome, fakeBin)
+	if out, err := revokeCmd.CombinedOutput(); err != nil {
+		t.Fatalf("alchat key revoke codex: %v\n%s", err, string(out))
+	}
+
+	origClaudeKey, _ := os.ReadFile(filepath.Join(cfgDir, "keys", "claude-code.key.enc"))
+	origCodexKey, _ := os.ReadFile(filepath.Join(cfgDir, "keys", "codex.key.enc"))
+	origReg, err := auth.LoadRegistry(cfgDir)
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	origClaudeEntry, _ := origReg.Get("claude-code")
+	origCodexEntry, _ := origReg.Get("codex")
+	beforeHash := hashDirTree(t, cfgDir)
+
+	// 4. --dry-run on existing keystore leaves every file hash byte-identical.
+	dryExisting := exec.Command(bin, "init", "--dry-run", "--keep-existing", "--all-detected", "--config-dir", cfgDir, "--json")
+	dryExisting.Env = makeIsolatedEnv(fakeHome, fakeBin)
+	if out, err := dryExisting.CombinedOutput(); err != nil {
+		t.Fatalf("--dry-run --keep-existing on existing store failed: %v\n%s", err, string(out))
+	}
+	if !reflect.DeepEqual(beforeHash, hashDirTree(t, cfgDir)) {
+		t.Fatalf("--dry-run mutated existing keystore")
+	}
+
+	// 5. All-healthy --keep-existing no-op succeeds with ZERO passphrase env & ZERO mutations.
+	noopCmd := exec.Command(bin, "init", "--non-interactive", "--keep-existing", "--harnesses", "claude-code", "--config-dir", cfgDir)
+	noopCmd.Env = makeIsolatedEnv(fakeHome, fakeBin)
+	var noopOut, noopErr bytes.Buffer
+	noopCmd.Stdout = &noopOut
+	noopCmd.Stderr = &noopErr
+	if err := noopCmd.Run(); err != nil {
+		t.Fatalf("all-healthy --keep-existing no-op failed: %v\nstdout:\n%s\nstderr:\n%s", err, noopOut.String(), noopErr.String())
+	}
+	if !reflect.DeepEqual(beforeHash, hashDirTree(t, cfgDir)) {
+		t.Fatalf("all-healthy --keep-existing no-op mutated keystore")
+	}
+
+	// 6. Zero-harness --non-interactive --install-service maintenance succeeds with
+	// ZERO passphrase env and leaves keystore byte-identical while writing unit.
+	maintCmd := exec.Command(bin, "init", "--non-interactive", "--install-service", "--service-scope", "user", "--service-dir", svcDir, "--config-dir", cfgDir)
+	maintCmd.Env = makeIsolatedEnv(fakeHome, fakeBin)
+	if out, err := maintCmd.CombinedOutput(); err != nil {
+		t.Fatalf("zero-harness --install-service failed: %v\n%s", err, string(out))
+	}
+	if !reflect.DeepEqual(beforeHash, hashDirTree(t, cfgDir)) {
+		t.Fatalf("zero-harness --install-service mutated keystore")
+	}
+	if entries, err := os.ReadDir(svcDir); err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 service unit in %s, got %v (err=%v)", svcDir, entries, err)
+	}
+
+	// 7. Additive --keep-existing --all-detected creates ONLY pi while preserving
+	// claude-code (keyfile + custom ACL) and codex (revoked: true + keyfile) intact.
+	addCmd := exec.Command(bin, "init", "--non-interactive", "--keep-existing", "--all-detected", "--rooms", "ops-*", "--config-dir", cfgDir)
+	addCmd.Env = makeIsolatedEnv(fakeHome, fakeBin, "ALCHAT_PASSPHRASE_FILE="+passFile)
+	var addOut, addErr bytes.Buffer
+	addCmd.Stdout = &addOut
+	addCmd.Stderr = &addErr
+	if err := addCmd.Run(); err != nil {
+		t.Fatalf("additive --keep-existing --all-detected failed: %v\nstdout:\n%s\nstderr:\n%s", err, addOut.String(), addErr.String())
+	}
+	var addRes installer.InstallResult
+	if err := json.Unmarshal(addOut.Bytes(), &addRes); err != nil {
+		t.Fatalf("unmarshal additive JSON: %v\n%s", err, addOut.String())
+	}
+	if len(addRes.Provisioned) != 1 || addRes.Provisioned[0].KeyID != "pi" {
+		t.Fatalf("expected only pi provisioned, got %+v", addRes.Provisioned)
+	}
+	if len(addRes.Preserved) != 2 || len(addRes.Warnings) == 0 {
+		t.Fatalf("expected 2 preserved + revocation warning, got preserved=%+v warnings=%v", addRes.Preserved, addRes.Warnings)
+	}
+
+	afterClaudeKey, _ := os.ReadFile(filepath.Join(cfgDir, "keys", "claude-code.key.enc"))
+	afterCodexKey, _ := os.ReadFile(filepath.Join(cfgDir, "keys", "codex.key.enc"))
+	if !bytes.Equal(origClaudeKey, afterClaudeKey) || !bytes.Equal(origCodexKey, afterCodexKey) {
+		t.Fatalf("--keep-existing modified existing encrypted keyfiles")
+	}
+	afterReg, err := auth.LoadRegistry(cfgDir)
+	if err != nil {
+		t.Fatalf("LoadRegistry after additive: %v", err)
+	}
+	afterClaude, _ := afterReg.Get("claude-code")
+	afterCodex, _ := afterReg.Get("codex")
+	if !reflect.DeepEqual(afterClaude, origClaudeEntry) {
+		t.Fatalf("claude-code entry changed:\nbefore=%+v\nafter=%+v", origClaudeEntry, afterClaude)
+	}
+	if !afterCodex.Revoked || !reflect.DeepEqual(afterCodex, origCodexEntry) {
+		t.Fatalf("codex revoked entry changed:\nbefore=%+v\nafter=%+v", origCodexEntry, afterCodex)
+	}
+	afterPi, ok := afterReg.Get("pi")
+	if !ok || !reflect.DeepEqual(afterPi.AllowedRooms, []string{"ops-*"}) {
+		t.Fatalf("expected pi with [ops-*], got ok=%v entry=%+v", ok, afterPi)
+	}
+}
+
+func TestInitControl6eOpenPipeFailingReaderAndFDZero(t *testing.T) {
+	bin := buildAlchatBinary(t)
+	dir := shortTestDir(t)
+
+	fakeHome := filepath.Join(dir, "home")
+	fakeBin := filepath.Join(dir, "bin")
+	writeSyntheticExec(t, fakeBin, "claude")
+
+	// Part A: In-process runInit with failing io.Reader + failing PromptTTY across
+	// --json, --non-interactive, --dry-run, redirected stdin, redirected stdout,
+	// and ALCHAT_PASSPHRASE_FD=0.
+	trueVal := true
+	falseVal := false
+	inProcCases := []struct {
+		name      string
+		args      []string
+		stdinTTY  bool
+		stdoutTTY bool
+		extraEnv  map[string]string
+		wantCode  int
+	}{
+		{"json_on_tty_missing_selection", []string{"--json", "--config-dir", filepath.Join(dir, "p-json")}, true, true, nil, 1},
+		{"non_interactive_on_tty_missing_selection", []string{"--non-interactive", "--config-dir", filepath.Join(dir, "p-ni")}, true, true, nil, 1},
+		{"dry_run_on_tty_missing_selection", []string{"--dry-run", "--config-dir", filepath.Join(dir, "p-dry-miss")}, true, true, nil, 1},
+		{"dry_run_on_tty_with_harness", []string{"--dry-run", "--harnesses", "claude-code", "--config-dir", filepath.Join(dir, "p-dry-ok")}, true, true, nil, 0},
+		{"redirected_stdin_tty_stdout", []string{"--config-dir", filepath.Join(dir, "p-redir-in")}, false, true, nil, 1},
+		{"tty_stdin_redirected_stdout", []string{"--config-dir", filepath.Join(dir, "p-redir-out")}, true, false, nil, 1},
+		{"json_on_tty_missing_passphrase", []string{"--json", "--harnesses", "claude-code", "--config-dir", filepath.Join(dir, "p-json-pass")}, true, true, nil, 1},
+		{"redirected_stdout_missing_passphrase", []string{"--harnesses", "claude-code", "--config-dir", filepath.Join(dir, "p-out-pass")}, true, false, nil, 1},
+		{"fd0_rejected_non_interactive", []string{"--non-interactive", "--harnesses", "claude-code", "--config-dir", filepath.Join(dir, "p-fd0-ni")}, true, true, map[string]string{auth.EnvPassphraseFD: "0"}, 1},
+		{"fd0_rejected_json_even_on_tty", []string{"--json", "--harnesses", "claude-code", "--config-dir", filepath.Join(dir, "p-fd0-json")}, true, true, map[string]string{auth.EnvPassphraseFD: "0"}, 1},
+		{"fd0_rejected_redirected_stdin", []string{"--harnesses", "claude-code", "--config-dir", filepath.Join(dir, "p-fd0-in")}, false, true, map[string]string{auth.EnvPassphraseFD: "0"}, 1},
+	}
+
+	for _, tc := range inProcCases {
+		t.Run("inproc/"+tc.name, func(t *testing.T) {
+			stdoutTTY := &falseVal
+			if tc.stdoutTTY {
+				stdoutTTY = &trueVal
+			}
+			var stdout, stderr bytes.Buffer
+			code := runInit("init", tc.args, cli.IO{
+				Stdin:  failOnRead{t: t},
+				Stdout: &stdout,
+				Stderr: &stderr,
+				LookupEnv: func(k string) (string, bool) {
+					if k == "PATH" {
+						return fakeBin, true
+					}
+					if tc.extraEnv != nil {
+						v, ok := tc.extraEnv[k]
+						return v, ok
+					}
+					return "", false
+				},
+				HomeDir:    func() (string, error) { return fakeHome, nil },
+				IsStdinTTY: func() bool { return tc.stdinTTY },
+				StdoutTTY:  stdoutTTY,
+				PromptTTY: func(string) ([]byte, error) {
+					t.Fatalf("Control 6e violation (%s): PromptTTY called", tc.name)
+					return nil, nil
+				},
+			})
+			if code != tc.wantCode {
+				t.Fatalf("%s: exit code = %d, want %d\nstdout:\n%s\nstderr:\n%s", tc.name, code, tc.wantCode, stdout.String(), stderr.String())
+			}
+		})
+	}
+
+	// Part B: Real compiled subprocess with a live OS pipe whose write end stays
+	// OPEN (sends neither data nor EOF!) bounded by a strict 3s deadline. If the
+	// binary attempts any read on stdin or FD 0, the subprocess blocks until the
+	// context deadline expires and fails the test immediately.
+	openPipeCases := []struct {
+		name     string
+		args     []string
+		extraEnv []string
+		wantOK   bool
+		wantErr  string
+	}{
+		{
+			name:    "bare_init_open_pipe",
+			args:    []string{"init", "--config-dir", filepath.Join(dir, "op-bare")},
+			wantOK:  false,
+			wantErr: "no harnesses selected",
+		},
+		{
+			name:    "non_interactive_open_pipe",
+			args:    []string{"init", "--non-interactive", "--config-dir", filepath.Join(dir, "op-ni")},
+			wantOK:  false,
+			wantErr: "no harnesses selected",
+		},
+		{
+			name:    "json_open_pipe",
+			args:    []string{"init", "--json", "--config-dir", filepath.Join(dir, "op-json")},
+			wantOK:  false,
+			wantErr: "no harnesses selected",
+		},
+		{
+			name:   "dry_run_open_pipe_succeeds",
+			args:   []string{"init", "--dry-run", "--harnesses", "claude-code", "--config-dir", filepath.Join(dir, "op-dry")},
+			wantOK: true,
+		},
+		{
+			name:    "explicit_harness_missing_passphrase_open_pipe",
+			args:    []string{"init", "--harnesses", "claude-code", "--config-dir", filepath.Join(dir, "op-nopass")},
+			wantOK:  false,
+			wantErr: "passphrase required",
+		},
+		{
+			name:     "fd0_rejected_non_interactive_open_pipe",
+			args:     []string{"init", "--non-interactive", "--harnesses", "claude-code", "--config-dir", filepath.Join(dir, "op-fd0-ni")},
+			extraEnv: []string{"ALCHAT_PASSPHRASE_FD=0"},
+			wantOK:   false,
+			wantErr:  "ALCHAT_PASSPHRASE_FD=0 is rejected",
+		},
+		{
+			name:     "fd0_rejected_install_alias_open_pipe",
+			args:     []string{"install", "--harnesses", "claude-code", "--config-dir", filepath.Join(dir, "op-fd0-install")},
+			extraEnv: []string{"ALCHAT_PASSPHRASE_FD=0"},
+			wantOK:   false,
+			wantErr:  "ALCHAT_PASSPHRASE_FD=0 is rejected",
+		},
+	}
+
+	for _, tc := range openPipeCases {
+		t.Run("open_pipe/"+tc.name, func(t *testing.T) {
+			rPipe, wPipe, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("os.Pipe: %v", err)
+			}
+			defer rPipe.Close()
+			defer wPipe.Close() // Deliberately held open until AFTER cmd exits!
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			cmd := exec.CommandContext(ctx, bin, tc.args...)
+			cmd.Env = makeIsolatedEnv(fakeHome, fakeBin, tc.extraEnv...)
+			cmd.Stdin = rPipe
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+
+			runErr := cmd.Run()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Fatalf("Control 6e violation (%s): subprocess blocked on open stdin pipe past deadline!\nstdout:\n%s\nstderr:\n%s", tc.name, stdout.String(), stderr.String())
+			}
+			if tc.wantOK {
+				if runErr != nil {
+					t.Fatalf("%s: expected exit 0, got %v\nstdout:\n%s\nstderr:\n%s", tc.name, runErr, stdout.String(), stderr.String())
+				}
+			} else {
+				if runErr == nil {
+					t.Fatalf("%s: expected non-zero fail-closed exit, got exit 0\nstdout:\n%s\nstderr:\n%s", tc.name, stdout.String(), stderr.String())
+				}
+				if tc.wantErr != "" && !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Fatalf("%s: stderr %q missing expected substring %q", tc.name, stderr.String(), tc.wantErr)
 				}
 			}
 		})

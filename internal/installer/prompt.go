@@ -138,6 +138,9 @@ func targetForKeyID(keyID string) SelectionTarget {
 
 // PromptSelection displays detected harnesses to out and prompts on in for which
 // detected harnesses (and optional custom harness IDs) should receive keypairs.
+// Callers (such as ResolveIntent) MUST enforce the strict allowPrompt gate
+// (stdinIsTTY && stdoutIsTTY && !nonInteractive && !json && !dryRun) before
+// invoking PromptSelection so unattended invocations never read ordinary stdin.
 func PromptSelection(in io.Reader, out io.Writer, detected []DetectedHarness, isTTY bool) ([]SelectionTarget, error) {
 	if in == nil {
 		return nil, fmt.Errorf("%w: nil input stream", ErrSelectionCancelled)

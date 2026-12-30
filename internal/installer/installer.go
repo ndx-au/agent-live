@@ -8,8 +8,7 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
-	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,9 +29,13 @@ var (
 type Options struct {
 	Scanner          Scanner
 	ConfigDir        string
+	Topology         TopologyMode
 	Harnesses        []string
 	AllDetected      bool
 	NonInteractive   bool
+	JSONOutput       bool
+	DryRun           bool
+	KeepExisting     bool
 	AllowedRooms     []string
 	Force            bool
 	InstallService   bool
@@ -42,19 +45,34 @@ type Options struct {
 	BinaryPath       string
 	SocketPath       string
 
-	Stdin      io.Reader
-	PromptOut  io.Writer
-	LookupEnv  func(string) (string, bool)
-	HomeDir    func() (string, error)
-	OpenFD     func(int) (io.ReadCloser, error)
-	IsStdinTTY func() bool
-	PromptTTY  func(prompt string) ([]byte, error)
-	Now        func() time.Time
-	GOOS       string
+	// MaintenanceRequested may be set by downstream extension slices (e.g.
+	// --skills-only, --workstation-unlock-file, --disable-workstation-unlock)
+	// to declare an explicit zero-harness maintenance invocation.
+	MaintenanceRequested bool
+
+	// AllowPrompt overrides the computed stdinIsTTY && stdoutIsTTY gate when
+	// non-nil. Even if true, NonInteractive, JSONOutput, and DryRun always
+	// force prompting off.
+	AllowPrompt *bool
+
+	// Optional downstream planner & interactive wizard extension hooks.
+	IntentCollector IntentCollector
+	Extensions      []PlanExtension
+
+	Stdin       io.Reader
+	PromptOut   io.Writer
+	LookupEnv   func(string) (string, bool)
+	HomeDir     func() (string, error)
+	OpenFD      func(int) (io.ReadCloser, error)
+	IsStdinTTY  func() bool
+	IsStdoutTTY func() bool
+	PromptTTY   func(prompt string) ([]byte, error)
+	Now         func() time.Time
+	GOOS        string
 }
 
 // UsageSnippet holds safe copy-pasteable invocation guidance for a provisioned
-// harness key. It never includes passphrases or private key bytes (SEC-05).
+// or preserved harness key. It never includes passphrases or private key bytes (SEC-05).
 type UsageSnippet struct {
 	KeyID         string `json:"key_id"`
 	ConfigDir     string `json:"config_dir"`
@@ -76,238 +94,162 @@ type ProvisionedKey struct {
 	Usage        UsageSnippet `json:"usage"`
 }
 
-// Result is the structured summary returned by Run (safe for JSON serialization).
-type Result struct {
+// PreservedKey summarizes one existing harness identity left untouched during
+// additive --keep-existing reconciliation (public metadata only).
+type PreservedKey struct {
+	KeyID        string         `json:"key_id"`
+	Harness      string         `json:"harness,omitempty"`
+	Status       IdentityStatus `json:"status"`
+	PublicKeyB64 string         `json:"public_key_b64,omitempty"`
+	Fingerprint  string         `json:"fingerprint,omitempty"`
+	CreatedAt    string         `json:"created_at,omitempty"`
+	AllowedRooms []string       `json:"allowed_rooms,omitempty"`
+	Revoked      bool           `json:"revoked,omitempty"`
+	KeyFile      string         `json:"key_file,omitempty"`
+	Usage        *UsageSnippet  `json:"usage,omitempty"`
+}
+
+// InstallResult is the structured summary returned by ApplyPlan and Run (safe
+// for JSON serialization; zero passphrases or private key bytes).
+type InstallResult struct {
 	Status             string                `json:"status"`
+	DryRun             bool                  `json:"dry_run,omitempty"`
 	ConfigDir          string                `json:"config_dir"`
 	AuthorizedKeysFile string                `json:"authorized_keys_file,omitempty"`
 	DetectedHarnesses  []DetectedHarness     `json:"detected_harnesses"`
 	SelectedHarnesses  []string              `json:"selected_harnesses"`
 	Provisioned        []ProvisionedKey      `json:"provisioned"`
+	Preserved          []PreservedKey        `json:"preserved,omitempty"`
 	Service            *ServiceInstallResult `json:"service,omitempty"`
+	Plan               *InstallPlan          `json:"plan,omitempty"`
+	Warnings           []string              `json:"warnings,omitempty"`
+	Extensions         map[string]any        `json:"extensions,omitempty"`
 }
 
-// Run executes the full harness scan, harness selection (interactive or
-// scripted), encrypted Ed25519 key generation & public-only registry update,
-// usage snippet generation, and optional OS service installation.
-func Run(opts Options) (*Result, error) {
-	lookupEnv := opts.LookupEnv
-	if lookupEnv == nil {
-		lookupEnv = os.LookupEnv
+// Result is a backward-compatible alias for InstallResult.
+type Result = InstallResult
+
+// Run executes the unified HostInventory -> InstallIntent -> InstallPlan ->
+// ApplyPlan -> InstallResult pipeline for `alchat init` / `alchat install`.
+func Run(opts Options) (*InstallResult, error) {
+	inv, err := InspectHost(opts)
+	if err != nil {
+		return nil, err
 	}
-	getenv := func(k string) string {
-		v, ok := lookupEnv(k)
-		if !ok {
-			return ""
+	intent, err := ResolveIntent(inv, opts)
+	if err != nil {
+		return nil, err
+	}
+	plan, err := BuildPlan(inv, intent)
+	if err != nil {
+		return nil, err
+	}
+	return ApplyPlan(plan, opts)
+}
+
+// ApplyPlan executes a validated InstallPlan. Under --dry-run, ApplyPlan
+// performs zero filesystem mutations and zero passphrase prompts, returning a
+// structured InstallResult with status "planned" and the validated InstallPlan.
+func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
+	if plan == nil {
+		return nil, fmt.Errorf("%w: install plan is nil", ErrInvalidOption)
+	}
+
+	detected := make([]DetectedHarness, len(plan.DetectedHarnesses))
+	copy(detected, plan.DetectedHarnesses)
+	selectedIDs := make([]string, len(plan.SelectedHarnesses))
+	copy(selectedIDs, plan.SelectedHarnesses)
+	warnings := append([]string(nil), plan.Warnings...)
+
+	if plan.DryRun {
+		authFile := ""
+		if (plan.inventory != nil && plan.inventory.RegistryExists) || plan.NeedsPassphrase {
+			authFile = plan.AuthorizedKeysFile
 		}
-		return v
+		return &InstallResult{
+			Status:             "planned",
+			DryRun:             true,
+			ConfigDir:          plan.ConfigDir,
+			AuthorizedKeysFile: authFile,
+			DetectedHarnesses:  detected,
+			SelectedHarnesses:  selectedIDs,
+			Provisioned:        []ProvisionedKey{},
+			Plan:               plan,
+			Warnings:           warnings,
+		}, nil
 	}
-	homeDirFn := opts.HomeDir
-	if homeDirFn == nil {
-		homeDirFn = os.UserHomeDir
-	}
+
+	getenv := makeGetenv(opts.LookupEnv)
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	goos := strings.ToLower(strings.TrimSpace(opts.GOOS))
-	if goos == "" {
-		goos = strings.ToLower(strings.TrimSpace(opts.Scanner.TargetGOOS()))
-	}
-	if goos == "" {
-		goos = runtime.GOOS
+	allowPrompt := effectiveAllowPrompt(opts)
+	if plan.intent != nil && !plan.intent.allowPrompt {
+		allowPrompt = false
 	}
 
-	// Validate explicit options BEFORE probing or prompting.
-	if strings.TrimSpace(opts.ServiceDir) != "" && !opts.InstallService {
-		return nil, fmt.Errorf("%w: --service-dir requires --install-service", ErrInvalidOption)
-	}
-	if strings.TrimSpace(string(opts.ServiceScope)) != "" && !opts.InstallService {
-		return nil, fmt.Errorf("%w: --service-scope requires --install-service", ErrInvalidOption)
-	}
-	var resolvedScope ServiceScope
-	if opts.InstallService {
-		var err error
-		resolvedScope, err = ParseServiceScope(string(opts.ServiceScope), goos)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	explicitTargets := make([]SelectionTarget, 0, len(opts.Harnesses))
-	seenExplicit := make(map[string]struct{}, len(opts.Harnesses))
-	for _, raw := range opts.Harnesses {
-		id := strings.TrimSpace(raw)
-		if err := auth.ValidateKeyID(id); err != nil {
-			return nil, err
-		}
-		if _, dup := seenExplicit[id]; dup {
-			continue
-		}
-		seenExplicit[id] = struct{}{}
-		explicitTargets = append(explicitTargets, targetForKeyID(id))
-	}
-
-	allowedRooms, err := validateRoomGlobs(opts.AllowedRooms)
-	if err != nil {
-		return nil, err
-	}
-
-	configDir, err := auth.ResolveConfigDir(opts.ConfigDir, getenv, homeDirFn)
-	if err != nil {
-		return nil, err
-	}
-	configDir, err = filepath.Abs(configDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve config directory %q: %w", configDir, err)
-	}
-
-	var (
-		resolvedBinPath    string
-		resolvedSockPath   string
-		resolvedServiceDir string
-	)
-	if opts.InstallService {
-		resolvedBinPath = strings.TrimSpace(opts.BinaryPath)
-		if resolvedBinPath == "" {
-			if exe, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exe) != "" {
-				resolvedBinPath = exe
-			} else {
-				resolvedBinPath = "/usr/local/bin/alchat"
-			}
-		}
-		resolvedBinPath, err = filepath.Abs(resolvedBinPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolve binary path %q: %w", resolvedBinPath, err)
-		}
-
-		resolvedSockPath = strings.TrimSpace(opts.SocketPath)
-		if resolvedSockPath != "" {
-			if isSystemdSpecifierPath(resolvedSockPath) {
-				if goos != "linux" {
-					return nil, fmt.Errorf("%w: systemd socket_path specifier %q is only supported on linux", ErrInvalidOption, resolvedSockPath)
-				}
-			} else {
-				resolvedSockPath, err = filepath.Abs(resolvedSockPath)
-				if err != nil {
-					return nil, fmt.Errorf("resolve socket path %q: %w", resolvedSockPath, err)
-				}
-			}
-		}
-
-		resolvedServiceDir = strings.TrimSpace(opts.ServiceDir)
-		if resolvedServiceDir != "" {
-			resolvedServiceDir, err = filepath.Abs(resolvedServiceDir)
-			if err != nil {
-				return nil, fmt.Errorf("resolve service directory %q: %w", resolvedServiceDir, err)
-			}
-		}
-	}
-
-	// Scan host harnesses.
-	scanner := opts.Scanner
-	if !scanner.HomeDirExplicit && strings.TrimSpace(scanner.HomeDir) == "" {
-		if h, hErr := homeDirFn(); hErr == nil && strings.TrimSpace(h) != "" {
-			scanner.HomeDir = h
-			scanner.HomeDirExplicit = true
-		}
-	}
-	detected := scanner.Scan()
-	if detected == nil {
-		detected = []DetectedHarness{}
-	}
-
-	// Determine selected harnesses (scripted flags vs interactive prompt).
-	var selected []SelectionTarget
-	scriptedSelection := opts.AllDetected || len(explicitTargets) > 0
-	if scriptedSelection {
-		if opts.AllDetected {
-			detTargets := make([]SelectionTarget, 0, len(detected))
-			for _, d := range detected {
-				detTargets = append(detTargets, SelectionTarget{KeyID: d.KeyID, Harness: d.KeyID})
-			}
-			selected = mergeSelectionTargets(detTargets, explicitTargets)
-		} else {
-			selected = explicitTargets
-		}
-		if len(selected) == 0 {
-			return nil, fmt.Errorf("%w: --all-detected found 0 harnesses on this host; pass --harnesses <id,...> or run interactively without --all-detected", ErrNoHarnessesSelected)
-		}
-	} else if opts.NonInteractive {
-		return nil, fmt.Errorf("%w: --non-interactive requires --harnesses <id,...> or --all-detected", ErrNoHarnessesSelected)
-	} else {
-		isTTY := false
-		if opts.IsStdinTTY != nil {
-			isTTY = opts.IsStdinTTY()
-		}
-		selected, err = PromptSelection(opts.Stdin, opts.PromptOut, detected, isTTY)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	selectedIDs := make([]string, 0, len(selected))
-	for _, s := range selected {
-		if err := auth.ValidateKeyID(s.KeyID); err != nil {
-			return nil, err
-		}
-		selectedIDs = append(selectedIDs, s.KeyID)
-	}
-
-	res := &Result{
+	res := &InstallResult{
 		Status:            "ok",
-		ConfigDir:         configDir,
+		ConfigDir:         plan.ConfigDir,
 		DetectedHarnesses: detected,
 		SelectedHarnesses: selectedIDs,
 		Provisioned:       []ProvisionedKey{},
+		Warnings:          warnings,
 	}
 
-	if len(selected) > 0 {
-		// Validate existing keystore dir & public registry BEFORE prompting or creating files.
-		reg, err := loadOrInitRegistry(configDir)
-		if err != nil {
-			return nil, err
+	toWrite := make([]PlannedKey, 0, len(plan.Keys))
+	preserved := make([]PreservedKey, 0, len(plan.Keys))
+	for _, pk := range plan.Keys {
+		switch pk.Action {
+		case KeyActionCreate, KeyActionReplace:
+			toWrite = append(toWrite, pk)
+		case KeyActionPreserve, KeyActionPreserveRevoked:
+			var rec IdentityRecord
+			if plan.inventory != nil {
+				rec = plan.inventory.Classify(pk.KeyID)
+			}
+			item := PreservedKey{
+				KeyID:        pk.KeyID,
+				Harness:      pk.Harness,
+				Status:       pk.ExistingStatus,
+				PublicKeyB64: rec.PublicKeyB64,
+				Fingerprint:  pk.Fingerprint,
+				CreatedAt:    rec.CreatedAt,
+				AllowedRooms: append([]string(nil), pk.AllowedRooms...),
+				Revoked:      pk.Revoked,
+				KeyFile:      pk.KeyFile,
+			}
+			if pk.Action == KeyActionPreserve {
+				snippet := buildUsageSnippet(pk.KeyID, plan.ConfigDir)
+				item.Usage = &snippet
+			}
+			preserved = append(preserved, item)
 		}
-		if err := preflightKeysDir(configDir); err != nil {
-			return nil, err
+	}
+	if len(preserved) > 0 {
+		res.Preserved = preserved
+	}
+
+	if len(toWrite) > 0 {
+		var baseReg *auth.Registry
+		if plan.inventory != nil && plan.inventory.registry != nil {
+			baseReg = cloneRegistry(plan.inventory.registry)
+		} else {
+			baseReg = auth.NewRegistry()
 		}
 
-		existingKeyFile := make(map[string]bool, len(selected))
-		for _, target := range selected {
-			keyPath, err := auth.KeyFilePath(configDir, target.KeyID)
-			if err != nil {
-				return nil, err
-			}
-			fi, statErr := os.Lstat(keyPath)
-			switch {
-			case statErr == nil:
-				if fi.Mode()&os.ModeSymlink != 0 {
-					return nil, fmt.Errorf("%w: %w: encrypted keyfile %q is a symlink", auth.ErrInsecurePermissions, auth.ErrSymlinkRejected, keyPath)
-				}
-				existingKeyFile[target.KeyID] = true
-			case !errors.Is(statErr, os.ErrNotExist):
-				return nil, fmt.Errorf("stat %q: %w", keyPath, statErr)
-			}
-
-			if !opts.Force {
-				if _, exists := reg.Get(target.KeyID); exists {
-					return nil, fmt.Errorf("%w: key %q already exists in %s (pass --force to overwrite)", ErrKeyAlreadyExists, target.KeyID, auth.RegistryPath(configDir))
-				}
-				if existingKeyFile[target.KeyID] {
-					return nil, fmt.Errorf("%w: encrypted keyfile %q already exists (pass --force to overwrite)", ErrKeyAlreadyExists, keyPath)
-				}
-			}
-		}
-
-		// Generate all keypairs and stage public registry entries in memory BEFORE
-		// acquiring passphrase or writing anything to disk.
+		// Generate all keypairs and stage public registry entries in memory
+		// BEFORE acquiring passphrase or writing anything to disk.
 		now := nowFn().UTC()
 		type stagedKey struct {
-			target SelectionTarget
-			kp     *auth.KeyPair
-			entry  auth.AuthorizedKey
+			planned      PlannedKey
+			kp           *auth.KeyPair
+			entry        auth.AuthorizedKey
+			existedPrior bool
 		}
-		staged := make([]stagedKey, 0, len(selected))
+		staged := make([]stagedKey, 0, len(toWrite))
+		writeIDs := make([]string, 0, len(toWrite))
 		defer func() {
 			for _, sk := range staged {
 				if sk.kp != nil {
@@ -316,26 +258,33 @@ func Run(opts Options) (*Result, error) {
 			}
 		}()
 
-		for _, target := range selected {
-			kp, err := auth.GenerateKeyPair(target.KeyID, now)
+		for _, pk := range toWrite {
+			kp, err := auth.GenerateKeyPair(pk.KeyID, now)
 			if err != nil {
 				return nil, err
 			}
-			entry, err := reg.Add(target.KeyID, target.Harness, kp.PublicKey, allowedRooms, now)
+			entry, err := baseReg.Add(pk.KeyID, pk.Harness, kp.PublicKey, pk.AllowedRooms, now)
 			if err != nil {
 				zeroBytes(kp.PrivateKey)
 				return nil, err
 			}
+			existedPrior := false
+			if plan.inventory != nil {
+				existedPrior = plan.inventory.Classify(pk.KeyID).KeyFileExists
+			}
 			staged = append(staged, stagedKey{
-				target: target,
-				kp:     kp,
-				entry:  entry,
+				planned:      pk,
+				kp:           kp,
+				entry:        entry,
+				existedPrior: existedPrior,
 			})
+			writeIDs = append(writeIDs, pk.KeyID)
 		}
 
-		// Acquire passphrase strictly via FR-33 precedence (never argv) BEFORE
+		// Acquire passphrase strictly via FR-33 precedence (never argv;
+		// ALCHAT_PASSPHRASE_FD=0 rejected in unattended init/install) BEFORE
 		// touching configDir, keys/, or authorized_keys.json.
-		pass, err := resolveBatchPassphrase(opts, getenv, selectedIDs)
+		pass, err := resolveBatchPassphrase(opts, getenv, writeIDs, allowPrompt)
 		if err != nil {
 			return nil, err
 		}
@@ -352,12 +301,12 @@ func Run(opts Options) (*Result, error) {
 
 		provisioned := make([]ProvisionedKey, 0, len(staged))
 		for _, sk := range staged {
-			savedKeyPath, err := auth.SaveEncryptedKey(configDir, sk.kp, pass)
+			savedKeyPath, err := auth.SaveEncryptedKey(plan.ConfigDir, sk.kp, pass)
 			if err != nil {
 				rollbackNewKeys()
-				return nil, fmt.Errorf("save encrypted key %q: %w", sk.target.KeyID, err)
+				return nil, fmt.Errorf("save encrypted key %q: %w", sk.planned.KeyID, err)
 			}
-			if !existingKeyFile[sk.target.KeyID] {
+			if !sk.existedPrior {
 				createdKeyPaths = append(createdKeyPaths, savedKeyPath)
 			}
 			provisioned = append(provisioned, ProvisionedKey{
@@ -368,11 +317,11 @@ func Run(opts Options) (*Result, error) {
 				CreatedAt:    sk.entry.CreatedAt,
 				AllowedRooms: append([]string(nil), sk.entry.AllowedRooms...),
 				KeyFile:      savedKeyPath,
-				Usage:        buildUsageSnippet(sk.entry.KeyID, configDir),
+				Usage:        buildUsageSnippet(sk.entry.KeyID, plan.ConfigDir),
 			})
 		}
 
-		regPath, err := auth.SaveRegistry(configDir, reg)
+		regPath, err := auth.SaveRegistry(plan.ConfigDir, baseReg)
 		if err != nil {
 			rollbackNewKeys()
 			return nil, fmt.Errorf("save authorized_keys.json: %w", err)
@@ -380,47 +329,43 @@ func Run(opts Options) (*Result, error) {
 
 		res.AuthorizedKeysFile = regPath
 		res.Provisioned = provisioned
+	} else if plan.inventory != nil && plan.inventory.RegistryExists {
+		res.AuthorizedKeysFile = plan.AuthorizedKeysFile
 	}
 
-	if opts.InstallService {
-		if len(selected) == 0 {
-			reg, regErr := auth.LoadRegistry(configDir)
-			if regErr != nil || !hasActiveKey(reg) {
-				return nil, fmt.Errorf("%w: cannot install service without at least one active authorized key in %s", ErrNoHarnessesSelected, configDir)
-			}
-			res.AuthorizedKeysFile = auth.RegistryPath(configDir)
+	if plan.Service != nil && plan.Service.Action == ServiceActionWrite {
+		if plan.serviceRequest == nil {
+			return nil, fmt.Errorf("%w: planned service action missing install request", ErrInvalidOption)
 		}
 		svcInstaller := opts.ServiceInstaller
 		if svcInstaller == nil {
 			svcInstaller = DefaultServiceInstaller{}
 		}
-		home := scanner.HomeDir
-		if home == "" {
-			if h, hErr := homeDirFn(); hErr == nil {
-				home = h
-			}
-		}
-		svcRes, err := svcInstaller.Install(ServiceInstallRequest{
-			GOOS:       goos,
-			Scope:      resolvedScope,
-			ServiceDir: resolvedServiceDir,
-			HomeDir:    home,
-			ConfigDir:  configDir,
-			BinaryPath: resolvedBinPath,
-			SocketPath: resolvedSockPath,
-			Getenv:     getenv,
-		})
+		svcReq := *plan.serviceRequest
+		svcReq.Getenv = getenv
+		svcRes, err := svcInstaller.Install(svcReq)
 		if err != nil {
 			return nil, fmt.Errorf("install service: %w", err)
 		}
 		res.Service = svcRes
 	}
 
+	if plan.intent != nil {
+		for _, ext := range plan.intent.planExtensions {
+			if ext == nil {
+				continue
+			}
+			if err := ext.Apply(plan, res, opts); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	return res, nil
 }
 
 // FormatJSON writes res as a single compact JSON line to w.
-func FormatJSON(w io.Writer, res *Result) error {
+func FormatJSON(w io.Writer, res *InstallResult) error {
 	raw, err := json.Marshal(res)
 	if err != nil {
 		return err
@@ -429,9 +374,17 @@ func FormatJSON(w io.Writer, res *Result) error {
 	return err
 }
 
-// FormatHuman writes a concise operator-friendly summary (including per-harness
-// usage snippets and service enablement commands) with zero secrets to w.
-func FormatHuman(w io.Writer, res *Result) error {
+// FormatHuman writes a concise operator-friendly summary (for both dry-run
+// plans and applied results, including preserved identities, usage snippets,
+// warnings, and service enablement commands) with zero secrets to w.
+func FormatHuman(w io.Writer, res *InstallResult) error {
+	if res == nil {
+		return nil
+	}
+	if res.DryRun || res.Status == "planned" {
+		return formatHumanDryRun(w, res)
+	}
+
 	if _, err := fmt.Fprintf(w, "Initialized alchat keystore in %s\n", res.ConfigDir); err != nil {
 		return err
 	}
@@ -442,8 +395,14 @@ func FormatHuman(w io.Writer, res *Result) error {
 	}
 
 	if len(res.Provisioned) == 0 {
-		if _, err := fmt.Fprintln(w, "\nNo harness keypairs were generated."); err != nil {
-			return err
+		if len(res.Preserved) > 0 {
+			if _, err := fmt.Fprintln(w, "\nNo new harness keypairs were generated (existing identities preserved)."); err != nil {
+				return err
+			}
+		} else {
+			if _, err := fmt.Fprintln(w, "\nNo harness keypairs were generated."); err != nil {
+				return err
+			}
 		}
 	} else {
 		if _, err := fmt.Fprintf(w, "\nProvisioned %d harness keypair(s):\n", len(res.Provisioned)); err != nil {
@@ -473,6 +432,26 @@ func FormatHuman(w io.Writer, res *Result) error {
 		}
 	}
 
+	if len(res.Preserved) > 0 {
+		if _, err := fmt.Fprintf(w, "\nPreserved %d existing harness identity(ies):\n", len(res.Preserved)); err != nil {
+			return err
+		}
+		for _, p := range res.Preserved {
+			harness := p.Harness
+			if harness == "" {
+				harness = "-"
+			}
+			statusLabel := string(p.Status)
+			if p.Revoked {
+				statusLabel = "revoked"
+			}
+			if _, err := fmt.Fprintf(w, "  - %s (status=%s, harness=%s, rooms=%s, fingerprint=%s)\n",
+				p.KeyID, statusLabel, harness, strings.Join(p.AllowedRooms, ","), p.Fingerprint); err != nil {
+				return err
+			}
+		}
+	}
+
 	if res.Service != nil {
 		if _, err := fmt.Fprintf(w, "\nInstalled %s service unit (%s):\n", res.Service.Manager, res.Service.Scope); err != nil {
 			return err
@@ -488,6 +467,80 @@ func FormatHuman(w io.Writer, res *Result) error {
 				if _, err := fmt.Fprintf(w, "    %s\n", step); err != nil {
 					return err
 				}
+			}
+		}
+	}
+
+	if len(res.Warnings) > 0 {
+		if _, err := fmt.Fprintln(w, "\nWarnings:"); err != nil {
+			return err
+		}
+		for _, warn := range res.Warnings {
+			if _, err := fmt.Fprintf(w, "  - %s\n", warn); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func formatHumanDryRun(w io.Writer, res *InstallResult) error {
+	if _, err := fmt.Fprintf(w, "Dry-run plan for alchat keystore in %s (no changes applied)\n", res.ConfigDir); err != nil {
+		return err
+	}
+	plan := res.Plan
+	if plan == nil {
+		return nil
+	}
+	if _, err := fmt.Fprintf(w, "  authorized_keys:  %s\n", plan.AuthorizedKeysFile); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "  conflict_policy:  %s\n", plan.ConflictPolicy); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "  will_mutate:      %t\n", plan.WillMutate); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "  needs_passphrase: %t\n", plan.NeedsPassphrase); err != nil {
+		return err
+	}
+
+	if len(plan.Keys) == 0 {
+		if _, err := fmt.Fprintln(w, "\nPlanned harness key actions: none"); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(w, "\nPlanned harness key actions (%d):\n", len(plan.Keys)); err != nil {
+			return err
+		}
+		for _, k := range plan.Keys {
+			harness := k.Harness
+			if harness == "" {
+				harness = "-"
+			}
+			if _, err := fmt.Fprintf(w, "  - %s: %s (existing=%s, harness=%s, rooms=%s)\n",
+				k.KeyID, k.Action, k.ExistingStatus, harness, strings.Join(k.AllowedRooms, ",")); err != nil {
+				return err
+			}
+		}
+	}
+
+	if plan.Service != nil && plan.Service.Action == ServiceActionWrite {
+		if _, err := fmt.Fprintf(w, "\nPlanned %s service unit (%s):\n", plan.Service.Manager, plan.Service.Scope); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "  unit_path: %s\n", plan.Service.UnitPath); err != nil {
+			return err
+		}
+	}
+
+	if len(res.Warnings) > 0 {
+		if _, err := fmt.Fprintln(w, "\nWarnings:"); err != nil {
+			return err
+		}
+		for _, warn := range res.Warnings {
+			if _, err := fmt.Fprintf(w, "  - %s\n", warn); err != nil {
+				return err
 			}
 		}
 	}
@@ -542,53 +595,22 @@ func validateRoomGlobs(rooms []string) ([]string, error) {
 	return out, nil
 }
 
-func loadOrInitRegistry(configDir string) (*auth.Registry, error) {
-	if _, err := os.Lstat(configDir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return auth.NewRegistry(), nil
+func resolveBatchPassphrase(opts Options, getenv func(string) string, selectedIDs []string, allowPrompt bool) ([]byte, error) {
+	// FR-33 / FR-45 / Control 6e: reject ALCHAT_PASSPHRASE_FD=0 fail-closed in
+	// unattended init/install before opening any FD so ordinary stdin can never
+	// be accidentally consumed as a passphrase channel. Preserves FD >= 3 and
+	// leaves non-init FR-33 client commands untouched.
+	if !allowPrompt {
+		if fdStr := strings.TrimSpace(getenv(auth.EnvPassphraseFD)); fdStr != "" {
+			if fd, parseErr := strconv.Atoi(fdStr); parseErr == nil && fd == 0 {
+				return nil, fmt.Errorf("%w: %s=0 is rejected in unattended init/install to prevent reading stdin; pass an inherited FD >= 3, a 0600 %s, or %s",
+					auth.ErrInvalidArgument, auth.EnvPassphraseFD, auth.EnvPassphraseFile, auth.EnvPassphrase)
+			}
 		}
-		return nil, err
 	}
-	reg, err := auth.LoadRegistry(configDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return auth.NewRegistry(), nil
-		}
-		return nil, err
-	}
-	return reg, nil
-}
 
-func preflightKeysDir(configDir string) error {
-	keysDir := filepath.Join(configDir, auth.KeysSubdir)
-	fi, err := os.Lstat(keysDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: %w: directory %q is a symlink", auth.ErrInsecurePermissions, auth.ErrSymlinkRejected, keysDir)
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%w: %q is not a directory", auth.ErrInsecurePermissions, keysDir)
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("%w: directory %q has mode %04o, must not allow group/other access", auth.ErrInsecurePermissions, keysDir, fi.Mode().Perm())
-	}
-	return nil
-}
-
-func resolveBatchPassphrase(opts Options, getenv func(string) string, selectedIDs []string) ([]byte, error) {
 	isTTY := func() bool {
-		if opts.NonInteractive {
-			return false
-		}
-		if opts.IsStdinTTY != nil {
-			return opts.IsStdinTTY()
-		}
-		return false
+		return allowPrompt
 	}
 
 	var firstPrompt, confirmPrompt string
@@ -601,7 +623,7 @@ func resolveBatchPassphrase(opts Options, getenv func(string) string, selectedID
 	}
 
 	var promptTTY func(string) ([]byte, error)
-	if opts.PromptTTY != nil {
+	if allowPrompt && opts.PromptTTY != nil {
 		promptTTY = func(p string) ([]byte, error) {
 			first, err := opts.PromptTTY(p)
 			if err != nil {
@@ -629,18 +651,6 @@ func resolveBatchPassphrase(opts Options, getenv func(string) string, selectedID
 		PromptTTY: promptTTY,
 		Prompt:    firstPrompt,
 	})
-}
-
-func hasActiveKey(reg *auth.Registry) bool {
-	if reg == nil {
-		return false
-	}
-	for _, k := range reg.List() {
-		if !k.Revoked {
-			return true
-		}
-	}
-	return false
 }
 
 func zeroBytes(b []byte) {

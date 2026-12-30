@@ -341,6 +341,9 @@ func TestInstallerInteractiveSubsetExclusionPermissionsAndZeroSecretEcho(t *test
 		IsStdinTTY: func() bool {
 			return true
 		},
+		IsStdoutTTY: func() bool {
+			return true
+		},
 		PromptTTY: func(prompt string) ([]byte, error) {
 			ttyCalls++
 			return []byte(sentinelPass), nil
@@ -425,12 +428,13 @@ func TestInstallerInteractiveSubsetExclusionPermissionsAndZeroSecretEcho(t *test
 	mismatchDir := filepath.Join(root, "mismatch-cfg")
 	calls := 0
 	_, err = Run(Options{
-		Scanner:    Scanner{HomeDir: fakeHome, HomeDirExplicit: true, PathDirs: []string{fakeBin}},
-		ConfigDir:  mismatchDir,
-		Harnesses:  []string{"claude-code"},
-		LookupEnv:  func(string) (string, bool) { return "", false },
-		HomeDir:    func() (string, error) { return fakeHome, nil },
-		IsStdinTTY: func() bool { return true },
+		Scanner:     Scanner{HomeDir: fakeHome, HomeDirExplicit: true, PathDirs: []string{fakeBin}},
+		ConfigDir:   mismatchDir,
+		Harnesses:   []string{"claude-code"},
+		LookupEnv:   func(string) (string, bool) { return "", false },
+		HomeDir:     func() (string, error) { return fakeHome, nil },
+		IsStdinTTY:  func() bool { return true },
+		IsStdoutTTY: func() bool { return true },
 		PromptTTY: func(prompt string) ([]byte, error) {
 			calls++
 			if calls == 1 {
@@ -1314,29 +1318,36 @@ func TestInstallerAllDetectedZeroHarnessesFailClosed(t *testing.T) {
 		t.Fatalf("0-harness --all-detected --install-service must not write unit files, found %v", entries)
 	}
 
-	// 3. Interactive "none" + --install-service against an uninitialized configDir fails closed.
-	cfgInteractiveNone := filepath.Join(root, "interactive-none-cfg")
-	svcInteractiveNone := filepath.Join(root, "interactive-none-svc")
+	// 3. Explicit zero-harness --non-interactive --install-service against an
+	// uninitialized configDir fails closed without reading stdin or writing units.
+	cfgZeroMaint := filepath.Join(root, "zero-maint-cfg")
+	svcZeroMaint := filepath.Join(root, "zero-maint-svc")
 	_, err = Run(Options{
 		Scanner:        Scanner{HomeDir: emptyHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: "linux"},
-		ConfigDir:      cfgInteractiveNone,
+		ConfigDir:      cfgZeroMaint,
+		NonInteractive: true,
 		InstallService: true,
 		ServiceScope:   ServiceScopeUser,
-		ServiceDir:     svcInteractiveNone,
+		ServiceDir:     svcZeroMaint,
 		GOOS:           "linux",
-		Stdin:          strings.NewReader("none\n"),
+		Stdin:          errReader{t: t},
 		PromptOut:      io.Discard,
-		LookupEnv:      lookupEnv,
+		LookupEnv:      func(string) (string, bool) { return "", false },
 		HomeDir:        func() (string, error) { return emptyHome, nil },
+		PromptTTY: func(string) ([]byte, error) {
+			t.Fatalf("PromptTTY must not be called for zero-harness --install-service")
+			return nil, nil
+		},
 	})
 	if !errors.Is(err, ErrNoHarnessesSelected) {
-		t.Fatalf("interactive none + --install-service on uninitialized configDir: got err=%v, want ErrNoHarnessesSelected", err)
+		t.Fatalf("zero-harness --install-service on uninitialized configDir: got err=%v, want ErrNoHarnessesSelected", err)
 	}
-	if entries, readErr := os.ReadDir(svcInteractiveNone); readErr == nil && len(entries) > 0 {
-		t.Fatalf("interactive none + --install-service on uninitialized configDir must not write unit files, found %v", entries)
+	if entries, readErr := os.ReadDir(svcZeroMaint); readErr == nil && len(entries) > 0 {
+		t.Fatalf("zero-harness --install-service on uninitialized configDir must not write unit files, found %v", entries)
 	}
 
-	// 4. Interactive "none" + --install-service against an ALREADY-initialized configDir succeeds.
+	// 4. Explicit zero-harness --non-interactive --install-service against an
+	// ALREADY-initialized configDir succeeds without stdin reads or passphrases.
 	cfgPreInit := filepath.Join(root, "preinit-cfg")
 	if _, err := Run(Options{
 		Scanner:        Scanner{HomeDir: emptyHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: "linux"},
@@ -1352,19 +1363,43 @@ func TestInstallerAllDetectedZeroHarnessesFailClosed(t *testing.T) {
 	preRes, err := Run(Options{
 		Scanner:        Scanner{HomeDir: emptyHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: "linux"},
 		ConfigDir:      cfgPreInit,
+		NonInteractive: true,
 		InstallService: true,
 		ServiceScope:   ServiceScopeUser,
 		ServiceDir:     svcPreInit,
 		GOOS:           "linux",
-		Stdin:          strings.NewReader("none\n"),
+		Stdin:          errReader{t: t},
 		PromptOut:      io.Discard,
-		LookupEnv:      lookupEnv,
+		LookupEnv:      func(string) (string, bool) { return "", false },
 		HomeDir:        func() (string, error) { return emptyHome, nil },
+		PromptTTY: func(string) ([]byte, error) {
+			t.Fatalf("PromptTTY must not be called for zero-harness --install-service")
+			return nil, nil
+		},
 	})
 	if err != nil {
-		t.Fatalf("interactive none + --install-service on pre-initialized configDir failed: %v", err)
+		t.Fatalf("zero-harness --install-service on pre-initialized configDir failed: %v", err)
 	}
 	if preRes.Service == nil || !preRes.Service.Written {
 		t.Fatalf("expected service unit written for pre-initialized configDir, got %+v", preRes.Service)
+	}
+
+	// 5. Interactive mock-TTY "none" with no explicit flags succeeds cleanly as a 0-key run.
+	cfgInteractiveNone := filepath.Join(root, "interactive-none-cfg")
+	noneRes, err := Run(Options{
+		Scanner:     Scanner{HomeDir: emptyHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: "linux"},
+		ConfigDir:   cfgInteractiveNone,
+		Stdin:       strings.NewReader("none\n"),
+		PromptOut:   io.Discard,
+		LookupEnv:   func(string) (string, bool) { return "", false },
+		HomeDir:     func() (string, error) { return emptyHome, nil },
+		IsStdinTTY:  func() bool { return true },
+		IsStdoutTTY: func() bool { return true },
+	})
+	if err != nil {
+		t.Fatalf("interactive mock-TTY none failed: %v", err)
+	}
+	if len(noneRes.Provisioned) != 0 {
+		t.Fatalf("expected 0 provisioned keys on interactive none, got %d", len(noneRes.Provisioned))
 	}
 }

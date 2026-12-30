@@ -75,6 +75,8 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 	var (
 		allDetected    bool
 		nonInteractive bool
+		keepExisting   bool
+		dryRun         bool
 		configDir      string
 		force          bool
 		installService bool
@@ -86,10 +88,12 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 
 	fs.Var(&harnessesFlag, "harnesses", "Comma-separated or repeatable harness key IDs to authorize (detected or custom)")
 	fs.BoolVar(&allDetected, "all-detected", false, "Authorize all standard harnesses detected on this host")
-	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable interactive prompting (fails closed without --harnesses or --all-detected)")
+	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable interactive prompting (requires --harnesses, --all-detected, or a maintenance flag)")
+	fs.BoolVar(&keepExisting, "keep-existing", false, "Preserve existing healthy identities, ACLs, and revocations; generate keys only for missing harnesses")
+	fs.BoolVar(&dryRun, "dry-run", false, "Validate and emit the install plan without mutating files or prompting for passphrases")
 	fs.StringVar(&configDir, "config-dir", "", "Config/keystore directory (default: ~/.config/alchat)")
 	fs.Var(&roomsFlag, "rooms", "Allowed room glob(s) for newly generated keys, comma-separated or repeatable (default: *)")
-	fs.BoolVar(&force, "force", false, "Overwrite existing encrypted keyfiles and authorized_keys entries")
+	fs.BoolVar(&force, "force", false, "Overwrite existing encrypted keyfiles and authorized_keys entries (conflicts with --keep-existing)")
 	fs.BoolVar(&installService, "install-service", false, "Render and write the OS service definition (systemd, launchd, or rc.d)")
 	fs.StringVar(&serviceScope, "service-scope", "", "Service scope: 'user' or 'system' (default: user on Linux/macOS, system on OpenBSD)")
 	fs.StringVar(&serviceDir, "service-dir", "", "Override output directory for the rendered service unit (requires --install-service)")
@@ -117,6 +121,10 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --json and --human cannot both be combined\n", cmdName)
 		return 1
 	}
+	if keepExisting && force {
+		fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --keep-existing and --force cannot be combined\n", cmdName)
+		return 1
+	}
 
 	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
@@ -134,26 +142,36 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		return 1
 	}
 
+	isStdinTTY := ioCfg.IsStdinTTY
+	if isStdinTTY == nil {
+		isStdinTTY = func() bool { return cli.ReaderIsTerminal(ioCfg.Stdin) }
+	}
+	stdinIsTTY := isStdinTTY()
+
 	stdoutIsTTY := cli.WriterIsTerminal(ioCfg.Stdout)
 	if ioCfg.StdoutTTY != nil {
 		stdoutIsTTY = *ioCfg.StdoutTTY
 	}
+
+	// Compute the strict agent-first interactivity gate once at the CLI boundary
+	// (FR-45, Control 6e): NEVER prompt, NEVER read ordinary stdin, and NEVER
+	// fall back to /dev/tty under --json, --non-interactive, --dry-run, or
+	// non-TTY stdin/stdout.
+	allowPrompt := stdinIsTTY && stdoutIsTTY && !nonInteractive && !jsonFlag && !dryRun
+
 	useHuman := humanFlag || (!jsonFlag && stdoutIsTTY)
 
-	// Keep stdout pure JSON when emitting JSON output by routing interactive
-	// prompts to stderr.
 	promptOut := ioCfg.Stderr
 	if useHuman {
 		promptOut = ioCfg.Stdout
 	}
 
-	isStdinTTY := ioCfg.IsStdinTTY
-	if isStdinTTY == nil {
-		isStdinTTY = func() bool { return cli.ReaderIsTerminal(ioCfg.Stdin) }
-	}
 	promptTTY := ioCfg.PromptTTY
 	if promptTTY == nil {
 		promptTTY = func(prompt string) ([]byte, error) {
+			if !allowPrompt {
+				return nil, fmt.Errorf("%w: interactive prompting is disabled", auth.ErrPassphraseRequired)
+			}
 			f, ok := ioCfg.Stdin.(*os.File)
 			if !ok || f == nil {
 				return nil, fmt.Errorf("%w: stdin is not a TTY", auth.ErrPassphraseRequired)
@@ -177,17 +195,22 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		Harnesses:      harnessesFlag.values,
 		AllDetected:    allDetected,
 		NonInteractive: nonInteractive,
+		JSONOutput:     jsonFlag,
+		DryRun:         dryRun,
+		KeepExisting:   keepExisting,
 		AllowedRooms:   roomsFlag.values,
 		Force:          force,
 		InstallService: installService,
 		ServiceScope:   installer.ServiceScope(strings.TrimSpace(serviceScope)),
 		ServiceDir:     strings.TrimSpace(serviceDir),
+		AllowPrompt:    &allowPrompt,
 		Stdin:          ioCfg.Stdin,
 		PromptOut:      promptOut,
 		LookupEnv:      lookupEnv,
 		HomeDir:        homeDirFn,
 		OpenFD:         ioCfg.OpenFD,
-		IsStdinTTY:     isStdinTTY,
+		IsStdinTTY:     func() bool { return stdinIsTTY },
+		IsStdoutTTY:    func() bool { return stdoutIsTTY },
 		PromptTTY:      promptTTY,
 	})
 	if err != nil {
@@ -219,10 +242,12 @@ func printInitUsage(w io.Writer, cmdName string) {
 	fmt.Fprintln(w, "Flags:")
 	fmt.Fprintln(w, "  --harnesses <list>       Comma-separated or repeatable harness key IDs (detected or custom)")
 	fmt.Fprintln(w, "  --all-detected           Authorize all standard harnesses detected on this host")
-	fmt.Fprintln(w, "  --non-interactive        Disable prompts; fails closed without --harnesses or --all-detected")
+	fmt.Fprintln(w, "  --non-interactive        Disable prompts; requires --harnesses, --all-detected, or a maintenance flag")
+	fmt.Fprintln(w, "  --keep-existing          Preserve existing healthy keys/ACLs/revocations; add only missing harnesses")
+	fmt.Fprintln(w, "  --dry-run                Validate and emit the install plan without mutating files or prompting")
 	fmt.Fprintln(w, "  --config-dir <dir>       Config/keystore directory (default: ~/.config/alchat)")
 	fmt.Fprintln(w, "  --rooms <glob,...>       Allowed room glob(s) for newly generated keys (default: *)")
-	fmt.Fprintln(w, "  --force                  Overwrite existing encrypted keyfiles and registry entries")
+	fmt.Fprintln(w, "  --force                  Overwrite existing encrypted keyfiles and registry entries (conflicts with --keep-existing)")
 	fmt.Fprintln(w, "  --install-service        Render and write OS service unit (systemd, launchd, or rc.d)")
 	fmt.Fprintln(w, "  --service-scope <scope>  Service scope: user or system")
 	fmt.Fprintln(w, "  --service-dir <dir>      Override directory for rendered service unit")
@@ -230,5 +255,5 @@ func printInitUsage(w io.Writer, cmdName string) {
 	fmt.Fprintln(w, "  --human                  Emit concise human-readable output")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Passphrases are NEVER accepted via CLI flags. Supply via:")
-	fmt.Fprintln(w, "  ALCHAT_PASSPHRASE_FD > ALCHAT_PASSPHRASE_FILE (0600) > ALCHAT_PASSPHRASE > TTY")
+	fmt.Fprintln(w, "  ALCHAT_PASSPHRASE_FD (FD >= 3 unattended) > ALCHAT_PASSPHRASE_FILE (0600) > ALCHAT_PASSPHRASE > TTY")
 }
