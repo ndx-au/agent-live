@@ -189,6 +189,11 @@ func (s *Server) verifyProtoRequest(ctx context.Context, fullMethod string, req 
 	}
 	hdrs, err := extractIncomingHeaders(ctx)
 	if err != nil {
+		// Account for missing/duplicate metadata rejections in Verifier.Stats().
+		_, _ = s.verifier.VerifyRequest(auth.VerifyInput{
+			Method: AuthMethodGRPC,
+			Target: fullMethod,
+		})
 		return auth.Principal{}, err
 	}
 	msg, ok := req.(proto.Message)
@@ -210,6 +215,49 @@ func (s *Server) verifyProtoRequest(ctx context.Context, fullMethod string, req 
 	})
 }
 
+type verifiedPeerMeta struct {
+	isLoopback bool
+	uid        uint32
+	remoteAddr string
+}
+
+func (m verifiedPeerMeta) appendLogAttrs(attrs []any) []any {
+	if m.isLoopback {
+		return append(attrs, "transport", string(TransportLoopbackTCP), "remote_addr", m.remoteAddr)
+	}
+	return append(attrs, "transport", string(TransportUnix), "uid", m.uid)
+}
+
+func (s *Server) verifyTransportPeer(ctx context.Context, fullMethod string, stream bool) (verifiedPeerMeta, error) {
+	kind := "rpc"
+	if stream {
+		kind = "stream"
+	}
+	if s.cfg.Transport == TransportLoopbackTCP {
+		lb, ok := loopbackInfoFromContext(ctx)
+		if !ok {
+			s.logger.Warn(kind+" rejected: missing loopback peer verification",
+				"transport", string(TransportLoopbackTCP),
+				"method", fullMethod,
+				"grpc_code", codes.Unauthenticated.String(),
+			)
+			return verifiedPeerMeta{}, status.Error(codes.Unauthenticated, "missing verified loopback TCP peer")
+		}
+		return verifiedPeerMeta{isLoopback: true, remoteAddr: lb.RemoteAddr}, nil
+	}
+
+	cred, ok := uds.PeerCredFromContext(ctx)
+	if !ok {
+		s.logger.Warn(kind+" rejected: missing kernel peer credentials",
+			"transport", string(TransportUnix),
+			"method", fullMethod,
+			"grpc_code", codes.Unauthenticated.String(),
+		)
+		return verifiedPeerMeta{}, status.Error(codes.Unauthenticated, "missing kernel peer credentials")
+	}
+	return verifiedPeerMeta{uid: cred.UID}, nil
+}
+
 func (s *Server) unaryAuthAndLogInterceptor(
 	ctx context.Context,
 	req any,
@@ -217,14 +265,9 @@ func (s *Server) unaryAuthAndLogInterceptor(
 	handler grpc.UnaryHandler,
 ) (any, error) {
 	start := time.Now()
-	cred, hasCred := uds.PeerCredFromContext(ctx)
-
-	if !hasCred {
-		s.logger.Warn("rpc rejected: missing kernel peer credentials",
-			"method", info.FullMethod,
-			"grpc_code", codes.Unauthenticated.String(),
-		)
-		return nil, status.Error(codes.Unauthenticated, "missing kernel peer credentials")
+	peerMeta, err := s.verifyTransportPeer(ctx, info.FullMethod, false)
+	if err != nil {
+		return nil, err
 	}
 	if isHealthMethod(info.FullMethod) {
 		return handler(ctx, req)
@@ -235,15 +278,15 @@ func (s *Server) unaryAuthAndLogInterceptor(
 		principal, err := s.verifyProtoRequest(ctx, info.FullMethod, req)
 		if err != nil {
 			hdrs, _ := extractIncomingHeaders(ctx)
-			s.logger.Warn("rpc auth rejected",
+			attrs := peerMeta.appendLogAttrs([]any{
 				"method", info.FullMethod,
-				"uid", cred.UID,
 				"key_id", hdrs.KeyID,
 				"room", safeRoomAttr(req),
 				"reason", authFailureReason(err),
 				"grpc_code", status.Code(authErrToStatus(err)).String(),
 				"duration_ms", time.Since(start).Milliseconds(),
-			)
+			})
+			s.logger.Warn("rpc auth rejected", attrs...)
 			return nil, authErrToStatus(err)
 		}
 		keyID = principal.KeyID
@@ -253,13 +296,12 @@ func (s *Server) unaryAuthAndLogInterceptor(
 	resp, err := handler(ctx, req)
 	grpcCode := status.Code(err)
 
-	attrs := []any{
+	attrs := peerMeta.appendLogAttrs([]any{
 		"method", info.FullMethod,
-		"uid", cred.UID,
 		"key_id", keyID,
 		"grpc_code", grpcCode.String(),
 		"duration_ms", time.Since(start).Milliseconds(),
-	}
+	})
 	if room := safeRoomAttr(req); room != "" {
 		attrs = append(attrs, "room", room)
 	}
@@ -279,14 +321,9 @@ func (s *Server) streamAuthAndLogInterceptor(
 ) error {
 	start := time.Now()
 	ctx := ss.Context()
-	cred, hasCred := uds.PeerCredFromContext(ctx)
-
-	if !hasCred {
-		s.logger.Warn("stream rejected: missing kernel peer credentials",
-			"method", info.FullMethod,
-			"grpc_code", codes.Unauthenticated.String(),
-		)
-		return status.Error(codes.Unauthenticated, "missing kernel peer credentials")
+	peerMeta, err := s.verifyTransportPeer(ctx, info.FullMethod, true)
+	if err != nil {
+		return err
 	}
 	if isHealthMethod(info.FullMethod) {
 		return handler(srv, ss)
@@ -300,24 +337,33 @@ func (s *Server) streamAuthAndLogInterceptor(
 		// allowing the stream to wait on RecvMsg.
 		hdrs, err := extractIncomingHeaders(ctx)
 		if err != nil {
-			s.logger.Warn("stream auth rejected",
+			_, _ = s.verifier.VerifyRequest(auth.VerifyInput{
+				Method: AuthMethodGRPC,
+				Target: info.FullMethod,
+			})
+			attrs := peerMeta.appendLogAttrs([]any{
 				"method", info.FullMethod,
-				"uid", cred.UID,
 				"reason", authFailureReason(err),
 				"grpc_code", codes.Unauthenticated.String(),
 				"duration_ms", time.Since(start).Milliseconds(),
-			)
+			})
+			s.logger.Warn("stream auth rejected", attrs...)
 			return authErrToStatus(err)
 		}
 		if hdrs.KeyID == "" || hdrs.TS == "" || hdrs.Nonce == "" || hdrs.Sig == "" {
-			s.logger.Warn("stream auth rejected",
+			_, _ = s.verifier.VerifyRequest(auth.VerifyInput{
+				Headers: hdrs,
+				Method:  AuthMethodGRPC,
+				Target:  info.FullMethod,
+			})
+			attrs := peerMeta.appendLogAttrs([]any{
 				"method", info.FullMethod,
-				"uid", cred.UID,
 				"key_id", hdrs.KeyID,
 				"reason", "missing_headers",
 				"grpc_code", codes.Unauthenticated.String(),
 				"duration_ms", time.Since(start).Milliseconds(),
-			)
+			})
+			s.logger.Warn("stream auth rejected", attrs...)
 			return status.Error(codes.Unauthenticated, "missing required x-alchat-* authentication headers")
 		}
 	}
@@ -326,21 +372,20 @@ func (s *Server) streamAuthAndLogInterceptor(
 		ServerStream: ss,
 		server:       s,
 		fullMethod:   info.FullMethod,
-		uid:          cred.UID,
+		peerMeta:     peerMeta,
 		ctx:          ctx,
 		start:        start,
 	}
 
-	err := handler(srv, wrapped)
+	err = handler(srv, wrapped)
 	grpcCode := status.Code(err)
 
-	attrs := []any{
+	attrs := peerMeta.appendLogAttrs([]any{
 		"method", info.FullMethod,
-		"uid", cred.UID,
 		"key_id", wrapped.keyID,
 		"grpc_code", grpcCode.String(),
 		"duration_ms", time.Since(start).Milliseconds(),
-	}
+	})
 	if wrapped.rooms != "" {
 		attrs = append(attrs, "room", wrapped.rooms)
 	}
@@ -352,7 +397,7 @@ type authServerStream struct {
 	grpc.ServerStream
 	server      *Server
 	fullMethod  string
-	uid         uint32
+	peerMeta    verifiedPeerMeta
 	ctx         context.Context
 	start       time.Time
 	initialDone bool
@@ -381,15 +426,15 @@ func (a *authServerStream) RecvMsg(m any) error {
 	principal, err := a.server.verifyProtoRequest(a.ctx, a.fullMethod, m)
 	if err != nil {
 		hdrs, _ := extractIncomingHeaders(a.ctx)
-		a.server.logger.Warn("stream auth rejected",
+		attrs := a.peerMeta.appendLogAttrs([]any{
 			"method", a.fullMethod,
-			"uid", a.uid,
 			"key_id", hdrs.KeyID,
 			"room", a.rooms,
 			"reason", authFailureReason(err),
 			"grpc_code", status.Code(authErrToStatus(err)).String(),
 			"duration_ms", time.Since(a.start).Milliseconds(),
-		)
+		})
+		a.server.logger.Warn("stream auth rejected", attrs...)
 		return authErrToStatus(err)
 	}
 	a.keyID = principal.KeyID

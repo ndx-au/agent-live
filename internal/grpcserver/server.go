@@ -28,18 +28,33 @@ const (
 	DefaultMaxRecvMsgBytes  = 1 * 1024 * 1024
 )
 
-// Config configures a local AF_UNIX gRPC server for agentlive.v1.ChatService.
-// Authentication is REQUIRED by default (InsecureNoAuth: false); disabling
-// Ed25519 request verification requires explicitly setting InsecureNoAuth: true.
+// TransportMode selects the listener transport handled by a gRPC Server.
+type TransportMode string
+
+const (
+	// TransportUnix hosts gRPC over a hardened AF_UNIX Unix domain socket with
+	// kernel peer-credential verification (default).
+	TransportUnix TransportMode = "unix"
+	// TransportLoopbackTCP hosts gRPC over a fail-closed loopback TCP listener
+	// (127.0.0.0/8 or [::1]) with loopback peer verification (FR-23, SEC-01).
+	TransportLoopbackTCP TransportMode = "loopback_tcp"
+)
+
+// Config configures a local AF_UNIX or opt-in loopback TCP gRPC server for
+// agentlive.v1.ChatService. Authentication is REQUIRED by default
+// (InsecureNoAuth: false); disabling Ed25519 request verification requires
+// explicitly setting InsecureNoAuth: true.
 type Config struct {
 	Hub              *hub.Hub
 	Verifier         *auth.Verifier
 	InsecureNoAuth   bool
+	Transport        TransportMode
 	PeerPolicy       uds.PeerPolicy
 	MaxConnections   int
 	KeepaliveTime    time.Duration
 	KeepaliveTimeout time.Duration
 	KeepaliveMinTime time.Duration
+	SkipHubShutdown  bool
 	Version          string
 	Endpoints        []string
 	Logger           *slog.Logger
@@ -69,6 +84,14 @@ func New(cfg Config) (*Server, error) {
 	}
 	if !cfg.InsecureNoAuth && cfg.Verifier == nil {
 		return nil, errors.New("grpcserver: auth verifier is required when authentication is enabled")
+	}
+	if cfg.Transport == "" {
+		cfg.Transport = TransportUnix
+	}
+	switch cfg.Transport {
+	case TransportUnix, TransportLoopbackTCP:
+	default:
+		return nil, fmt.Errorf("grpcserver: unsupported transport mode %q", cfg.Transport)
 	}
 	if cfg.MaxConnections == 0 {
 		cfg.MaxConnections = DefaultMaxConnections
@@ -102,11 +125,20 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	if cfg.InsecureNoAuth {
-		s.logger.Warn("authentication disabled via --insecure-no-auth; any allowed local UID can access chat rooms without Ed25519 keys")
+		if cfg.Transport == TransportLoopbackTCP {
+			s.logger.Warn("authentication disabled via --insecure-no-auth; any local process on loopback TCP can access chat rooms without Ed25519 keys")
+		} else {
+			s.logger.Warn("authentication disabled via --insecure-no-auth; any allowed local UID can access chat rooms without Ed25519 keys")
+		}
+	}
+
+	creds := uds.NewServerCredentials(cfg.PeerPolicy)
+	if cfg.Transport == TransportLoopbackTCP {
+		creds = newLoopbackServerCredentials()
 	}
 
 	s.grpcSrv = grpc.NewServer(
-		grpc.Creds(uds.NewServerCredentials(cfg.PeerPolicy)),
+		grpc.Creds(creds),
 		grpc.MaxRecvMsgSize(DefaultMaxRecvMsgBytes),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			Time:    cfg.KeepaliveTime,
@@ -133,10 +165,18 @@ func (s *Server) AuthRequired() bool {
 	return !s.cfg.InsecureNoAuth
 }
 
+// Transport reports the server's configured transport mode.
+func (s *Server) Transport() TransportMode {
+	return s.cfg.Transport
+}
+
 // Serve accepts connections on ln (bounded by MaxConnections) until stopped.
 func (s *Server) Serve(ln net.Listener) error {
 	if ln == nil {
 		return errors.New("grpcserver: listener is nil")
+	}
+	if s.cfg.Transport == TransportLoopbackTCP && !isLoopbackTCPAddr(ln.Addr()) {
+		return fmt.Errorf("%w: listener %v is not a loopback TCP address", ErrNonLoopbackAddr, ln.Addr())
 	}
 	limited := newLimitListener(ln, s.cfg.MaxConnections, s.logger)
 	s.mu.Lock()
@@ -149,6 +189,7 @@ func (s *Server) Serve(ln net.Listener) error {
 	s.mu.Unlock()
 
 	s.logger.Info("grpc server listening",
+		"transport", string(s.cfg.Transport),
 		"endpoint", ln.Addr().String(),
 		"auth_required", s.AuthRequired(),
 		"max_connections", s.cfg.MaxConnections,
@@ -200,7 +241,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	start := time.Now()
 	s.healthSrv.Shutdown()
-	s.hub.Shutdown()
+	if !s.cfg.SkipHubShutdown {
+		s.hub.Shutdown()
+	}
 
 	done := make(chan struct{})
 	go func() {

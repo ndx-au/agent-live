@@ -26,14 +26,24 @@ func checkLocalPeerOnly(peer string) error {
 	return nil
 }
 
-func originFromContext(ctx context.Context) (hub.Origin, error) {
-	cred, ok := uds.PeerCredFromContext(ctx)
-	if !ok {
-		return hub.Origin{}, status.Error(codes.Unauthenticated, "missing kernel peer credentials")
-	}
+func (c *chatService) originFromContext(ctx context.Context) (hub.Origin, error) {
 	var keyID string
 	if p, ok := principalFromContext(ctx); ok {
 		keyID = p.KeyID
+	}
+	if c.server.cfg.Transport == TransportLoopbackTCP {
+		if _, ok := loopbackInfoFromContext(ctx); !ok {
+			return hub.Origin{}, status.Error(codes.Unauthenticated, "missing verified loopback TCP peer")
+		}
+		return hub.Origin{
+			Type:  hub.OriginLoopback,
+			KeyID: keyID,
+		}, nil
+	}
+
+	cred, ok := uds.PeerCredFromContext(ctx)
+	if !ok {
+		return hub.Origin{}, status.Error(codes.Unauthenticated, "missing kernel peer credentials")
 	}
 	return hub.Origin{
 		Type:  hub.OriginLocal,
@@ -47,7 +57,7 @@ func (c *chatService) Post(ctx context.Context, req *agentlivev1.PostRequest) (*
 	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
 		return nil, err
 	}
-	origin, err := originFromContext(ctx)
+	origin, err := c.originFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +148,7 @@ func (c *chatService) Wait(ctx context.Context, req *agentlivev1.WaitRequest) (*
 	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
 		return nil, err
 	}
-	origin, err := originFromContext(ctx)
+	origin, err := c.originFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +192,7 @@ func (c *chatService) Watch(req *agentlivev1.WatchRequest, stream grpc.ServerStr
 		return err
 	}
 	ctx := stream.Context()
-	origin, err := originFromContext(ctx)
+	origin, err := c.originFromContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -240,7 +250,7 @@ func (c *chatService) Who(ctx context.Context, req *agentlivev1.WhoRequest) (*ag
 }
 
 func (c *chatService) Leave(ctx context.Context, req *agentlivev1.LeaveRequest) (*agentlivev1.LeaveResponse, error) {
-	origin, err := originFromContext(ctx)
+	origin, err := c.originFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}

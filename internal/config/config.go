@@ -42,6 +42,9 @@ type ServeConfig struct {
 	ConfigDir         string
 	SocketPath        string
 	SocketMode        os.FileMode
+	GRPCListen        string
+	HTTPListen        string
+	HTTPSocket        string
 	SharedGroup       bool
 	AllowUIDs         []uint32
 	AllowGIDs         []uint32
@@ -69,6 +72,9 @@ type jsonServeConfig struct {
 	ConfigDir         *string   `json:"config_dir"`
 	Socket            *string   `json:"socket"`
 	SocketMode        *string   `json:"socket_mode"`
+	GRPCListen        *string   `json:"grpc_listen"`
+	HTTPListen        *string   `json:"http_listen"`
+	HTTPSocket        *string   `json:"http_socket"`
 	AllowUIDs         *[]uint32 `json:"allow_uids"`
 	AllowGIDs         *[]uint32 `json:"allow_gids"`
 	Auth              *string   `json:"auth"`
@@ -183,6 +189,9 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 		cliConfigDir         string
 		cliSocket            string
 		cliSocketMode        string
+		cliGRPCListen        string
+		cliHTTPListen        string
+		cliHTTPSocket        string
 		cliAllowUID          uint32ListFlag
 		cliAllowGID          uint32ListFlag
 		cliAuth              string
@@ -211,6 +220,9 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 	fs.StringVar(&cliConfigDir, "config-dir", "", "Config/keystore directory containing authorized_keys.json")
 	fs.StringVar(&cliSocket, "socket", "", "AF_UNIX socket path (< 104 bytes)")
 	fs.StringVar(&cliSocketMode, "socket-mode", "", "AF_UNIX socket file mode: 0600 (default) or 0660 (shared-group)")
+	fs.StringVar(&cliGRPCListen, "grpc-listen", "", "Optional fail-closed loopback TCP gRPC listen address (e.g. 127.0.0.1:18788 or [::1]:18788)")
+	fs.StringVar(&cliHTTPListen, "http-listen", "", "Optional fail-closed loopback TCP HTTP/1.1 + SSE listen address (e.g. 127.0.0.1:18789)")
+	fs.StringVar(&cliHTTPSocket, "http-socket", "", "Optional hardened AF_UNIX HTTP/1.1 + SSE socket path (< 104 bytes)")
 	fs.Var(&cliAllowUID, "allow-uid", "Allowed peer UID(s), comma-separated or repeatable")
 	fs.Var(&cliAllowGID, "allow-gid", "Allowed peer GID(s), comma-separated or repeatable")
 	fs.StringVar(&cliAuth, "auth", DefaultAuthModeRequired, "Authentication mode (required)")
@@ -323,6 +335,9 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 		configDir:         cliConfigDir,
 		socket:            cliSocket,
 		socketMode:        cliSocketMode,
+		grpcListen:        cliGRPCListen,
+		httpListen:        cliHTTPListen,
+		httpSocket:        cliHTTPSocket,
 		allowUID:          cliAllowUID.values,
 		allowGID:          cliAllowGID.values,
 		auth:              cliAuth,
@@ -496,6 +511,7 @@ func applyJSONConfig(cfg *ServeConfig, jc *jsonServeConfig) error {
 		}
 		cfg.Hub.TimeoutGrace = d
 	}
+	applyM2JSONConfig(cfg, jc)
 	return nil
 }
 
@@ -682,6 +698,7 @@ func applyEnvConfig(cfg *ServeConfig, lookupEnv func(string) (string, bool)) err
 		}
 		cfg.Hub.TimeoutGrace = d
 	}
+	applyM2EnvConfig(cfg, lookupEnv)
 	return nil
 }
 
@@ -689,6 +706,9 @@ type cliValues struct {
 	configDir         string
 	socket            string
 	socketMode        string
+	grpcListen        string
+	httpListen        string
+	httpSocket        string
 	allowUID          []uint32
 	allowGID          []uint32
 	auth              string
@@ -833,6 +853,7 @@ func applyCLIConfig(cfg *ServeConfig, set map[string]bool, v cliValues) error {
 		}
 		cfg.Hub.TimeoutGrace = d
 	}
+	applyM2CLIConfig(cfg, set, v)
 	return nil
 }
 
@@ -899,7 +920,7 @@ func (c *ServeConfig) Validate(isWSL2 func() bool) error {
 	if c.Hub.WorkingLease > hub.HardMaxWorkingLease {
 		return fmt.Errorf("working_lease %s exceeds hard ceiling %s", c.Hub.WorkingLease, hub.HardMaxWorkingLease)
 	}
-	return nil
+	return c.validateM2Transports(isWSL2)
 }
 
 // EffectiveMemoryLimit returns (limitBytes, shouldApply) for debug.SetMemoryLimit.

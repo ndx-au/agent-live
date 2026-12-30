@@ -7,6 +7,7 @@ package grpcserver
 import (
 	"context"
 	"fmt"
+	"net"
 	"time"
 
 	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
@@ -142,4 +143,42 @@ func DialUnix(socketPath string, kp *auth.KeyPair, extraOpts ...grpc.DialOption)
 	}
 	opts = append(opts, extraOpts...)
 	return grpc.NewClient("passthrough:///"+socketPath, opts...)
+}
+
+// DialLoopbackTCP opens a gRPC ClientConn to a fail-closed loopback TCP address
+// (127.0.0.0/8, [::1], or localhost resolving strictly to loopback) with HTTP/2
+// keepalives and, when kp != nil, automatic Ed25519 unary request signing.
+func DialLoopbackTCP(addr string, kp *auth.KeyPair, extraOpts ...grpc.DialOption) (*grpc.ClientConn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), loopbackLookupTimeout)
+	defer cancel()
+	return DialTCP(ctx, addr, kp, extraOpts...)
+}
+
+// DialTCP validates addr against the fail-closed loopback policy using ctx and
+// opens a gRPC ClientConn directly to the validated loopback IP:port (zero DNS
+// TOCTOU), with HTTP/2 keepalives and optional Ed25519 unary signing.
+func DialTCP(ctx context.Context, addr string, kp *auth.KeyPair, extraOpts ...grpc.DialOption) (*grpc.ClientConn, error) {
+	ap, err := resolveLoopbackAddrPort(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	network := "tcp4"
+	if ap.Addr().Is6() {
+		network = "tcp6"
+	}
+	targetAddr := ap.String()
+	dialer := func(dialCtx context.Context, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(dialCtx, network, targetAddr)
+	}
+	opts := []grpc.DialOption{
+		grpc.WithContextDialer(dialer),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithKeepaliveParams(DefaultClientKeepaliveParams()),
+	}
+	if kp != nil {
+		opts = append(opts, grpc.WithUnaryInterceptor(UnaryClientInterceptor(kp, nil)))
+	}
+	opts = append(opts, extraOpts...)
+	return grpc.NewClient("passthrough:///"+targetAddr, opts...)
 }
