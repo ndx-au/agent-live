@@ -450,11 +450,11 @@ func TestInitRealBinaryKnownBadControls(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		stdoutIsTTY := true
 
-		// Step 1: pure interactive mock TTY selection + no-echo TTY passphrase.
+		// Step 1: pure interactive mock TTY wizard selection + no-echo TTY passphrase.
 		code := runInit("init", []string{
 			"--config-dir", cfgDir,
 		}, cli.IO{
-			Stdin:  strings.NewReader("2,4\n\n"),
+			Stdin:  strings.NewReader("1\n2,4\n1\n3\ny\n"),
 			Stdout: &stdout,
 			Stderr: &stderr,
 			LookupEnv: func(k string) (string, bool) {
@@ -537,10 +537,13 @@ func TestInitRealBinaryKnownBadControls(t *testing.T) {
 				"--non-interactive",
 				"--keep-existing",
 				"--dry-run",
+				"--no-skills",
+				"--skills-only",
 				"--config-dir",
 				"--rooms",
 				"--force",
 				"--install-service",
+				"--activate-service",
 				"--service-scope",
 				"--service-dir",
 				"--workstation-unlock-file",
@@ -867,7 +870,7 @@ func TestInitMockTTYInteractiveSelection(t *testing.T) {
 	stdoutIsTTY := true
 	var stdout, stderr bytes.Buffer
 	code := runInit("init", []string{"--config-dir", cfgDir}, cli.IO{
-		Stdin:  strings.NewReader("1,4\ncustom-liaison\n"),
+		Stdin:  strings.NewReader("1\n1,4,custom:custom-liaison\n1\n3\ny\n"),
 		Stdout: &stdout,
 		Stderr: &stderr,
 		LookupEnv: func(k string) (string, bool) {

@@ -77,9 +77,12 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		nonInteractive           bool
 		keepExisting             bool
 		dryRun                   bool
+		noSkills                 bool
+		skillsOnly               bool
 		configDir                string
 		force                    bool
 		installService           bool
+		activateService          bool
 		serviceScope             string
 		serviceDir               string
 		workstationUnlockFile    string
@@ -93,10 +96,13 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable interactive prompting (requires --harnesses, --all-detected, or a maintenance flag)")
 	fs.BoolVar(&keepExisting, "keep-existing", false, "Preserve existing healthy identities, ACLs, and revocations; generate keys only for missing harnesses")
 	fs.BoolVar(&dryRun, "dry-run", false, "Validate and emit the install plan without mutating files or prompting for passphrases")
+	fs.BoolVar(&noSkills, "no-skills", false, "Skip installing/reconciling the embedded canonical five-skill bundle (conflicts with --skills-only)")
+	fs.BoolVar(&skillsOnly, "skills-only", false, "Reconcile only the embedded five-skill bundle (zero key/passphrase/registry/service mutations; conflicts with --no-skills)")
 	fs.StringVar(&configDir, "config-dir", "", "Config/keystore directory (default: ~/.config/alchat)")
 	fs.Var(&roomsFlag, "rooms", "Allowed room glob(s) for newly generated keys, comma-separated or repeatable (default: *)")
 	fs.BoolVar(&force, "force", false, "Overwrite existing encrypted keyfiles and authorized_keys entries (conflicts with --keep-existing)")
 	fs.BoolVar(&installService, "install-service", false, "Render and write the OS service definition (systemd, launchd, or rc.d)")
+	fs.BoolVar(&activateService, "activate-service", false, "Perform bounded non-interactive enable/start after writing the OS service unit (requires --install-service)")
 	fs.StringVar(&serviceScope, "service-scope", "", "Service scope: 'user' or 'system' (default: user on Linux/macOS, system on OpenBSD)")
 	fs.StringVar(&serviceDir, "service-dir", "", "Override output directory for the rendered service unit (requires --install-service)")
 	fs.StringVar(&workstationUnlockFile, "workstation-unlock-file", "", "Explicitly opt into workstation unlock via an absolute 0600 credential file stored in <config-dir>/client.json (same-UID custody boundary)")
@@ -129,9 +135,32 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --keep-existing and --force cannot be combined\n", cmdName)
 		return 1
 	}
+	if noSkills && skillsOnly {
+		fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --no-skills and --skills-only cannot be combined\n", cmdName)
+		return 1
+	}
+	if err := installer.ValidateActivateServiceRequest(installService, activateService); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat %s: %s\n", cmdName, cli.SanitizeError(err))
+		return 1
+	}
 
 	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	if skillsOnly {
+		if installService || activateService {
+			fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --skills-only cannot be combined with --install-service or --activate-service\n", cmdName)
+			return 1
+		}
+		if setFlags["workstation-unlock-file"] || disableWorkstationUnlock {
+			fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --skills-only cannot be combined with --workstation-unlock-file or --disable-workstation-unlock\n", cmdName)
+			return 1
+		}
+		if force {
+			fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --skills-only cannot be combined with --force\n", cmdName)
+			return 1
+		}
+	}
 
 	if setFlags["config-dir"] && strings.TrimSpace(configDir) == "" {
 		fmt.Fprintf(ioCfg.Stderr, "alchat %s: --config-dir must be non-empty\n", cmdName)
@@ -212,7 +241,10 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		KeepExisting:             keepExisting,
 		AllowedRooms:             roomsFlag.values,
 		Force:                    force,
+		NoSkills:                 noSkills,
+		SkillsOnly:               skillsOnly,
 		InstallService:           installService,
+		ActivateService:          activateService,
 		ServiceScope:             installer.ServiceScope(strings.TrimSpace(serviceScope)),
 		ServiceDir:               strings.TrimSpace(serviceDir),
 		WorkstationUnlockFile:    workstationUnlockFile,
@@ -228,6 +260,16 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		PromptTTY:                promptTTY,
 	})
 	if err != nil {
+		// Emit structured partial-failure output (e.g. unit written, activation
+		// refused or failed) before returning exit 1 so JSON and human callers
+		// see exact state honestly.
+		if res != nil {
+			if useHuman {
+				_ = installer.FormatHuman(ioCfg.Stdout, res)
+			} else {
+				_ = installer.FormatJSON(ioCfg.Stdout, res)
+			}
+		}
 		fmt.Fprintf(ioCfg.Stderr, "alchat %s: %s\n", cmdName, cli.SanitizeError(err))
 		return 1
 	}
@@ -250,19 +292,23 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 func printInitUsage(w io.Writer, cmdName string) {
 	fmt.Fprintf(w, "Usage: alchat %s [flags]\n\n", cmdName)
 	fmt.Fprintln(w, "Scan this host for installed AI agent harnesses, select which harnesses to")
-	fmt.Fprintln(w, "authorize, generate encrypted Ed25519 keypairs in ~/.config/alchat/, and")
-	fmt.Fprintln(w, "optionally write an OS service definition.")
+	fmt.Fprintln(w, "authorize, generate encrypted Ed25519 keypairs in ~/.config/alchat/,")
+	fmt.Fprintln(w, "install/reconcile the embedded canonical five-skill bundle, and optionally")
+	fmt.Fprintln(w, "write and activate an OS service definition.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Flags:")
-	fmt.Fprintln(w, "  --harnesses <list>       Comma-separated or repeatable harness key IDs (detected or custom)")
-	fmt.Fprintln(w, "  --all-detected           Authorize all standard harnesses detected on this host")
-	fmt.Fprintln(w, "  --non-interactive        Disable prompts; requires --harnesses, --all-detected, or a maintenance flag")
-	fmt.Fprintln(w, "  --keep-existing          Preserve existing healthy keys/ACLs/revocations; add only missing harnesses")
-	fmt.Fprintln(w, "  --dry-run                Validate and emit the install plan without mutating files or prompting")
-	fmt.Fprintln(w, "  --config-dir <dir>       Config/keystore directory (default: ~/.config/alchat)")
-	fmt.Fprintln(w, "  --rooms <glob,...>       Allowed room glob(s) for newly generated keys (default: *)")
-	fmt.Fprintln(w, "  --force                  Overwrite existing encrypted keyfiles and registry entries (conflicts with --keep-existing)")
+	fmt.Fprintln(w, "  --harnesses <list>             Comma-separated or repeatable harness key IDs (detected or custom)")
+	fmt.Fprintln(w, "  --all-detected                 Authorize all standard harnesses detected on this host")
+	fmt.Fprintln(w, "  --non-interactive              Disable prompts; requires --harnesses, --all-detected, or a maintenance flag")
+	fmt.Fprintln(w, "  --keep-existing                Preserve existing healthy keys/ACLs/revocations; add only missing harnesses")
+	fmt.Fprintln(w, "  --dry-run                      Validate and emit the install plan without mutating files or prompting")
+	fmt.Fprintln(w, "  --no-skills                    Skip installing/reconciling the embedded canonical five-skill bundle")
+	fmt.Fprintln(w, "  --skills-only                  Reconcile only the embedded five-skill bundle (zero key/passphrase/service writes)")
+	fmt.Fprintln(w, "  --config-dir <dir>             Config/keystore directory (default: ~/.config/alchat)")
+	fmt.Fprintln(w, "  --rooms <glob,...>             Allowed room glob(s) for newly generated keys (default: *)")
+	fmt.Fprintln(w, "  --force                        Overwrite existing encrypted keyfiles and registry entries (conflicts with --keep-existing)")
 	fmt.Fprintln(w, "  --install-service              Render and write OS service unit (systemd, launchd, or rc.d)")
+	fmt.Fprintln(w, "  --activate-service             Perform bounded non-interactive enable/start (requires --install-service)")
 	fmt.Fprintln(w, "  --service-scope <scope>        Service scope: user or system")
 	fmt.Fprintln(w, "  --service-dir <dir>            Override directory for rendered service unit")
 	fmt.Fprintln(w, "  --workstation-unlock-file <p>  Explicitly opt into workstation unlock via 0600 file in <config-dir>/client.json")

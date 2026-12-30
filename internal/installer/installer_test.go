@@ -334,7 +334,7 @@ func TestInstallerInteractiveSubsetExclusionPermissionsAndZeroSecretEcho(t *test
 			GOOS:            "linux",
 		},
 		ConfigDir: cfgDir,
-		Stdin:     strings.NewReader("1,4\n\n"), // select ONLY claude-code & pi
+		Stdin:     strings.NewReader("1\n1,4\n1\n3\ny\n"), // local, claude-code & pi, strict, skip service, confirm
 		PromptOut: &promptOut,
 		LookupEnv: func(string) (string, bool) { return "", false },
 		HomeDir:   func() (string, error) { return fakeHome, nil },
@@ -1389,7 +1389,7 @@ func TestInstallerAllDetectedZeroHarnessesFailClosed(t *testing.T) {
 	noneRes, err := Run(Options{
 		Scanner:     Scanner{HomeDir: emptyHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: "linux"},
 		ConfigDir:   cfgInteractiveNone,
-		Stdin:       strings.NewReader("none\n"),
+		Stdin:       strings.NewReader("1\nnone\n1\n3\ny\n"),
 		PromptOut:   io.Discard,
 		LookupEnv:   func(string) (string, bool) { return "", false },
 		HomeDir:     func() (string, error) { return emptyHome, nil },

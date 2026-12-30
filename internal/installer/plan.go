@@ -2,6 +2,7 @@ package installer
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/ndx-au/agent-live/internal/auth"
+	"github.com/ndx-au/agent-live/internal/skills"
 	"golang.org/x/sys/unix"
 )
 
@@ -72,8 +74,9 @@ const (
 type ServicePlanAction string
 
 const (
-	ServiceActionNone  ServicePlanAction = "none"
-	ServiceActionWrite ServicePlanAction = "write"
+	ServiceActionNone     ServicePlanAction = "none"
+	ServiceActionWrite    ServicePlanAction = "write"
+	ServiceActionPreserve ServicePlanAction = "preserve"
 )
 
 // IntentCollector is an optional extension hook allowing interactive flows
@@ -186,7 +189,10 @@ type InstallIntent struct {
 	AllowedRooms             []string          `json:"allowed_rooms"`
 	ConflictPolicy           ConflictPolicy    `json:"conflict_policy"`
 	DryRun                   bool              `json:"dry_run"`
+	NoSkills                 bool              `json:"no_skills,omitempty"`
+	SkillsOnly               bool              `json:"skills_only,omitempty"`
 	InstallService           bool              `json:"install_service"`
+	ActivateService          bool              `json:"activate_service,omitempty"`
 	ServiceScope             ServiceScope      `json:"service_scope,omitempty"`
 	ServiceDir               string            `json:"service_dir,omitempty"`
 	BinaryPath               string            `json:"binary_path,omitempty"`
@@ -199,6 +205,9 @@ type InstallIntent struct {
 	allowPrompt            bool
 	planExtensions         []PlanExtension
 	customServiceInstaller bool
+	skillsBundle           *skills.Bundle
+	skillsCapabilities     []skills.TargetCapability
+	serviceEUID            *int
 }
 
 // PlannedKey describes the validated action for one selected harness key_id.
@@ -217,15 +226,19 @@ type PlannedKey struct {
 // PlannedService describes the validated OS service unit action without writing
 // any files.
 type PlannedService struct {
-	Action     ServicePlanAction `json:"action"`
-	Platform   string            `json:"platform,omitempty"`
-	Manager    string            `json:"manager,omitempty"`
-	Scope      ServiceScope      `json:"scope,omitempty"`
-	UnitName   string            `json:"unit_name,omitempty"`
-	UnitPath   string            `json:"unit_path,omitempty"`
-	BinaryPath string            `json:"binary_path,omitempty"`
-	SocketPath string            `json:"socket_path,omitempty"`
-	NextSteps  []string          `json:"next_steps,omitempty"`
+	Action     ServicePlanAction        `json:"action"`
+	Platform   string                   `json:"platform,omitempty"`
+	Manager    string                   `json:"manager,omitempty"`
+	Scope      ServiceScope             `json:"scope,omitempty"`
+	UnitName   string                   `json:"unit_name,omitempty"`
+	UnitPath   string                   `json:"unit_path,omitempty"`
+	BinaryPath string                   `json:"binary_path,omitempty"`
+	SocketPath string                   `json:"socket_path,omitempty"`
+	Preserved  bool                     `json:"preserved,omitempty"`
+	Reason     string                   `json:"reason,omitempty"`
+	Activate   bool                     `json:"activate,omitempty"`
+	Activation *ServiceActivationResult `json:"activation,omitempty"`
+	NextSteps  []string                 `json:"next_steps,omitempty"`
 }
 
 // InstallPlan is the complete, validated, mutation-free execution plan produced
@@ -242,14 +255,17 @@ type InstallPlan struct {
 	DetectedHarnesses  []DetectedHarness         `json:"detected_harnesses"`
 	SelectedHarnesses  []string                  `json:"selected_harnesses"`
 	Keys               []PlannedKey              `json:"keys"`
+	Skills             *PlannedSkills            `json:"skills,omitempty"`
 	Service            *PlannedService           `json:"service,omitempty"`
 	WorkstationUnlock  *PlannedWorkstationUnlock `json:"workstation_unlock,omitempty"`
 	Warnings           []string                  `json:"warnings,omitempty"`
 	Extensions         map[string]any            `json:"extensions,omitempty"`
 
-	inventory      *HostInventory
-	intent         *InstallIntent
-	serviceRequest *ServiceInstallRequest
+	inventory        *HostInventory
+	intent           *InstallIntent
+	serviceRequest   *ServiceInstallRequest
+	skillsBundle     *skills.Bundle
+	skillsResolution *skills.TargetResolution
 }
 
 // InspectHost performs read-only host discovery: platform metadata, standard
@@ -409,8 +425,25 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 	if opts.KeepExisting && opts.Force {
 		return nil, fmt.Errorf("%w: conflicting options: --keep-existing and --force cannot be combined", ErrInvalidOption)
 	}
+	if opts.NoSkills && opts.SkillsOnly {
+		return nil, fmt.Errorf("%w: conflicting options: --no-skills and --skills-only cannot be combined", ErrInvalidOption)
+	}
+	if err := ValidateActivateServiceRequest(opts.InstallService, opts.ActivateService); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(opts.WorkstationUnlockFile) != "" && opts.DisableWorkstationUnlock {
 		return nil, fmt.Errorf("%w: conflicting options: --workstation-unlock-file and --disable-workstation-unlock cannot be combined", ErrInvalidOption)
+	}
+	if opts.SkillsOnly {
+		if opts.InstallService || opts.ActivateService {
+			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --install-service or --activate-service", ErrInvalidOption)
+		}
+		if strings.TrimSpace(opts.WorkstationUnlockFile) != "" || opts.DisableWorkstationUnlock {
+			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --workstation-unlock-file or --disable-workstation-unlock", ErrInvalidOption)
+		}
+		if opts.Force {
+			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --force", ErrInvalidOption)
+		}
 	}
 	var validatedUnlockFile string
 	if opts.WorkstationUnlockFile != "" {
@@ -440,53 +473,11 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		err                error
 	)
 	if opts.InstallService {
-		resolvedScope, err = ParseServiceScope(string(opts.ServiceScope), goos)
+		resolvedScope, resolvedBinPath, resolvedSockPath, resolvedServiceDir, err = resolveServiceIntentFields(
+			goos, opts.ServiceScope, opts.BinaryPath, opts.SocketPath, opts.ServiceDir,
+		)
 		if err != nil {
 			return nil, err
-		}
-
-		resolvedBinPath = strings.TrimSpace(opts.BinaryPath)
-		if resolvedBinPath == "" {
-			if exe, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exe) != "" {
-				resolvedBinPath = exe
-			} else {
-				resolvedBinPath = "/usr/local/bin/alchat"
-			}
-		}
-		if containsControlChars(resolvedBinPath) {
-			return nil, fmt.Errorf("%w: binary_path contains disallowed control characters", ErrInvalidOption)
-		}
-		resolvedBinPath, err = filepath.Abs(resolvedBinPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolve binary path %q: %w", resolvedBinPath, err)
-		}
-
-		resolvedSockPath = strings.TrimSpace(opts.SocketPath)
-		if resolvedSockPath != "" {
-			if containsControlChars(resolvedSockPath) {
-				return nil, fmt.Errorf("%w: socket_path contains disallowed control characters", ErrInvalidOption)
-			}
-			if isSystemdSpecifierPath(resolvedSockPath) {
-				if goos != "linux" {
-					return nil, fmt.Errorf("%w: systemd socket_path specifier %q is only supported on linux", ErrInvalidOption, resolvedSockPath)
-				}
-			} else {
-				resolvedSockPath, err = filepath.Abs(resolvedSockPath)
-				if err != nil {
-					return nil, fmt.Errorf("resolve socket path %q: %w", resolvedSockPath, err)
-				}
-			}
-		}
-
-		resolvedServiceDir = strings.TrimSpace(opts.ServiceDir)
-		if resolvedServiceDir != "" {
-			if containsControlChars(resolvedServiceDir) {
-				return nil, fmt.Errorf("%w: service_dir contains disallowed control characters", ErrInvalidOption)
-			}
-			resolvedServiceDir, err = filepath.Abs(resolvedServiceDir)
-			if err != nil {
-				return nil, fmt.Errorf("resolve service directory %q: %w", resolvedServiceDir, err)
-			}
 		}
 	}
 
@@ -523,7 +514,7 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 
 	allowPrompt := effectiveAllowPrompt(opts)
 	scriptedProvisioning := opts.AllDetected || len(explicitTargets) > 0
-	explicitMaintenance := opts.InstallService || opts.MaintenanceRequested || validatedUnlockFile != "" || opts.DisableWorkstationUnlock
+	explicitMaintenance := opts.InstallService || opts.ActivateService || opts.SkillsOnly || opts.MaintenanceRequested || validatedUnlockFile != "" || opts.DisableWorkstationUnlock
 
 	// Fail closed on keystore permission/corruption errors before launching
 	// interactive prompts so operators aren't prompted against a broken keystore.
@@ -546,7 +537,10 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		AllowedRooms:             allowedRooms,
 		ConflictPolicy:           policy,
 		DryRun:                   opts.DryRun,
+		NoSkills:                 opts.NoSkills,
+		SkillsOnly:               opts.SkillsOnly,
 		InstallService:           opts.InstallService,
+		ActivateService:          opts.ActivateService,
 		ServiceScope:             resolvedScope,
 		ServiceDir:               resolvedServiceDir,
 		BinaryPath:               resolvedBinPath,
@@ -556,6 +550,9 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		allowPrompt:              allowPrompt,
 		planExtensions:           append([]PlanExtension(nil), opts.Extensions...),
 		customServiceInstaller:   opts.ServiceInstaller != nil,
+		skillsBundle:             opts.SkillsBundle,
+		skillsCapabilities:       append([]skills.TargetCapability(nil), opts.SkillsCapabilities...),
+		serviceEUID:              opts.ServiceEUID,
 	}
 
 	switch {
@@ -572,10 +569,14 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		if len(intent.Targets) == 0 {
 			return nil, fmt.Errorf("%w: --all-detected found 0 harnesses on this host; pass --harnesses <id,...> or run interactively without --all-detected", ErrNoHarnessesSelected)
 		}
+		if opts.SkillsOnly {
+			intent.MaintenanceOnly = true
+		}
 
 	case explicitMaintenance:
-		// Explicit zero-harness maintenance (e.g. --install-service on an
-		// already-provisioned keystore) never prompts for harness selection.
+		// Explicit zero-harness maintenance (e.g. --skills-only, --install-service,
+		// --workstation-unlock-file, --disable-workstation-unlock) never prompts
+		// for harness selection.
 		intent.MaintenanceOnly = true
 
 	case !allowPrompt:
@@ -606,18 +607,24 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 			collected.WorkstationUnlockFile = validatedUnlockFile
 			collected.DisableWorkstationUnlock = opts.DisableWorkstationUnlock
 		}
+		if collected.skillsBundle == nil {
+			collected.skillsBundle = opts.SkillsBundle
+		}
+		if len(collected.skillsCapabilities) == 0 && len(opts.SkillsCapabilities) > 0 {
+			collected.skillsCapabilities = append([]skills.TargetCapability(nil), opts.SkillsCapabilities...)
+		}
+		if collected.serviceEUID == nil {
+			collected.serviceEUID = opts.ServiceEUID
+		}
 		collected.customServiceInstaller = opts.ServiceInstaller != nil
 		return collected, nil
 
 	default:
-		selected, promptErr := PromptSelection(opts.Stdin, opts.PromptOut, inv.DetectedHarnesses, true)
-		if promptErr != nil {
-			return nil, promptErr
+		collected, wizardErr := RunWizard(inv, opts)
+		if wizardErr != nil {
+			return nil, wizardErr
 		}
-		if selected == nil {
-			selected = []SelectionTarget{}
-		}
-		intent.Targets = selected
+		return collected, nil
 	}
 
 	return intent, nil
@@ -635,15 +642,37 @@ func BuildPlan(inv *HostInventory, intent *InstallIntent) (*InstallPlan, error) 
 		return nil, fmt.Errorf("%w: install intent is nil", ErrInvalidOption)
 	}
 
-	// Validate keystore-level security & integrity invariants fail-closed.
-	if inv.configDirErr != nil {
-		return nil, inv.configDirErr
+	// Validate flag/intent invariants fail-closed.
+	if intent.NoSkills && intent.SkillsOnly {
+		return nil, fmt.Errorf("%w: conflicting options: --no-skills and --skills-only cannot be combined", ErrInvalidOption)
 	}
-	if inv.registryErr != nil {
-		return nil, inv.registryErr
+	if err := ValidateActivateServiceRequest(intent.InstallService, intent.ActivateService); err != nil {
+		return nil, err
 	}
-	if inv.keysDirErr != nil {
-		return nil, inv.keysDirErr
+	if intent.SkillsOnly {
+		if intent.InstallService || intent.ActivateService {
+			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --install-service or --activate-service", ErrInvalidOption)
+		}
+		if strings.TrimSpace(intent.WorkstationUnlockFile) != "" || intent.DisableWorkstationUnlock {
+			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --workstation-unlock-file or --disable-workstation-unlock", ErrInvalidOption)
+		}
+		if intent.ConflictPolicy == ConflictForce {
+			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --force", ErrInvalidOption)
+		}
+	}
+
+	// Validate keystore-level security & integrity invariants fail-closed
+	// (skipped under --skills-only, which never reads or mutates keystore files).
+	if !intent.SkillsOnly {
+		if inv.configDirErr != nil {
+			return nil, inv.configDirErr
+		}
+		if inv.registryErr != nil {
+			return nil, inv.registryErr
+		}
+		if inv.keysDirErr != nil {
+			return nil, inv.keysDirErr
+		}
 	}
 
 	switch intent.ConflictPolicy {
@@ -678,6 +707,21 @@ func BuildPlan(inv *HostInventory, intent *InstallIntent) (*InstallPlan, error) 
 		Keys:               []PlannedKey{},
 		inventory:          inv,
 		intent:             intent,
+	}
+
+	if intent.SkillsOnly {
+		if err := planEmbeddedSkills(inv, intent, plan); err != nil {
+			return nil, err
+		}
+		for _, ext := range intent.planExtensions {
+			if ext == nil {
+				continue
+			}
+			if err := ext.Plan(inv, intent, plan); err != nil {
+				return nil, err
+			}
+		}
+		return plan, nil
 	}
 
 	seen := make(map[string]struct{}, len(intent.Targets))
@@ -835,12 +879,34 @@ func BuildPlan(inv *HostInventory, intent *InstallIntent) (*InstallPlan, error) 
 		if svcErr != nil {
 			return nil, svcErr
 		}
+		if intent.ActivateService {
+			plannedSvc.Activate = true
+			actOpts := ServiceActivationOptions{
+				OS:          plannedSvc.Platform,
+				Scope:       string(plannedSvc.Scope),
+				ServicePath: plannedSvc.UnitPath,
+				UnitName:    plannedSvc.UnitName,
+				DryRun:      true,
+			}
+			if intent.serviceEUID != nil {
+				actOpts.EUID = *intent.serviceEUID
+				actOpts.EUIDSet = true
+			}
+			dryAct := ActivateService(context.Background(), actOpts)
+			plannedSvc.Activation = &dryAct
+		}
 		plan.Service = plannedSvc
 		plan.serviceRequest = svcReq
-		plan.WillMutate = true
+		if plannedSvc.Action == ServiceActionWrite {
+			plan.WillMutate = true
+		}
 	}
 
 	if err := planWorkstationUnlock(inv, intent, plan); err != nil {
+		return nil, err
+	}
+
+	if err := planEmbeddedSkills(inv, intent, plan); err != nil {
 		return nil, err
 	}
 
@@ -875,14 +941,67 @@ func effectiveAllowPrompt(opts Options) bool {
 func nonInteractiveSelectionGuidance(opts Options) string {
 	switch {
 	case opts.NonInteractive:
-		return "--non-interactive requires --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
+		return "--non-interactive requires --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
 	case opts.JSONOutput:
-		return "--json disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
+		return "--json disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
 	case opts.DryRun:
-		return "--dry-run disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
+		return "--dry-run disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
 	default:
 		return "interactive prompting requires a TTY on both stdin and stdout; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag with --non-interactive"
 	}
+}
+
+func resolveServiceIntentFields(goos string, scopeOpt ServiceScope, binaryPathOpt, socketPathOpt, serviceDirOpt string) (ServiceScope, string, string, string, error) {
+	resolvedScope, err := ParseServiceScope(string(scopeOpt), goos)
+	if err != nil {
+		return "", "", "", "", err
+	}
+
+	resolvedBinPath := strings.TrimSpace(binaryPathOpt)
+	if resolvedBinPath == "" {
+		if exe, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exe) != "" {
+			resolvedBinPath = exe
+		} else {
+			resolvedBinPath = "/usr/local/bin/alchat"
+		}
+	}
+	if containsControlChars(resolvedBinPath) {
+		return "", "", "", "", fmt.Errorf("%w: binary_path contains disallowed control characters", ErrInvalidOption)
+	}
+	resolvedBinPath, err = filepath.Abs(resolvedBinPath)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("resolve binary path %q: %w", resolvedBinPath, err)
+	}
+
+	resolvedSockPath := strings.TrimSpace(socketPathOpt)
+	if resolvedSockPath != "" {
+		if containsControlChars(resolvedSockPath) {
+			return "", "", "", "", fmt.Errorf("%w: socket_path contains disallowed control characters", ErrInvalidOption)
+		}
+		if isSystemdSpecifierPath(resolvedSockPath) {
+			if goos != "linux" {
+				return "", "", "", "", fmt.Errorf("%w: systemd socket_path specifier %q is only supported on linux", ErrInvalidOption, resolvedSockPath)
+			}
+		} else {
+			resolvedSockPath, err = filepath.Abs(resolvedSockPath)
+			if err != nil {
+				return "", "", "", "", fmt.Errorf("resolve socket path %q: %w", resolvedSockPath, err)
+			}
+		}
+	}
+
+	resolvedServiceDir := strings.TrimSpace(serviceDirOpt)
+	if resolvedServiceDir != "" {
+		if containsControlChars(resolvedServiceDir) {
+			return "", "", "", "", fmt.Errorf("%w: service_dir contains disallowed control characters", ErrInvalidOption)
+		}
+		resolvedServiceDir, err = filepath.Abs(resolvedServiceDir)
+		if err != nil {
+			return "", "", "", "", fmt.Errorf("resolve service directory %q: %w", resolvedServiceDir, err)
+		}
+	}
+
+	return resolvedScope, resolvedBinPath, resolvedSockPath, resolvedServiceDir, nil
 }
 
 func makeGetenv(lookup func(string) (string, bool)) func(string) string {
@@ -1306,26 +1425,41 @@ func planServiceInstall(inv *HostInventory, intent *InstallIntent) (*PlannedServ
 	}
 
 	unitPath := filepath.Join(unitDir, unitName)
-	// Read-only destination symlink/directory validation so --dry-run catches
-	// unsafe service unit targets before apply without mutating disk.
+	unitExists := false
+	// Read-only destination symlink/directory/parent validation so --dry-run
+	// catches unsafe or invalid service unit targets before apply without
+	// mutating disk.
 	if !intent.customServiceInstaller {
-		if fi, statErr := os.Lstat(unitDir); statErr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
-				return nil, nil, fmt.Errorf("%w: service directory %q is a symlink", auth.ErrSymlinkRejected, unitDir)
-			}
-			if !fi.IsDir() {
-				return nil, nil, fmt.Errorf("%w: service directory %q is not a directory", ErrInvalidOption, unitDir)
-			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return nil, nil, fmt.Errorf("stat service directory %q: %w", unitDir, statErr)
+		if err := validateServiceDirReadOnly(unitDir); err != nil {
+			return nil, nil, err
 		}
 		if fi, statErr := os.Lstat(unitPath); statErr == nil {
 			if fi.Mode()&os.ModeSymlink != 0 {
 				return nil, nil, fmt.Errorf("%w: service unit destination %q is a symlink", auth.ErrSymlinkRejected, unitPath)
 			}
+			if fi.IsDir() || !fi.Mode().IsRegular() {
+				return nil, nil, fmt.Errorf("%w: service unit destination %q is not a regular file", ErrInvalidOption, unitPath)
+			}
+			unitExists = true
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return nil, nil, fmt.Errorf("stat service unit %q: %w", unitPath, statErr)
+			return nil, nil, fmt.Errorf("%w: stat service unit %q: %v", ErrInvalidOption, unitPath, statErr)
 		}
+	}
+
+	if unitExists && intent.ConflictPolicy == ConflictKeepExisting {
+		return &PlannedService{
+			Action:     ServiceActionPreserve,
+			Platform:   goos,
+			Manager:    manager,
+			Scope:      scope,
+			UnitName:   unitName,
+			UnitPath:   unitPath,
+			BinaryPath: binPath,
+			SocketPath: sockPath,
+			Preserved:  true,
+			Reason:     "existing service unit preserved unchanged under --keep-existing (pass --force to overwrite)",
+			NextSteps:  nextSteps,
+		}, req, nil
 	}
 
 	return &PlannedService{
@@ -1339,6 +1473,55 @@ func planServiceInstall(inv *HostInventory, intent *InstallIntent) (*PlannedServ
 		SocketPath: sockPath,
 		NextSteps:  nextSteps,
 	}, req, nil
+}
+
+// validateServiceDirReadOnly checks that unitDir (when present) is a regular
+// non-symlink directory, and when absent that no existing ancestor component is
+// a non-directory regular file.
+func validateServiceDirReadOnly(unitDir string) error {
+	fi, statErr := os.Lstat(unitDir)
+	if statErr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: service directory %q is a symlink", auth.ErrSymlinkRejected, unitDir)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("%w: service directory %q is not a directory", ErrInvalidOption, unitDir)
+		}
+		return nil
+	}
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("%w: service directory %q is invalid: %v", ErrInvalidOption, unitDir, statErr)
+	}
+
+	// Walk upward to the deepest existing ancestor and reject non-directory parents
+	// (for example when an existing regular file blocks MkdirAll).
+	cur := filepath.Dir(filepath.Clean(unitDir))
+	for {
+		afi, err := os.Lstat(cur)
+		if err == nil {
+			if afi.Mode()&os.ModeSymlink != 0 {
+				// Allow OS root symlinks (e.g. /var -> /private/var on macOS) only
+				// when they resolve to an actual directory.
+				resolved, rErr := os.Stat(cur)
+				if rErr != nil || !resolved.IsDir() {
+					return fmt.Errorf("%w: service directory ancestor %q is not a directory", ErrInvalidOption, cur)
+				}
+				return nil
+			}
+			if !afi.IsDir() {
+				return fmt.Errorf("%w: service directory ancestor %q is not a directory", ErrInvalidOption, cur)
+			}
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: service directory ancestor %q is invalid: %v", ErrInvalidOption, cur, err)
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			return nil
+		}
+		cur = next
+	}
 }
 
 func cloneRegistry(reg *auth.Registry) *auth.Registry {

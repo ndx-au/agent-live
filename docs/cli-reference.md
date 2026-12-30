@@ -351,7 +351,7 @@ Strictly local-only (does not accept `--peer` or `--direct-broker`). Accepts com
 | `leave` | `status`, `epoch_id`, `room`, `from`, `removed` |
 | `clear` | `status`, `epoch_id`, `cleared_rooms`, `cleared_messages` |
 | `status` | `status`, `version`, `epoch_id`, `auth_required`, `auth_mode`, `endpoints`, `active_rooms`, `buffered_messages`, `buffered_bytes`, `active_waiters`, `active_peers`, `evictions_total`, `dedup_hits_total`, `uptime_ms`, `heap_alloc_bytes`, `registry_generation`, `registry_hash`, `registry_loaded_at`, `client` (`ClientStatus`) |
-| `init` / `install` | `status` (`ok` \| `planned`), `dry_run?`, `config_dir`, `authorized_keys_file?`, `detected_harnesses`, `selected_harnesses`, `provisioned`, `preserved?`, `service?`, `plan?`, `warnings?`, `extensions?` |
+| `init` / `install` | `status` (`ok` \| `planned` \| `partial_failure`), `dry_run?`, `config_dir`, `authorized_keys_file?`, `detected_harnesses`, `selected_harnesses`, `provisioned`, `preserved?`, `skills?`, `service?`, `service_activation?`, `workstation_unlock?`, `equivalent_command?`, `plan?`, `warnings?`, `extensions?` |
 | `key gen` | `status`, `key_id`, `harness?`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked`, `key_file`, `authorized_keys_file` |
 | `key list` | `status`, `authorized_keys_file`, `keys` |
 | `key revoke` | `status`, `key_id`, `revoked`, `disk_updated`, `authorized_keys_file`, `reload_signaled`, `reload_pid?`, `wait_applied?`, `applied`, `expected_registry_hash`, `observed_registry_hash?`, `registry_generation?`, `registry_loaded_at?`, `error?` |

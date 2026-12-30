@@ -1006,3 +1006,387 @@ func TestControl6eZeroStdinPromptAndFDZeroRejection(t *testing.T) {
 		t.Fatalf("unexpected FD=3 result: %+v", fd3Res)
 	}
 }
+
+func TestInvalidServiceTargetDryRunAndApplyRollback(t *testing.T) {
+	root := t.TempDir()
+	fakeHome := filepath.Join(root, "home")
+	fakeBin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	createFakeExecutable(t, fakeBin, "claude")
+	createFakeExecutable(t, fakeBin, "codex")
+
+	scanner := Scanner{HomeDir: fakeHome, HomeDirExplicit: true, PathDirs: []string{fakeBin}, GOOS: "linux"}
+	passFile := writePassphraseFile(t, root, "pass.txt", "SYNTH_SVC_ROLLBACK_PASS_1122", 0o600)
+	lookupWithPass := func(k string) (string, bool) {
+		if k == auth.EnvPassphraseFile {
+			return passFile, true
+		}
+		return "", false
+	}
+
+	// 1. Service unit destination is an existing DIRECTORY -> --dry-run AND real
+	// apply must BOTH fail closed with ZERO keys or registry written!
+	dirAtUnitSvcDir := filepath.Join(root, "svc-dir-at-unit")
+	if err := os.MkdirAll(filepath.Join(dirAtUnitSvcDir, "alchat.service"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dryRun := range []bool{true, false} {
+		cfgDir := filepath.Join(root, "cfg-dir-at-unit")
+		if dryRun {
+			cfgDir += "-dry"
+		}
+		_, err := Run(Options{
+			Scanner:        scanner,
+			ConfigDir:      cfgDir,
+			Harnesses:      []string{"claude-code"},
+			NoSkills:       true,
+			NonInteractive: true,
+			DryRun:         dryRun,
+			InstallService: true,
+			ServiceScope:   ServiceScopeUser,
+			ServiceDir:     dirAtUnitSvcDir,
+			LookupEnv:      lookupWithPass,
+			HomeDir:        func() (string, error) { return fakeHome, nil },
+			GOOS:           "linux",
+		})
+		if !errors.Is(err, ErrInvalidOption) {
+			t.Fatalf("dir at unit target (dryRun=%v): got err=%v, want ErrInvalidOption", dryRun, err)
+		}
+		if _, statErr := os.Lstat(cfgDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("dir at unit target (dryRun=%v) left behind %s", dryRun, cfgDir)
+		}
+	}
+
+	// 2. Service directory parent is an existing REGULAR FILE -> --dry-run AND
+	// real apply must BOTH fail closed with ZERO keys or registry written!
+	blockingFile := filepath.Join(root, "not-a-dir-file")
+	if err := os.WriteFile(blockingFile, []byte("regular file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blockedSvcDir := filepath.Join(blockingFile, "nested", "systemd")
+	for _, dryRun := range []bool{true, false} {
+		cfgDir := filepath.Join(root, "cfg-file-parent")
+		if dryRun {
+			cfgDir += "-dry"
+		}
+		_, err := Run(Options{
+			Scanner:        scanner,
+			ConfigDir:      cfgDir,
+			Harnesses:      []string{"claude-code"},
+			NoSkills:       true,
+			NonInteractive: true,
+			DryRun:         dryRun,
+			InstallService: true,
+			ServiceScope:   ServiceScopeUser,
+			ServiceDir:     blockedSvcDir,
+			LookupEnv:      lookupWithPass,
+			HomeDir:        func() (string, error) { return fakeHome, nil },
+			GOOS:           "linux",
+		})
+		if !errors.Is(err, ErrInvalidOption) {
+			t.Fatalf("regular file parent (dryRun=%v): got err=%v, want ErrInvalidOption", dryRun, err)
+		}
+		if _, statErr := os.Lstat(cfgDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("regular file parent (dryRun=%v) left behind %s", dryRun, cfgDir)
+		}
+	}
+
+	// 3. ApplyPlan rolls back newly written keys, authorized_keys.json, client.json,
+	// and generated workstation credential file if InstallService fails mid-apply!
+	t.Run("fresh_apply_rollback_on_service_install_failure", func(t *testing.T) {
+		rbCfg := filepath.Join(root, "cfg-rollback-fresh")
+		rbCred := filepath.Join(rbCfg, "workstation.pass")
+		_, err := Run(Options{
+			Scanner:               scanner,
+			ConfigDir:             rbCfg,
+			Harnesses:             []string{"claude-code"},
+			NoSkills:              true,
+			NonInteractive:        true,
+			WorkstationUnlockFile: rbCred,
+			InstallService:        true,
+			ServiceScope:          ServiceScopeUser,
+			ServiceInstaller: ServiceInstallerFunc(func(ServiceInstallRequest) (*ServiceInstallResult, error) {
+				return nil, errors.New("injected disk-full service write failure")
+			}),
+			LookupEnv: func(string) (string, bool) { return "", false },
+			HomeDir:   func() (string, error) { return fakeHome, nil },
+			GOOS:      "linux",
+		})
+		if err == nil || !strings.Contains(err.Error(), "injected disk-full") {
+			t.Fatalf("expected injected service failure, got %v", err)
+		}
+		for _, path := range []string{
+			rbCred,
+			auth.ClientConfigPath(rbCfg),
+			auth.RegistryPath(rbCfg),
+			filepath.Join(rbCfg, auth.KeysSubdir, "claude-code.key.enc"),
+			rbCfg,
+		} {
+			if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("rollback failed to remove %s (err=%v)", path, statErr)
+			}
+		}
+	})
+
+	// 4. Additive apply on an existing keystore rolls back ONLY the newly added
+	// key and restores prior authorized_keys.json if InstallService fails!
+	t.Run("additive_apply_rollback_restores_prior_registry", func(t *testing.T) {
+		existCfg := filepath.Join(root, "cfg-rollback-existing")
+		if _, err := Run(Options{
+			Scanner:        scanner,
+			ConfigDir:      existCfg,
+			Harnesses:      []string{"claude-code"},
+			NoSkills:       true,
+			NonInteractive: true,
+			LookupEnv:      lookupWithPass,
+			HomeDir:        func() (string, error) { return fakeHome, nil },
+			GOOS:           "linux",
+		}); err != nil {
+			t.Fatalf("seed existCfg: %v", err)
+		}
+		beforeHash := hashTree(t, existCfg)
+
+		_, err := Run(Options{
+			Scanner:        scanner,
+			ConfigDir:      existCfg,
+			Harnesses:      []string{"claude-code", "codex"},
+			KeepExisting:   true,
+			NoSkills:       true,
+			NonInteractive: true,
+			InstallService: true,
+			ServiceScope:   ServiceScopeUser,
+			ServiceInstaller: ServiceInstallerFunc(func(ServiceInstallRequest) (*ServiceInstallResult, error) {
+				return nil, errors.New("injected additive service failure")
+			}),
+			LookupEnv: lookupWithPass,
+			HomeDir:   func() (string, error) { return fakeHome, nil },
+			GOOS:      "linux",
+		})
+		if err == nil || !strings.Contains(err.Error(), "injected additive service failure") {
+			t.Fatalf("expected injected service failure, got %v", err)
+		}
+		afterHash := hashTree(t, existCfg)
+		if !reflect.DeepEqual(beforeHash, afterHash) {
+			t.Fatalf("additive rollback did not restore exact prior keystore:\nbefore=%v\nafter=%v", beforeHash, afterHash)
+		}
+	})
+}
+
+func TestKeepExistingPreservesCustomServiceUnit(t *testing.T) {
+	root := t.TempDir()
+	fakeHome := filepath.Join(root, "home")
+	fakeBin := filepath.Join(root, "bin")
+	cfgDir := filepath.Join(root, "cfg")
+	svcDir := filepath.Join(root, "svc")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(svcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createFakeExecutable(t, fakeBin, "claude")
+
+	scanner := Scanner{HomeDir: fakeHome, HomeDirExplicit: true, PathDirs: []string{fakeBin}, GOOS: "linux"}
+	passFile := writePassphraseFile(t, root, "pass.txt", "SYNTH_KEEP_SVC_PASS_3344", 0o600)
+	lookupWithPass := func(k string) (string, bool) {
+		if k == auth.EnvPassphraseFile {
+			return passFile, true
+		}
+		return "", false
+	}
+
+	// Seed keystore with claude-code.
+	if _, err := Run(Options{
+		Scanner:        scanner,
+		ConfigDir:      cfgDir,
+		Harnesses:      []string{"claude-code"},
+		NoSkills:       true,
+		NonInteractive: true,
+		LookupEnv:      lookupWithPass,
+		HomeDir:        func() (string, error) { return fakeHome, nil },
+		GOOS:           "linux",
+	}); err != nil {
+		t.Fatalf("seed keystore: %v", err)
+	}
+
+	// Write a custom operator-edited systemd unit file.
+	customUnitPath := filepath.Join(svcDir, "alchat.service")
+	customUnitBytes := []byte("[Unit]\nDescription=custom operator alchat unit\n[Service]\nExecStart=/opt/custom/alchat serve --max-rooms 99\n")
+	if err := os.WriteFile(customUnitPath, customUnitBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --dry-run --keep-existing --install-service plans ServiceActionPreserve.
+	dryRes, err := Run(Options{
+		Scanner:        scanner,
+		ConfigDir:      cfgDir,
+		Harnesses:      []string{"claude-code"},
+		KeepExisting:   true,
+		NoSkills:       true,
+		DryRun:         true,
+		NonInteractive: true,
+		InstallService: true,
+		ServiceScope:   ServiceScopeUser,
+		ServiceDir:     svcDir,
+		HomeDir:        func() (string, error) { return fakeHome, nil },
+		GOOS:           "linux",
+	})
+	if err != nil {
+		t.Fatalf("dry-run --keep-existing --install-service failed: %v", err)
+	}
+	if dryRes.Plan == nil || dryRes.Plan.Service == nil ||
+		dryRes.Plan.Service.Action != ServiceActionPreserve || !dryRes.Plan.Service.Preserved {
+		t.Fatalf("expected ServiceActionPreserve in dry-run plan, got %+v", dryRes.Plan)
+	}
+	if dryRes.Plan.WillMutate {
+		t.Fatalf("expected WillMutate=false when both key and service unit are preserved")
+	}
+
+	// 2. Real apply with --keep-existing --install-service MUST preserve the
+	// custom unit file byte-for-byte!
+	keepRes, err := Run(Options{
+		Scanner:        scanner,
+		ConfigDir:      cfgDir,
+		Harnesses:      []string{"claude-code"},
+		KeepExisting:   true,
+		NoSkills:       true,
+		NonInteractive: true,
+		InstallService: true,
+		ServiceScope:   ServiceScopeUser,
+		ServiceDir:     svcDir,
+		LookupEnv:      func(string) (string, bool) { return "", false },
+		HomeDir:        func() (string, error) { return fakeHome, nil },
+		GOOS:           "linux",
+	})
+	if err != nil {
+		t.Fatalf("apply --keep-existing --install-service failed: %v", err)
+	}
+	if keepRes.Service == nil || keepRes.Service.Written || !keepRes.Service.Preserved {
+		t.Fatalf("expected preserved service result (Written=false, Preserved=true), got %+v", keepRes.Service)
+	}
+	afterKeepBytes, err := os.ReadFile(customUnitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterKeepBytes, customUnitBytes) {
+		t.Fatalf("--keep-existing overwrote custom service unit!\ngot:\n%s", string(afterKeepBytes))
+	}
+	var humanBuf bytes.Buffer
+	if err := FormatHuman(&humanBuf, keepRes); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(humanBuf.String(), "Preserved existing systemd service unit") {
+		t.Fatalf("human output missing preserved service unit notice:\n%s", humanBuf.String())
+	}
+
+	// 3. Explicit --force --install-service overwrites the unit file cleanly.
+	forceRes, err := Run(Options{
+		Scanner:        scanner,
+		ConfigDir:      cfgDir,
+		Harnesses:      []string{"claude-code"},
+		Force:          true,
+		NoSkills:       true,
+		NonInteractive: true,
+		InstallService: true,
+		ServiceScope:   ServiceScopeUser,
+		ServiceDir:     svcDir,
+		LookupEnv:      lookupWithPass,
+		HomeDir:        func() (string, error) { return fakeHome, nil },
+		GOOS:           "linux",
+	})
+	if err != nil {
+		t.Fatalf("apply --force --install-service failed: %v", err)
+	}
+	if forceRes.Service == nil || !forceRes.Service.Written || forceRes.Service.Preserved {
+		t.Fatalf("expected Written=true Preserved=false under --force, got %+v", forceRes.Service)
+	}
+	afterForceBytes, err := os.ReadFile(customUnitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(afterForceBytes, customUnitBytes) {
+		t.Fatalf("expected --force to overwrite custom unit file")
+	}
+}
+
+func TestExplicitHarnessesFlagNeverRePromptsOnInteractiveTTY(t *testing.T) {
+	root := t.TempDir()
+	fakeHome := filepath.Join(root, "home")
+	fakeBin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	createFakeExecutable(t, fakeBin, "claude")
+	createFakeExecutable(t, fakeBin, "codex")
+	createFakeExecutable(t, fakeBin, "pi")
+
+	scanner := Scanner{HomeDir: fakeHome, HomeDirExplicit: true, PathDirs: []string{fakeBin}, GOOS: "linux"}
+	passFile := writePassphraseFile(t, root, "pass.txt", "SYNTH_EXPLICIT_TTY_PASS_5566", 0o600)
+
+	// 1. Interactive TTY + explicit --harnesses pi + ALCHAT_PASSPHRASE_FILE:
+	// MUST NOT launch wizard, MUST NOT read Stdin, MUST NOT call PromptTTY, and
+	// MUST provision ONLY pi.
+	cfg1 := filepath.Join(root, "cfg-tty-passfile")
+	res1, err := Run(Options{
+		Scanner:     scanner,
+		ConfigDir:   cfg1,
+		Harnesses:   []string{"pi"},
+		NoSkills:    true,
+		Stdin:       errReader{t: t},
+		PromptOut:   io.Discard,
+		IsStdinTTY:  func() bool { return true },
+		IsStdoutTTY: func() bool { return true },
+		LookupEnv: func(k string) (string, bool) {
+			if k == auth.EnvPassphraseFile {
+				return passFile, true
+			}
+			return "", false
+		},
+		HomeDir: func() (string, error) { return fakeHome, nil },
+		PromptTTY: func(string) ([]byte, error) {
+			t.Fatalf("PromptTTY must not be called when ALCHAT_PASSPHRASE_FILE is supplied")
+			return nil, nil
+		},
+		GOOS: "linux",
+	})
+	if err != nil {
+		t.Fatalf("explicit --harnesses pi on TTY (with passfile) failed: %v", err)
+	}
+	if len(res1.Provisioned) != 1 || res1.Provisioned[0].KeyID != "pi" {
+		t.Fatalf("expected only pi provisioned, got %+v", res1.Provisioned)
+	}
+
+	// 2. Interactive TTY + explicit --harnesses pi + NO passphrase env:
+	// MUST NOT read Stdin for harness selection or launch wizard; ONLY prompts
+	// for the passphrase via PromptTTY (enter + confirm) and provisions ONLY pi.
+	cfg2 := filepath.Join(root, "cfg-tty-promptpass")
+	ttyCalls := 0
+	res2, err := Run(Options{
+		Scanner:     scanner,
+		ConfigDir:   cfg2,
+		Harnesses:   []string{"pi"},
+		NoSkills:    true,
+		Stdin:       errReader{t: t},
+		PromptOut:   io.Discard,
+		IsStdinTTY:  func() bool { return true },
+		IsStdoutTTY: func() bool { return true },
+		LookupEnv:   func(string) (string, bool) { return "", false },
+		HomeDir:     func() (string, error) { return fakeHome, nil },
+		PromptTTY: func(string) ([]byte, error) {
+			ttyCalls++
+			return []byte("SYNTH_TTY_ONLY_PASS_9988"), nil
+		},
+		GOOS: "linux",
+	})
+	if err != nil {
+		t.Fatalf("explicit --harnesses pi on TTY (passphrase prompt only) failed: %v", err)
+	}
+	if ttyCalls != 2 {
+		t.Fatalf("expected exactly 2 passphrase PromptTTY calls (enter+confirm), got %d", ttyCalls)
+	}
+	if len(res2.Provisioned) != 1 || res2.Provisioned[0].KeyID != "pi" {
+		t.Fatalf("expected only pi provisioned, got %+v", res2.Provisioned)
+	}
+}

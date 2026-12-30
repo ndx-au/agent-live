@@ -44,6 +44,7 @@ type ServiceInstallResult struct {
 	UnitName  string       `json:"unit_name"`
 	UnitPath  string       `json:"unit_path"`
 	Written   bool         `json:"written"`
+	Preserved bool         `json:"preserved,omitempty"`
 	NextSteps []string     `json:"next_steps,omitempty"`
 }
 
@@ -425,6 +426,9 @@ func writeUnitFileAtomic(dir, unitPath string, data []byte, mode os.FileMode) er
 	if fi, err := os.Lstat(unitPath); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: service unit destination %q is a symlink", auth.ErrSymlinkRejected, unitPath)
+		}
+		if fi.IsDir() || !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: service unit destination %q is not a regular file", ErrInvalidOption, unitPath)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat service unit %q: %w", unitPath, err)

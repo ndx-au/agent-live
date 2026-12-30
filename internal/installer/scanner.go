@@ -4,12 +4,15 @@
 package installer
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/ndx-au/agent-live/internal/auth"
+	"github.com/ndx-au/agent-live/internal/skills"
 )
 
 // HarnessProbe describes the public detection signals for a known AI agent harness.
@@ -159,6 +162,9 @@ func (s Scanner) ScanAll() []DetectedHarness {
 				candidate := filepath.Join(home, rel)
 				fi, err := statFn(candidate)
 				if err == nil && fi != nil && fi.IsDir() {
+					if s.Stat == nil && isAlchatManagedSkillsOnlyDirForOtherHarness(candidate, p.KeyID) {
+						continue
+					}
 					res.ConfigDirs = append(res.ConfigDirs, candidate)
 				}
 			}
@@ -254,4 +260,49 @@ func SplitPathEnv(pathEnv string) []string {
 		out = append(out, entry)
 	}
 	return out
+}
+
+// isAlchatManagedSkillsOnlyDirForOtherHarness reports whether candidate exists
+// solely because alchat installed its own embedded skills bundle under
+// <candidate>/skills/ for a different harness sharing that directory (e.g.,
+// ~/.agents/skills created for codex must not falsely trigger pi detection on a
+// host without pi installed, while an existing ~/.agents used for pi remains
+// detected).
+func isAlchatManagedSkillsOnlyDirForOtherHarness(candidate, probeKeyID string) bool {
+	entries, err := os.ReadDir(candidate)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "skills" || !entries[0].IsDir() {
+		return false
+	}
+	skillsDir := filepath.Join(candidate, "skills")
+	manifestPath := filepath.Join(skillsDir, skills.ManifestFilename)
+	fi, err := os.Lstat(manifestPath)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return false
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return false
+	}
+	var m skills.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false
+	}
+	if len(m.Harnesses) == 0 || slices.Contains(m.Harnesses, probeKeyID) {
+		return false
+	}
+	skillEntries, err := os.ReadDir(skillsDir)
+	if err != nil || len(skillEntries) == 0 {
+		return false
+	}
+	allowed := make(map[string]struct{}, 6)
+	allowed[skills.ManifestFilename] = struct{}{}
+	for _, name := range skills.CanonicalNames() {
+		allowed[name] = struct{}{}
+	}
+	for _, e := range skillEntries {
+		if _, ok := allowed[e.Name()]; !ok {
+			return false
+		}
+	}
+	return true
 }

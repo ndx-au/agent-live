@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -26,6 +27,7 @@ const (
 type Manifest struct {
 	SchemaVersion int               `json:"schema_version,omitempty"`
 	BundleVersion string            `json:"bundle_version"`
+	Harnesses     []string          `json:"harnesses,omitempty"`
 	Files         map[string]string `json:"files"`
 }
 
@@ -208,9 +210,14 @@ func PlanReconcile(bundle *Bundle, destDir string, opts ReconcileOptions) (*Reco
 	// whose content/version needs updating. Never create an empty manifest when
 	// all skills conflicted with unmanaged files on a manifest-less target.
 	if len(nextFiles) > 0 || prevManifest != nil {
+		var prevHarnesses []string
+		if prevManifest != nil {
+			prevHarnesses = prevManifest.Harnesses
+		}
 		nextManifest := &Manifest{
 			SchemaVersion: ManifestSchemaVersion,
 			BundleVersion: bundle.Version,
+			Harnesses:     mergeSortedHarnesses(prevHarnesses, opts.Harnesses),
 			Files:         nextFiles,
 		}
 		plan.nextManifest = nextManifest
@@ -541,6 +548,12 @@ func parseManifestStrict(raw []byte, path string) (*Manifest, error) {
 	if strings.TrimSpace(m.BundleVersion) == "" {
 		return nil, fmt.Errorf("%w: missing bundle_version in %s", ErrCorruptManifest, path)
 	}
+	for _, h := range m.Harnesses {
+		trimmed := strings.TrimSpace(h)
+		if trimmed == "" || trimmed != h || strings.ContainsAny(h, "/\\\x00") {
+			return nil, fmt.Errorf("%w: invalid harness entry %q in %s", ErrCorruptManifest, h, path)
+		}
+	}
 	if m.Files == nil {
 		return nil, fmt.Errorf("%w: missing files map in %s", ErrCorruptManifest, path)
 	}
@@ -559,6 +572,7 @@ func marshalManifest(m *Manifest) ([]byte, error) {
 	out := Manifest{
 		SchemaVersion: ManifestSchemaVersion,
 		BundleVersion: m.BundleVersion,
+		Harnesses:     append([]string(nil), m.Harnesses...),
 		Files:         m.Files,
 	}
 	if out.Files == nil {
@@ -578,12 +592,38 @@ func manifestsEqual(a, b *Manifest) bool {
 	if a.BundleVersion != b.BundleVersion || len(a.Files) != len(b.Files) {
 		return false
 	}
+	if !slices.Equal(a.Harnesses, b.Harnesses) {
+		return false
+	}
 	for k, v := range a.Files {
 		if b.Files[k] != v {
 			return false
 		}
 	}
 	return true
+}
+
+func mergeSortedHarnesses(prev, current []string) []string {
+	if len(prev) == 0 && len(current) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(prev)+len(current))
+	out := make([]string, 0, len(prev)+len(current))
+	for _, list := range [][]string{prev, current} {
+		for _, raw := range list {
+			id := strings.TrimSpace(raw)
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func copyStringMap(in map[string]string) map[string]string {

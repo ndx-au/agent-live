@@ -2,27 +2,31 @@ package installer
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ndx-au/agent-live/internal/auth"
+	"github.com/ndx-au/agent-live/internal/skills"
 )
 
 // Sentinel errors returned by internal/installer. Error strings never include
 // passphrases or raw private key material (SEC-05).
 var (
-	ErrNoHarnessesSelected = errors.New("no harnesses selected")
-	ErrKeyAlreadyExists    = errors.New("key already exists")
-	ErrSelectionCancelled  = errors.New("selection cancelled")
-	ErrUnsupportedPlatform = errors.New("unsupported platform")
-	ErrInvalidOption       = errors.New("invalid option")
+	ErrNoHarnessesSelected     = errors.New("no harnesses selected")
+	ErrKeyAlreadyExists        = errors.New("key already exists")
+	ErrSelectionCancelled      = errors.New("selection cancelled")
+	ErrUnsupportedPlatform     = errors.New("unsupported platform")
+	ErrInvalidOption           = errors.New("invalid option")
+	ErrServiceActivationFailed = errors.New("service activation failed")
 )
 
 // Options configures one invocation of the harness-scanning installer.
@@ -38,10 +42,18 @@ type Options struct {
 	KeepExisting             bool
 	AllowedRooms             []string
 	Force                    bool
+	NoSkills                 bool
+	SkillsOnly               bool
 	InstallService           bool
+	ActivateService          bool
 	ServiceScope             ServiceScope
 	ServiceDir               string
 	ServiceInstaller         ServiceInstaller
+	ServiceRunner            ServiceCommandRunner
+	ServiceEUID              *int
+	ServiceContext           context.Context
+	SkillsBundle             *skills.Bundle
+	SkillsCapabilities       []skills.TargetCapability
 	BinaryPath               string
 	SocketPath               string
 	WorkstationUnlockFile    string
@@ -122,8 +134,11 @@ type InstallResult struct {
 	SelectedHarnesses  []string                 `json:"selected_harnesses"`
 	Provisioned        []ProvisionedKey         `json:"provisioned"`
 	Preserved          []PreservedKey           `json:"preserved,omitempty"`
+	Skills             *SkillsResult            `json:"skills,omitempty"`
 	Service            *ServiceInstallResult    `json:"service,omitempty"`
+	ServiceActivation  *ServiceActivationResult `json:"service_activation,omitempty"`
 	WorkstationUnlock  *WorkstationUnlockResult `json:"workstation_unlock,omitempty"`
+	EquivalentCommand  string                   `json:"equivalent_command,omitempty"`
 	Plan               *InstallPlan             `json:"plan,omitempty"`
 	Warnings           []string                 `json:"warnings,omitempty"`
 	Extensions         map[string]any           `json:"extensions,omitempty"`
@@ -164,12 +179,16 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 	copy(selectedIDs, plan.SelectedHarnesses)
 	warnings := append([]string(nil), plan.Warnings...)
 
+	equivCmd := BuildEquivalentCommand(plan.intent, plan.inventory)
+
 	if plan.DryRun {
 		authFile := ""
-		if (plan.inventory != nil && plan.inventory.RegistryExists) || plan.NeedsPassphrase {
-			authFile = plan.AuthorizedKeysFile
+		if !(plan.Skills != nil && plan.Skills.SkillsOnly) {
+			if (plan.inventory != nil && plan.inventory.RegistryExists) || plan.NeedsPassphrase {
+				authFile = plan.AuthorizedKeysFile
+			}
 		}
-		return &InstallResult{
+		dryRes := &InstallResult{
 			Status:             "planned",
 			DryRun:             true,
 			ConfigDir:          plan.ConfigDir,
@@ -177,9 +196,19 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 			DetectedHarnesses:  detected,
 			SelectedHarnesses:  selectedIDs,
 			Provisioned:        []ProvisionedKey{},
+			EquivalentCommand:  equivCmd,
 			Plan:               plan,
 			Warnings:           warnings,
-		}, nil
+		}
+		if plan.Service != nil && plan.Service.Activation != nil {
+			actCopy := *plan.Service.Activation
+			dryRes.ServiceActivation = &actCopy
+			if actCopy.Error != "" {
+				dryRes.Warnings = appendUniqueStrings(dryRes.Warnings, actCopy.Warnings...)
+				return dryRes, fmt.Errorf("%w: %s", ErrServiceActivationFailed, actCopy.Error)
+			}
+		}
+		return dryRes, nil
 	}
 
 	getenv := makeGetenv(opts.LookupEnv)
@@ -198,7 +227,32 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 		DetectedHarnesses: detected,
 		SelectedHarnesses: selectedIDs,
 		Provisioned:       []ProvisionedKey{},
+		EquivalentCommand: equivCmd,
 		Warnings:          warnings,
+	}
+
+	// Fast path for --skills-only: touch ZERO keys, passphrases,
+	// authorized_keys.json, client.json, or OS service units.
+	if plan.Skills != nil && plan.Skills.SkillsOnly {
+		skillsRes, err := applyEmbeddedSkills(plan)
+		if err != nil {
+			return nil, err
+		}
+		res.Skills = skillsRes
+		if skillsRes != nil {
+			res.Warnings = appendUniqueStrings(res.Warnings, skillsRes.Warnings...)
+		}
+		if plan.intent != nil {
+			for _, ext := range plan.intent.planExtensions {
+				if ext == nil {
+					continue
+				}
+				if err := ext.Apply(plan, res, opts); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return res, nil
 	}
 
 	willHaveWorkstationUnlock := plan.WorkstationUnlock != nil && (plan.WorkstationUnlock.Action == WorkstationUnlockActionCreateAndEnroll ||
@@ -272,12 +326,63 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 		}
 	}
 
+	configDirExistedPrior := plan.inventory != nil && plan.inventory.ConfigDirStatus != ConfigDirAbsent
+	keysDirExistedPrior := plan.inventory != nil && plan.inventory.KeysDirExists
+	regExistedPrior := plan.inventory != nil && plan.inventory.RegistryExists
+	var (
+		priorRegBytes      []byte
+		hasPriorRegBytes   bool
+		regWritten         bool
+		priorClientBytes   []byte
+		clientExistedPrior bool
+		clientWritten      bool
+		clientConfigPath   = auth.ClientConfigPath(plan.ConfigDir)
+	)
+	if regExistedPrior {
+		if raw, rErr := os.ReadFile(plan.AuthorizedKeysFile); rErr == nil {
+			priorRegBytes = raw
+			hasPriorRegBytes = true
+		}
+	}
+	if plan.WorkstationUnlock != nil && (plan.WorkstationUnlock.Action == WorkstationUnlockActionCreateAndEnroll ||
+		plan.WorkstationUnlock.Action == WorkstationUnlockActionEnrollExisting ||
+		plan.WorkstationUnlock.Action == WorkstationUnlockActionDisable) {
+		if raw, rErr := os.ReadFile(clientConfigPath); rErr == nil {
+			priorClientBytes = raw
+			clientExistedPrior = true
+		}
+	}
+
 	createdKeyPaths := make([]string, 0, len(toWrite))
+	overwrittenKeyBytes := make(map[string][]byte)
 	rollbackAll := func() {
+		if clientWritten {
+			if clientExistedPrior {
+				_ = os.WriteFile(clientConfigPath, priorClientBytes, 0o600)
+			} else {
+				_ = os.Remove(clientConfigPath)
+			}
+		}
+		if regWritten {
+			if regExistedPrior && hasPriorRegBytes {
+				_ = os.WriteFile(plan.AuthorizedKeysFile, priorRegBytes, 0o600)
+			} else if !regExistedPrior {
+				_ = os.Remove(plan.AuthorizedKeysFile)
+			}
+		}
+		for p, raw := range overwrittenKeyBytes {
+			_ = os.WriteFile(p, raw, 0o600)
+		}
 		for _, p := range createdKeyPaths {
 			_ = os.Remove(p)
 		}
 		rollbackCreatedCredFile()
+		if !keysDirExistedPrior {
+			_ = os.Remove(filepath.Join(plan.ConfigDir, auth.KeysSubdir))
+		}
+		if !configDirExistedPrior {
+			_ = os.Remove(plan.ConfigDir)
+		}
 	}
 
 	if len(toWrite) > 0 {
@@ -363,9 +468,14 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 		}
 
 		// Persist encrypted keyfiles (0600 inside 0700 dirs) and public-only
-		// authorized_keys.json (0600). Roll back newly created files on error.
+		// authorized_keys.json (0600). Roll back newly created/modified files on error.
 		provisioned := make([]ProvisionedKey, 0, len(staged))
 		for _, sk := range staged {
+			if sk.existedPrior && sk.planned.KeyFile != "" {
+				if priorRaw, rErr := os.ReadFile(sk.planned.KeyFile); rErr == nil {
+					overwrittenKeyBytes[sk.planned.KeyFile] = priorRaw
+				}
+			}
 			savedKeyPath, err := auth.SaveEncryptedKey(plan.ConfigDir, sk.kp, pass)
 			if err != nil {
 				rollbackAll()
@@ -391,6 +501,7 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 			rollbackAll()
 			return nil, fmt.Errorf("save authorized_keys.json: %w", err)
 		}
+		regWritten = true
 
 		res.AuthorizedKeysFile = regPath
 		res.Provisioned = provisioned
@@ -407,11 +518,9 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 			})
 			if err != nil {
 				rollbackAll()
-				if plan.inventory != nil && !plan.inventory.RegistryExists && res.AuthorizedKeysFile != "" {
-					_ = os.Remove(res.AuthorizedKeysFile)
-				}
 				return nil, fmt.Errorf("save %s: %w", auth.ClientConfigFile, err)
 			}
+			clientWritten = true
 			res.WorkstationUnlock = &WorkstationUnlockResult{
 				Action:                plan.WorkstationUnlock.Action,
 				Enabled:               true,
@@ -423,7 +532,11 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 		case WorkstationUnlockActionDisable:
 			removed, err := auth.DisableWorkstationUnlock(plan.ConfigDir)
 			if err != nil {
+				rollbackAll()
 				return nil, fmt.Errorf("disable workstation unlock: %w", err)
+			}
+			if removed {
+				clientWritten = true
 			}
 			res.WorkstationUnlock = &WorkstationUnlockResult{
 				Action:           WorkstationUnlockActionDisable,
@@ -448,21 +561,80 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 		}
 	}
 
-	if plan.Service != nil && plan.Service.Action == ServiceActionWrite {
-		if plan.serviceRequest == nil {
-			return nil, fmt.Errorf("%w: planned service action missing install request", ErrInvalidOption)
+	// Write (or preserve under --keep-existing) the OS service unit BEFORE
+	// applying skills so a service unit write failure rolls back all newly
+	// created keystore/client.json files atomically with zero residue.
+	if plan.Service != nil {
+		switch plan.Service.Action {
+		case ServiceActionWrite:
+			if plan.serviceRequest == nil {
+				rollbackAll()
+				return nil, fmt.Errorf("%w: planned service action missing install request", ErrInvalidOption)
+			}
+			svcInstaller := opts.ServiceInstaller
+			if svcInstaller == nil {
+				svcInstaller = DefaultServiceInstaller{}
+			}
+			svcReq := *plan.serviceRequest
+			svcReq.Getenv = getenv
+			svcRes, err := svcInstaller.Install(svcReq)
+			if err != nil {
+				rollbackAll()
+				return nil, fmt.Errorf("install service: %w", err)
+			}
+			res.Service = svcRes
+		case ServiceActionPreserve:
+			res.Service = &ServiceInstallResult{
+				Platform:  plan.Service.Platform,
+				Manager:   plan.Service.Manager,
+				Scope:     plan.Service.Scope,
+				UnitName:  plan.Service.UnitName,
+				UnitPath:  plan.Service.UnitPath,
+				Written:   false,
+				Preserved: true,
+				NextSteps: append([]string(nil), plan.Service.NextSteps...),
+			}
 		}
-		svcInstaller := opts.ServiceInstaller
-		if svcInstaller == nil {
-			svcInstaller = DefaultServiceInstaller{}
-		}
-		svcReq := *plan.serviceRequest
-		svcReq.Getenv = getenv
-		svcRes, err := svcInstaller.Install(svcReq)
+	}
+
+	if plan.Skills != nil {
+		skillsRes, err := applyEmbeddedSkills(plan)
 		if err != nil {
-			return nil, fmt.Errorf("install service: %w", err)
+			return nil, err
 		}
-		res.Service = svcRes
+		res.Skills = skillsRes
+		if skillsRes != nil {
+			res.Warnings = appendUniqueStrings(res.Warnings, skillsRes.Warnings...)
+		}
+	}
+
+	// Run bounded service activation LAST so any partial activation failure or
+	// privilege refusal preserves the valid keystore, skills, and written unit.
+	if plan.Service != nil && plan.Service.Activate && res.Service != nil {
+		actCtx := opts.ServiceContext
+		if actCtx == nil {
+			actCtx = context.Background()
+		}
+		actOpts := ServiceActivationOptions{
+			OS:          res.Service.Platform,
+			Scope:       string(res.Service.Scope),
+			ServicePath: res.Service.UnitPath,
+			UnitName:    res.Service.UnitName,
+			Runner:      opts.ServiceRunner,
+		}
+		if opts.ServiceEUID != nil {
+			actOpts.EUID = *opts.ServiceEUID
+			actOpts.EUIDSet = true
+		} else if plan.intent != nil && plan.intent.serviceEUID != nil {
+			actOpts.EUID = *plan.intent.serviceEUID
+			actOpts.EUIDSet = true
+		}
+		actRes := ActivateService(actCtx, actOpts)
+		res.ServiceActivation = &actRes
+		res.Warnings = appendUniqueStrings(res.Warnings, actRes.Warnings...)
+		if actRes.Error != "" {
+			res.Status = "partial_failure"
+		}
 	}
 
 	if plan.intent != nil {
@@ -474,6 +646,10 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 				return nil, err
 			}
 		}
+	}
+
+	if res.ServiceActivation != nil && res.ServiceActivation.Error != "" {
+		return res, fmt.Errorf("%w: %s", ErrServiceActivationFailed, res.ServiceActivation.Error)
 	}
 
 	return res, nil
@@ -500,50 +676,59 @@ func FormatHuman(w io.Writer, res *InstallResult) error {
 		return formatHumanDryRun(w, res)
 	}
 
-	if _, err := fmt.Fprintf(w, "Initialized alchat keystore in %s\n", res.ConfigDir); err != nil {
-		return err
-	}
-	if res.AuthorizedKeysFile != "" {
-		if _, err := fmt.Fprintf(w, "  authorized_keys: %s\n", res.AuthorizedKeysFile); err != nil {
+	skillsOnly := res.Skills != nil && res.Skills.SkillsOnly
+	if skillsOnly {
+		if _, err := fmt.Fprintln(w, "Reconciled embedded alchat skills (skills-only mode; keystore and OS services untouched)"); err != nil {
 			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(w, "Initialized alchat keystore in %s\n", res.ConfigDir); err != nil {
+			return err
+		}
+		if res.AuthorizedKeysFile != "" {
+			if _, err := fmt.Fprintf(w, "  authorized_keys: %s\n", res.AuthorizedKeysFile); err != nil {
+				return err
+			}
 		}
 	}
 
-	if len(res.Provisioned) == 0 {
-		if len(res.Preserved) > 0 {
-			if _, err := fmt.Fprintln(w, "\nNo new harness keypairs were generated (existing identities preserved)."); err != nil {
-				return err
+	if !skillsOnly {
+		if len(res.Provisioned) == 0 {
+			if len(res.Preserved) > 0 {
+				if _, err := fmt.Fprintln(w, "\nNo new harness keypairs were generated (existing identities preserved)."); err != nil {
+					return err
+				}
+			} else {
+				if _, err := fmt.Fprintln(w, "\nNo harness keypairs were generated."); err != nil {
+					return err
+				}
 			}
 		} else {
-			if _, err := fmt.Fprintln(w, "\nNo harness keypairs were generated."); err != nil {
+			if _, err := fmt.Fprintf(w, "\nProvisioned %d harness keypair(s):\n", len(res.Provisioned)); err != nil {
 				return err
 			}
-		}
-	} else {
-		if _, err := fmt.Fprintf(w, "\nProvisioned %d harness keypair(s):\n", len(res.Provisioned)); err != nil {
-			return err
-		}
-		for _, p := range res.Provisioned {
-			harness := p.Harness
-			if harness == "" {
-				harness = "-"
+			for _, p := range res.Provisioned {
+				harness := p.Harness
+				if harness == "" {
+					harness = "-"
+				}
+				if _, err := fmt.Fprintf(w, "  - %s (harness=%s, rooms=%s, fingerprint=%s)\n",
+					p.KeyID, harness, strings.Join(p.AllowedRooms, ","), p.Fingerprint); err != nil {
+					return err
+				}
+				if _, err := fmt.Fprintf(w, "    key_file: %s\n", p.KeyFile); err != nil {
+					return err
+				}
+				if _, err := fmt.Fprintf(w, "    status:   %s\n", p.Usage.StatusCommand); err != nil {
+					return err
+				}
+				if _, err := fmt.Fprintf(w, "    say:      %s\n", p.Usage.SayCommand); err != nil {
+					return err
+				}
 			}
-			if _, err := fmt.Fprintf(w, "  - %s (harness=%s, rooms=%s, fingerprint=%s)\n",
-				p.KeyID, harness, strings.Join(p.AllowedRooms, ","), p.Fingerprint); err != nil {
+			if _, err := fmt.Fprintln(w, "\nPassphrase reminder: unlock keys via ALCHAT_PASSPHRASE_FD, a 0600 ALCHAT_PASSPHRASE_FILE, or ALCHAT_PASSPHRASE (never CLI flags)."); err != nil {
 				return err
 			}
-			if _, err := fmt.Fprintf(w, "    key_file: %s\n", p.KeyFile); err != nil {
-				return err
-			}
-			if _, err := fmt.Fprintf(w, "    status:   %s\n", p.Usage.StatusCommand); err != nil {
-				return err
-			}
-			if _, err := fmt.Fprintf(w, "    say:      %s\n", p.Usage.SayCommand); err != nil {
-				return err
-			}
-		}
-		if _, err := fmt.Fprintln(w, "\nPassphrase reminder: unlock keys via ALCHAT_PASSPHRASE_FD, a 0600 ALCHAT_PASSPHRASE_FILE, or ALCHAT_PASSPHRASE (never CLI flags)."); err != nil {
-			return err
 		}
 	}
 
@@ -597,22 +782,79 @@ func FormatHuman(w io.Writer, res *InstallResult) error {
 		}
 	}
 
+	if res.Skills != nil {
+		if res.Skills.Skipped {
+			if _, err := fmt.Fprintln(w, "\nEmbedded skills: skipped (--no-skills)."); err != nil {
+				return err
+			}
+		} else if len(res.Skills.Destinations) > 0 || len(res.Skills.Unsupported) > 0 {
+			if _, err := fmt.Fprintf(w, "\nEmbedded skills (%s):\n", shortBundleVersion(res.Skills.BundleVersion)); err != nil {
+				return err
+			}
+			for _, dest := range res.Skills.Destinations {
+				c := countSkillActions(dest.Skills)
+				if _, err := fmt.Fprintf(w, "  - %s (harnesses=%s): installed=%d upgraded=%d unchanged=%d preserved=%d\n",
+					dest.DestDir, strings.Join(dest.Harnesses, ","), c.installed, c.upgraded, c.unchanged, c.preserved); err != nil {
+					return err
+				}
+			}
+			for _, u := range res.Skills.Unsupported {
+				if _, err := fmt.Fprintf(w, "  - %s: unsupported automatic destination (manual install needed)\n", u.Harness); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
 	if res.Service != nil {
-		if _, err := fmt.Fprintf(w, "\nInstalled %s service unit (%s):\n", res.Service.Manager, res.Service.Scope); err != nil {
-			return err
+		if res.Service.Preserved {
+			if _, err := fmt.Fprintf(w, "\nPreserved existing %s service unit (%s):\n", res.Service.Manager, res.Service.Scope); err != nil {
+				return err
+			}
+		} else {
+			if _, err := fmt.Fprintf(w, "\nInstalled %s service unit (%s):\n", res.Service.Manager, res.Service.Scope); err != nil {
+				return err
+			}
 		}
 		if _, err := fmt.Fprintf(w, "  unit_path: %s\n", res.Service.UnitPath); err != nil {
 			return err
 		}
-		if len(res.Service.NextSteps) > 0 {
-			if _, err := fmt.Fprintln(w, "  next steps:"); err != nil {
-				return err
-			}
-			for _, step := range res.Service.NextSteps {
-				if _, err := fmt.Fprintf(w, "    %s\n", step); err != nil {
+		if res.ServiceActivation == nil || !res.ServiceActivation.Active {
+			if len(res.Service.NextSteps) > 0 {
+				if _, err := fmt.Fprintln(w, "  next steps:"); err != nil {
 					return err
 				}
+				for _, step := range res.Service.NextSteps {
+					if _, err := fmt.Fprintf(w, "    %s\n", step); err != nil {
+						return err
+					}
+				}
 			}
+		}
+	}
+
+	if res.ServiceActivation != nil {
+		if _, err := fmt.Fprintf(w, "\nService activation (%s):\n", res.ServiceActivation.Action); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "  active:          %t\n", res.ServiceActivation.Active); err != nil {
+			return err
+		}
+		if res.ServiceActivation.AlreadyRunning {
+			if _, err := fmt.Fprintln(w, "  already_running: true (existing daemon preserved without restarting)"); err != nil {
+				return err
+			}
+		}
+		if res.ServiceActivation.Error != "" {
+			if _, err := fmt.Fprintf(w, "  error:           %s\n", res.ServiceActivation.Error); err != nil {
+				return err
+			}
+		}
+	}
+
+	if res.EquivalentCommand != "" {
+		if _, err := fmt.Fprintf(w, "\nEquivalent non-interactive command:\n  %s\n", res.EquivalentCommand); err != nil {
+			return err
 		}
 	}
 
@@ -689,11 +931,57 @@ func formatHumanDryRun(w io.Writer, res *InstallResult) error {
 		}
 	}
 
-	if plan.Service != nil && plan.Service.Action == ServiceActionWrite {
-		if _, err := fmt.Fprintf(w, "\nPlanned %s service unit (%s):\n", plan.Service.Manager, plan.Service.Scope); err != nil {
-			return err
+	if plan.Skills != nil {
+		if plan.Skills.Skipped {
+			if _, err := fmt.Fprintln(w, "\nPlanned embedded skills: skipped (--no-skills)"); err != nil {
+				return err
+			}
+		} else if len(plan.Skills.Destinations) > 0 || len(plan.Skills.Unsupported) > 0 {
+			if _, err := fmt.Fprintf(w, "\nPlanned embedded skills (%s):\n", shortBundleVersion(plan.Skills.BundleVersion)); err != nil {
+				return err
+			}
+			for _, dest := range plan.Skills.Destinations {
+				c := countSkillActions(dest.Skills)
+				if _, err := fmt.Fprintf(w, "  - %s (harnesses=%s): install=%d upgrade=%d unchanged=%d preserve=%d\n",
+					dest.DestDir, strings.Join(dest.Harnesses, ","), c.installed, c.upgraded, c.unchanged, c.preserved); err != nil {
+					return err
+				}
+			}
+			for _, u := range plan.Skills.Unsupported {
+				if _, err := fmt.Fprintf(w, "  - %s: unsupported automatic destination (manual install needed)\n", u.Harness); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if plan.Service != nil && (plan.Service.Action == ServiceActionWrite || plan.Service.Action == ServiceActionPreserve) {
+		if plan.Service.Action == ServiceActionPreserve {
+			if _, err := fmt.Fprintf(w, "\nPlanned %s service unit (%s): preserve existing\n", plan.Service.Manager, plan.Service.Scope); err != nil {
+				return err
+			}
+		} else {
+			if _, err := fmt.Fprintf(w, "\nPlanned %s service unit (%s):\n", plan.Service.Manager, plan.Service.Scope); err != nil {
+				return err
+			}
 		}
 		if _, err := fmt.Fprintf(w, "  unit_path: %s\n", plan.Service.UnitPath); err != nil {
+			return err
+		}
+		if plan.Service.Activate && plan.Service.Activation != nil {
+			if _, err := fmt.Fprintf(w, "  activation: %s\n", plan.Service.Activation.Action); err != nil {
+				return err
+			}
+			if plan.Service.Activation.Error != "" {
+				if _, err := fmt.Fprintf(w, "  error:      %s\n", plan.Service.Activation.Error); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if res.EquivalentCommand != "" {
+		if _, err := fmt.Fprintf(w, "\nEquivalent non-interactive command:\n  %s\n", res.EquivalentCommand); err != nil {
 			return err
 		}
 	}
