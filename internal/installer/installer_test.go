@@ -926,3 +926,445 @@ func TestServiceInstallerCrossPlatformAndCustomHook(t *testing.T) {
 		t.Fatalf("invalid JSON output: %v\n%s", err, jbuf.String())
 	}
 }
+
+func TestInstallerRelativePathsResolvedToAbsoluteAcrossAllPlatforms(t *testing.T) {
+	root := t.TempDir()
+	workDir := filepath.Join(root, "work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatalf("mkdir workDir: %v", err)
+	}
+	fakeHome := filepath.Join(root, "home")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatalf("mkdir fakeHome: %v", err)
+	}
+	passFile := writePassphraseFile(t, root, "rel-pass.txt", "SYNTH_REL_PATH_PASS_8877", 0o600)
+
+	t.Chdir(workDir)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
+	}
+
+	cases := []struct {
+		name           string
+		goos           string
+		scope          ServiceScope
+		relCfg         string
+		relBin         string
+		sockInput      string
+		wantSockSubstr string
+		relSvcDir      string
+	}{
+		{
+			name:           "linux_user_rel_sock",
+			goos:           "linux",
+			scope:          ServiceScopeUser,
+			relCfg:         "./relcfg-linux-user",
+			relBin:         "./bin/alchat",
+			sockInput:      "./run/live.sock",
+			wantSockSubstr: filepath.Join(cwd, "run", "live.sock"),
+			relSvcDir:      "./svc-linux-user",
+		},
+		{
+			name:           "linux_user_specifier_sock",
+			goos:           "linux",
+			scope:          ServiceScopeUser,
+			relCfg:         "relcfg-linux-spec",
+			relBin:         "./bin/alchat",
+			sockInput:      "%t/custom-alchat/live.sock",
+			wantSockSubstr: "--socket %t/custom-alchat/live.sock",
+			relSvcDir:      "./svc-linux-spec",
+		},
+		{
+			name:           "linux_system",
+			goos:           "linux",
+			scope:          ServiceScopeSystem,
+			relCfg:         "./relcfg-linux-sys",
+			relBin:         "./bin/alchat",
+			sockInput:      "",
+			wantSockSubstr: "--socket /run/alchat/live.sock",
+			relSvcDir:      "./svc-linux-sys",
+		},
+		{
+			name:           "darwin_user",
+			goos:           "darwin",
+			scope:          ServiceScopeUser,
+			relCfg:         "./relcfg-darwin",
+			relBin:         "./bin/alchat",
+			sockInput:      "./run/mac.sock",
+			wantSockSubstr: filepath.Join(cwd, "run", "mac.sock"),
+			relSvcDir:      "./svc-darwin",
+		},
+		{
+			name:           "openbsd_system",
+			goos:           "openbsd",
+			scope:          ServiceScopeSystem,
+			relCfg:         "./relcfg-openbsd",
+			relBin:         "./bin/alchat",
+			sockInput:      "./run/obsd.sock",
+			wantSockSubstr: filepath.Join(cwd, "run", "obsd.sock"),
+			relSvcDir:      "./svc-openbsd",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := Run(Options{
+				Scanner:        Scanner{HomeDir: fakeHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: tc.goos},
+				ConfigDir:      tc.relCfg,
+				Harnesses:      []string{"claude-code"},
+				NonInteractive: true,
+				InstallService: true,
+				ServiceScope:   tc.scope,
+				ServiceDir:     tc.relSvcDir,
+				BinaryPath:     tc.relBin,
+				SocketPath:     tc.sockInput,
+				GOOS:           tc.goos,
+				LookupEnv: func(k string) (string, bool) {
+					if k == auth.EnvPassphraseFile {
+						return passFile, true
+					}
+					return "", false
+				},
+				HomeDir: func() (string, error) { return fakeHome, nil },
+			})
+			if err != nil {
+				t.Fatalf("Run(%s) failed: %v", tc.name, err)
+			}
+
+			wantCfg := filepath.Join(cwd, filepath.Clean(tc.relCfg))
+			wantBin := filepath.Join(cwd, filepath.Clean(tc.relBin))
+			wantSvcDir := filepath.Join(cwd, filepath.Clean(tc.relSvcDir))
+			relBase := filepath.Clean(tc.relCfg)
+
+			if !filepath.IsAbs(res.ConfigDir) || res.ConfigDir != wantCfg {
+				t.Fatalf("res.ConfigDir = %q, want absolute %q", res.ConfigDir, wantCfg)
+			}
+			if res.AuthorizedKeysFile != filepath.Join(wantCfg, "authorized_keys.json") {
+				t.Fatalf("res.AuthorizedKeysFile = %q, want %q", res.AuthorizedKeysFile, filepath.Join(wantCfg, "authorized_keys.json"))
+			}
+			if len(res.Provisioned) != 1 {
+				t.Fatalf("expected 1 provisioned key, got %d", len(res.Provisioned))
+			}
+			p := res.Provisioned[0]
+			if p.KeyFile != filepath.Join(wantCfg, "keys", "claude-code.key.enc") {
+				t.Fatalf("KeyFile = %q, want %q", p.KeyFile, filepath.Join(wantCfg, "keys", "claude-code.key.enc"))
+			}
+			if p.Usage.ConfigDir != wantCfg {
+				t.Fatalf("Usage.ConfigDir = %q, want %q", p.Usage.ConfigDir, wantCfg)
+			}
+			for label, cmdStr := range map[string]string{
+				"EnvExample":    p.Usage.EnvExample,
+				"StatusCommand": p.Usage.StatusCommand,
+				"SayCommand":    p.Usage.SayCommand,
+			} {
+				if !strings.Contains(cmdStr, "ALCHAT_CONFIG_DIR="+wantCfg) {
+					t.Fatalf("%s = %q, want absolute ALCHAT_CONFIG_DIR=%s", label, cmdStr, wantCfg)
+				}
+				if strings.Contains(cmdStr, "ALCHAT_CONFIG_DIR="+relBase+" ") || strings.Contains(cmdStr, "./"+relBase) {
+					t.Fatalf("%s leaked unresolved relative config dir: %q", label, cmdStr)
+				}
+			}
+
+			if res.Service == nil || !filepath.IsAbs(res.Service.UnitPath) || filepath.Dir(res.Service.UnitPath) != wantSvcDir {
+				t.Fatalf("unexpected res.Service: %+v (want dir %q)", res.Service, wantSvcDir)
+			}
+			unitRaw, err := os.ReadFile(res.Service.UnitPath)
+			if err != nil {
+				t.Fatalf("read unit %s: %v", res.Service.UnitPath, err)
+			}
+			unit := string(unitRaw)
+			if !strings.Contains(unit, wantCfg) {
+				t.Fatalf("%s unit missing resolved absolute config_dir %q:\n%s", tc.name, wantCfg, unit)
+			}
+			if !strings.Contains(unit, wantBin) {
+				t.Fatalf("%s unit missing resolved absolute binary_path %q:\n%s", tc.name, wantBin, unit)
+			}
+			if !strings.Contains(unit, tc.wantSockSubstr) {
+				t.Fatalf("%s unit missing expected socket %q:\n%s", tc.name, tc.wantSockSubstr, unit)
+			}
+			for _, forbidden := range []string{
+				"--config-dir " + relBase,
+				"--config-dir ./" + relBase,
+				"<string>" + relBase + "</string>",
+				"<string>./" + relBase + "</string>",
+				"./bin/alchat",
+				"./run/",
+				"%%t/",
+			} {
+				if strings.Contains(unit, forbidden) {
+					t.Fatalf("%s unit contains forbidden relative/escaped token %q:\n%s", tc.name, forbidden, unit)
+				}
+			}
+			if tc.goos == "darwin" {
+				var doc any
+				if err := xml.Unmarshal(unitRaw, &doc); err != nil {
+					t.Fatalf("darwin plist XML invalid: %v\n%s", err, unit)
+				}
+				if len(res.Service.NextSteps) == 0 || !strings.Contains(res.Service.NextSteps[0], res.Service.UnitPath) {
+					t.Fatalf("darwin next_steps expected absolute unit path %q, got %v", res.Service.UnitPath, res.Service.NextSteps)
+				}
+			}
+		})
+	}
+
+	// Relative ALCHAT_CONFIG_DIR env var also resolves to absolute path.
+	envRes, err := Run(Options{
+		Scanner:        Scanner{HomeDir: fakeHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: "linux"},
+		Harnesses:      []string{"codex"},
+		NonInteractive: true,
+		LookupEnv: func(k string) (string, bool) {
+			switch k {
+			case auth.EnvConfigDir:
+				return "./env-relcfg", true
+			case auth.EnvPassphraseFile:
+				return passFile, true
+			default:
+				return "", false
+			}
+		},
+		HomeDir: func() (string, error) { return fakeHome, nil },
+	})
+	if err != nil {
+		t.Fatalf("ALCHAT_CONFIG_DIR relative Run failed: %v", err)
+	}
+	wantEnvCfg := filepath.Join(cwd, "env-relcfg")
+	if envRes.ConfigDir != wantEnvCfg {
+		t.Fatalf("envRes.ConfigDir = %q, want %q", envRes.ConfigDir, wantEnvCfg)
+	}
+
+	// Systemd socket specifier on non-Linux fails closed before writing keys.
+	badSpecCfg := filepath.Join(cwd, "bad-spec-cfg")
+	if _, err := Run(Options{
+		Scanner:        Scanner{HomeDir: fakeHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: "darwin"},
+		ConfigDir:      badSpecCfg,
+		Harnesses:      []string{"claude-code"},
+		NonInteractive: true,
+		InstallService: true,
+		ServiceDir:     filepath.Join(cwd, "bad-spec-svc"),
+		SocketPath:     "%t/alchat/live.sock",
+		GOOS:           "darwin",
+		LookupEnv: func(k string) (string, bool) {
+			if k == auth.EnvPassphraseFile {
+				return passFile, true
+			}
+			return "", false
+		},
+		HomeDir: func() (string, error) { return fakeHome, nil },
+	}); !errors.Is(err, ErrInvalidOption) {
+		t.Fatalf("darwin systemd specifier expected ErrInvalidOption, got %v", err)
+	}
+	if _, statErr := os.Lstat(badSpecCfg); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rejected darwin specifier must not create %s (err=%v)", badSpecCfg, statErr)
+	}
+}
+
+func TestDefaultServiceInstallerRejectsRelativePaths(t *testing.T) {
+	root := t.TempDir()
+	absCfg := filepath.Join(root, "cfg")
+	absBin := "/usr/local/bin/alchat"
+
+	badCases := []struct {
+		name string
+		req  ServiceInstallRequest
+	}{
+		{
+			name: "linux_relative_config_dir",
+			req:  ServiceInstallRequest{GOOS: "linux", Scope: ServiceScopeUser, ServiceDir: filepath.Join(root, "s1"), ConfigDir: "relcfg", BinaryPath: absBin},
+		},
+		{
+			name: "darwin_relative_config_dir",
+			req:  ServiceInstallRequest{GOOS: "darwin", Scope: ServiceScopeUser, ServiceDir: filepath.Join(root, "s2"), ConfigDir: "./relcfg", BinaryPath: absBin},
+		},
+		{
+			name: "openbsd_relative_config_dir",
+			req:  ServiceInstallRequest{GOOS: "openbsd", Scope: ServiceScopeSystem, ServiceDir: filepath.Join(root, "s3"), ConfigDir: "../relcfg", BinaryPath: absBin},
+		},
+		{
+			name: "linux_relative_binary_path",
+			req:  ServiceInstallRequest{GOOS: "linux", Scope: ServiceScopeUser, ServiceDir: filepath.Join(root, "s4"), ConfigDir: absCfg, BinaryPath: "./bin/alchat"},
+		},
+		{
+			name: "darwin_relative_binary_path",
+			req:  ServiceInstallRequest{GOOS: "darwin", Scope: ServiceScopeUser, ServiceDir: filepath.Join(root, "s5"), ConfigDir: absCfg, BinaryPath: "alchat"},
+		},
+		{
+			name: "openbsd_relative_binary_path",
+			req:  ServiceInstallRequest{GOOS: "openbsd", Scope: ServiceScopeSystem, ServiceDir: filepath.Join(root, "s6"), ConfigDir: absCfg, BinaryPath: "./alchat"},
+		},
+		{
+			name: "linux_relative_socket_path",
+			req:  ServiceInstallRequest{GOOS: "linux", Scope: ServiceScopeUser, ServiceDir: filepath.Join(root, "s7"), ConfigDir: absCfg, BinaryPath: absBin, SocketPath: "./live.sock"},
+		},
+		{
+			name: "darwin_relative_socket_path",
+			req:  ServiceInstallRequest{GOOS: "darwin", Scope: ServiceScopeUser, ServiceDir: filepath.Join(root, "s8"), ConfigDir: absCfg, BinaryPath: absBin, SocketPath: "run/live.sock"},
+		},
+		{
+			name: "openbsd_relative_socket_path",
+			req:  ServiceInstallRequest{GOOS: "openbsd", Scope: ServiceScopeSystem, ServiceDir: filepath.Join(root, "s9"), ConfigDir: absCfg, BinaryPath: absBin, SocketPath: "live.sock"},
+		},
+		{
+			name: "darwin_systemd_specifier_socket_rejected",
+			req:  ServiceInstallRequest{GOOS: "darwin", Scope: ServiceScopeUser, ServiceDir: filepath.Join(root, "s10"), ConfigDir: absCfg, BinaryPath: absBin, SocketPath: "%t/alchat/live.sock"},
+		},
+		{
+			name: "openbsd_systemd_specifier_socket_rejected",
+			req:  ServiceInstallRequest{GOOS: "openbsd", Scope: ServiceScopeSystem, ServiceDir: filepath.Join(root, "s11"), ConfigDir: absCfg, BinaryPath: absBin, SocketPath: "%t/alchat/live.sock"},
+		},
+		{
+			name: "linux_systemd_specifier_traversal_rejected",
+			req:  ServiceInstallRequest{GOOS: "linux", Scope: ServiceScopeUser, ServiceDir: filepath.Join(root, "s12"), ConfigDir: absCfg, BinaryPath: absBin, SocketPath: "%t/../escape.sock"},
+		},
+		{
+			name: "linux_double_percent_socket_rejected",
+			req:  ServiceInstallRequest{GOOS: "linux", Scope: ServiceScopeUser, ServiceDir: filepath.Join(root, "s13"), ConfigDir: absCfg, BinaryPath: absBin, SocketPath: "%%t/alchat/live.sock"},
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := (DefaultServiceInstaller{}).Install(tc.req); !errors.Is(err, ErrInvalidOption) {
+				t.Fatalf("%s: got err=%v, want ErrInvalidOption", tc.name, err)
+			}
+			if entries, err := os.ReadDir(tc.req.ServiceDir); err == nil && len(entries) > 0 {
+				t.Fatalf("%s: rejected Install must not write service units, found %v", tc.name, entries)
+			}
+		})
+	}
+
+	// Explicit Linux systemd specifiers (%t/... and %h/...) are accepted and preserved unescaped.
+	for _, spec := range []string{"%t/alchat/live.sock", "%h/.local/share/alchat/live.sock"} {
+		svcDir := filepath.Join(root, "spec-"+strings.ReplaceAll(spec[:2], "%", ""))
+		res, err := (DefaultServiceInstaller{}).Install(ServiceInstallRequest{
+			GOOS:       "linux",
+			Scope:      ServiceScopeUser,
+			ServiceDir: svcDir,
+			ConfigDir:  absCfg,
+			BinaryPath: absBin,
+			SocketPath: spec,
+		})
+		if err != nil {
+			t.Fatalf("linux specifier %q unexpectedly failed: %v", spec, err)
+		}
+		raw, err := os.ReadFile(res.UnitPath)
+		if err != nil {
+			t.Fatalf("read unit: %v", err)
+		}
+		if !strings.Contains(string(raw), "--socket "+spec+" ") {
+			t.Fatalf("linux unit did not preserve specifier %q:\n%s", spec, string(raw))
+		}
+	}
+}
+
+func TestInstallerAllDetectedZeroHarnessesFailClosed(t *testing.T) {
+	root := t.TempDir()
+	emptyHome := filepath.Join(root, "empty-home")
+	if err := os.MkdirAll(emptyHome, 0o700); err != nil {
+		t.Fatalf("mkdir emptyHome: %v", err)
+	}
+	passFile := writePassphraseFile(t, root, "pass.txt", "SYNTH_F02_PASS_1122", 0o600)
+	lookupEnv := func(k string) (string, bool) {
+		if k == auth.EnvPassphraseFile {
+			return passFile, true
+		}
+		return "", false
+	}
+
+	// 1. --all-detected (WITHOUT --non-interactive) on a 0-harness host fails closed.
+	cfgNoSvc := filepath.Join(root, "empty-cfg-nosvc")
+	_, err := Run(Options{
+		Scanner:        Scanner{HomeDir: emptyHome, HomeDirExplicit: true, PathDirs: []string{}},
+		ConfigDir:      cfgNoSvc,
+		AllDetected:    true,
+		NonInteractive: false,
+		LookupEnv:      lookupEnv,
+		HomeDir:        func() (string, error) { return emptyHome, nil },
+	})
+	if !errors.Is(err, ErrNoHarnessesSelected) {
+		t.Fatalf("--all-detected (interactive default) on 0-harness host: got err=%v, want ErrNoHarnessesSelected", err)
+	}
+	if _, statErr := os.Lstat(cfgNoSvc); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("0-harness --all-detected must not create configDir %s (err=%v)", cfgNoSvc, statErr)
+	}
+
+	// 2. --all-detected --install-service (WITHOUT --non-interactive) on a 0-harness host
+	// fails closed BEFORE creating keystore or writing any service unit.
+	cfgWithSvc := filepath.Join(root, "empty-cfg-svc")
+	svcDir := filepath.Join(root, "empty-svc")
+	_, err = Run(Options{
+		Scanner:        Scanner{HomeDir: emptyHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: "linux"},
+		ConfigDir:      cfgWithSvc,
+		AllDetected:    true,
+		NonInteractive: false,
+		InstallService: true,
+		ServiceScope:   ServiceScopeUser,
+		ServiceDir:     svcDir,
+		GOOS:           "linux",
+		LookupEnv:      lookupEnv,
+		HomeDir:        func() (string, error) { return emptyHome, nil },
+	})
+	if !errors.Is(err, ErrNoHarnessesSelected) {
+		t.Fatalf("--all-detected --install-service on 0-harness host: got err=%v, want ErrNoHarnessesSelected", err)
+	}
+	if _, statErr := os.Lstat(cfgWithSvc); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("0-harness --all-detected --install-service must not create %s (err=%v)", cfgWithSvc, statErr)
+	}
+	if entries, readErr := os.ReadDir(svcDir); readErr == nil && len(entries) > 0 {
+		t.Fatalf("0-harness --all-detected --install-service must not write unit files, found %v", entries)
+	}
+
+	// 3. Interactive "none" + --install-service against an uninitialized configDir fails closed.
+	cfgInteractiveNone := filepath.Join(root, "interactive-none-cfg")
+	svcInteractiveNone := filepath.Join(root, "interactive-none-svc")
+	_, err = Run(Options{
+		Scanner:        Scanner{HomeDir: emptyHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: "linux"},
+		ConfigDir:      cfgInteractiveNone,
+		InstallService: true,
+		ServiceScope:   ServiceScopeUser,
+		ServiceDir:     svcInteractiveNone,
+		GOOS:           "linux",
+		Stdin:          strings.NewReader("none\n"),
+		PromptOut:      io.Discard,
+		LookupEnv:      lookupEnv,
+		HomeDir:        func() (string, error) { return emptyHome, nil },
+	})
+	if !errors.Is(err, ErrNoHarnessesSelected) {
+		t.Fatalf("interactive none + --install-service on uninitialized configDir: got err=%v, want ErrNoHarnessesSelected", err)
+	}
+	if entries, readErr := os.ReadDir(svcInteractiveNone); readErr == nil && len(entries) > 0 {
+		t.Fatalf("interactive none + --install-service on uninitialized configDir must not write unit files, found %v", entries)
+	}
+
+	// 4. Interactive "none" + --install-service against an ALREADY-initialized configDir succeeds.
+	cfgPreInit := filepath.Join(root, "preinit-cfg")
+	if _, err := Run(Options{
+		Scanner:        Scanner{HomeDir: emptyHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: "linux"},
+		ConfigDir:      cfgPreInit,
+		Harnesses:      []string{"claude-code"},
+		NonInteractive: true,
+		LookupEnv:      lookupEnv,
+		HomeDir:        func() (string, error) { return emptyHome, nil },
+	}); err != nil {
+		t.Fatalf("pre-init Run failed: %v", err)
+	}
+	svcPreInit := filepath.Join(root, "preinit-svc")
+	preRes, err := Run(Options{
+		Scanner:        Scanner{HomeDir: emptyHome, HomeDirExplicit: true, PathDirs: []string{}, GOOS: "linux"},
+		ConfigDir:      cfgPreInit,
+		InstallService: true,
+		ServiceScope:   ServiceScopeUser,
+		ServiceDir:     svcPreInit,
+		GOOS:           "linux",
+		Stdin:          strings.NewReader("none\n"),
+		PromptOut:      io.Discard,
+		LookupEnv:      lookupEnv,
+		HomeDir:        func() (string, error) { return emptyHome, nil },
+	})
+	if err != nil {
+		t.Fatalf("interactive none + --install-service on pre-initialized configDir failed: %v", err)
+	}
+	if preRes.Service == nil || !preRes.Service.Written {
+		t.Fatalf("expected service unit written for pre-initialized configDir, got %+v", preRes.Service)
+	}
+}

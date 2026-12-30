@@ -109,13 +109,39 @@ func (DefaultServiceInstaller) Install(req ServiceInstallRequest) (*ServiceInsta
 	}
 	sockPath := strings.TrimSpace(req.SocketPath)
 
-	for name, val := range map[string]string{
-		"binary_path": binPath,
-		"config_dir":  cfgDir,
-		"socket_path": sockPath,
+	for _, field := range []struct {
+		name string
+		val  string
+	}{
+		{"binary_path", binPath},
+		{"config_dir", cfgDir},
+		{"socket_path", sockPath},
+		{"service_dir", strings.TrimSpace(req.ServiceDir)},
 	} {
-		if containsControlChars(val) {
-			return nil, fmt.Errorf("%w: %s contains disallowed control characters", ErrInvalidOption, name)
+		if containsControlChars(field.val) {
+			return nil, fmt.Errorf("%w: %s contains disallowed control characters", ErrInvalidOption, field.name)
+		}
+	}
+
+	if !filepath.IsAbs(binPath) {
+		return nil, fmt.Errorf("%w: binary_path must be an absolute path: %q", ErrInvalidOption, binPath)
+	}
+	binPath = filepath.Clean(binPath)
+
+	if !filepath.IsAbs(cfgDir) {
+		return nil, fmt.Errorf("%w: config_dir must be an absolute path: %q", ErrInvalidOption, cfgDir)
+	}
+	cfgDir = filepath.Clean(cfgDir)
+
+	if sockPath != "" {
+		if isSystemdSpecifierPath(sockPath) {
+			if goos != "linux" {
+				return nil, fmt.Errorf("%w: systemd socket_path specifier %q is only supported on linux", ErrInvalidOption, sockPath)
+			}
+		} else if !filepath.IsAbs(sockPath) {
+			return nil, fmt.Errorf("%w: socket_path must be an absolute path: %q", ErrInvalidOption, sockPath)
+		} else {
+			sockPath = filepath.Clean(sockPath)
 		}
 	}
 
@@ -186,6 +212,11 @@ func (DefaultServiceInstaller) Install(req ServiceInstallRequest) (*ServiceInsta
 		unitDir = strings.TrimSpace(req.ServiceDir)
 		if unitDir == "" {
 			unitDir = "/etc/rc.d"
+		} else {
+			unitDir, err = filepath.Abs(unitDir)
+			if err != nil {
+				return nil, fmt.Errorf("resolve service directory %q: %w", req.ServiceDir, err)
+			}
 		}
 		content = renderOpenBSDRCD(scope, binPath, cfgDir, sockPath)
 		nextSteps = []string{
@@ -215,23 +246,23 @@ func (DefaultServiceInstaller) Install(req ServiceInstallRequest) (*ServiceInsta
 
 func resolveLinuxSystemdDir(explicit string, scope ServiceScope, homeDir string, getenv func(string) string) (string, error) {
 	if strings.TrimSpace(explicit) != "" {
-		return filepath.Clean(explicit), nil
+		return filepath.Abs(explicit)
 	}
 	if scope == ServiceScopeSystem {
 		return "/etc/systemd/system", nil
 	}
 	if xdg := strings.TrimSpace(getenv(auth.EnvXDGConfigHome)); xdg != "" {
-		return filepath.Join(filepath.Clean(xdg), "systemd", "user"), nil
+		return filepath.Abs(filepath.Join(filepath.Clean(xdg), "systemd", "user"))
 	}
 	if strings.TrimSpace(homeDir) == "" {
 		return "", fmt.Errorf("%w: unable to determine home directory for user systemd unit (pass --service-dir)", ErrInvalidOption)
 	}
-	return filepath.Join(filepath.Clean(homeDir), ".config", "systemd", "user"), nil
+	return filepath.Abs(filepath.Join(filepath.Clean(homeDir), ".config", "systemd", "user"))
 }
 
 func resolveDarwinLaunchdDir(explicit string, scope ServiceScope, homeDir string) (string, error) {
 	if strings.TrimSpace(explicit) != "" {
-		return filepath.Clean(explicit), nil
+		return filepath.Abs(explicit)
 	}
 	if scope == ServiceScopeSystem {
 		return "/Library/LaunchDaemons", nil
@@ -239,14 +270,14 @@ func resolveDarwinLaunchdDir(explicit string, scope ServiceScope, homeDir string
 	if strings.TrimSpace(homeDir) == "" {
 		return "", fmt.Errorf("%w: unable to determine home directory for LaunchAgent plist (pass --service-dir)", ErrInvalidOption)
 	}
-	return filepath.Join(filepath.Clean(homeDir), "Library", "LaunchAgents"), nil
+	return filepath.Abs(filepath.Join(filepath.Clean(homeDir), "Library", "LaunchAgents"))
 }
 
 func renderSystemdUnit(scope ServiceScope, binPath, cfgDir, sockPath string) []byte {
 	var execArgs []string
 	execArgs = append(execArgs, systemdQuote(binPath), "serve", "--config-dir", systemdQuote(cfgDir))
 	if sockPath != "" {
-		execArgs = append(execArgs, "--socket", systemdQuote(sockPath))
+		execArgs = append(execArgs, "--socket", systemdQuoteSocketPath(sockPath))
 	} else if scope == ServiceScopeUser {
 		execArgs = append(execArgs, "--socket", "%t/alchat/live.sock")
 	} else {
@@ -440,6 +471,48 @@ func containsControlChars(s string) bool {
 		}
 	}
 	return false
+}
+
+// isSystemdSpecifierPath reports whether p starts with an explicit systemd
+// single-letter path specifier (such as "%t/alchat/live.sock" or
+// "%h/.local/alchat/live.sock") and contains no parent-directory ("..")
+// traversal segments.
+func isSystemdSpecifierPath(p string) bool {
+	if len(p) < 4 || p[0] != '%' || p[2] != '/' {
+		return false
+	}
+	c := p[1]
+	if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+		return false
+	}
+	tail := strings.TrimLeft(p[2:], "/")
+	if tail == "" {
+		return false
+	}
+	for _, seg := range strings.Split(tail, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func systemdQuoteSocketPath(s string) string {
+	if !isSystemdSpecifierPath(s) {
+		return systemdQuote(s)
+	}
+	prefix := s[:2]
+	rest := s[2:]
+	needsQuote := strings.ContainsAny(rest, " \t\"'\\$")
+	escapedRest := strings.ReplaceAll(rest, "\\", "\\\\")
+	escapedRest = strings.ReplaceAll(escapedRest, "\"", "\\\"")
+	escapedRest = strings.ReplaceAll(escapedRest, "%", "%%")
+	escapedRest = strings.ReplaceAll(escapedRest, "$", "$$")
+	combined := prefix + escapedRest
+	if needsQuote {
+		return "\"" + combined + "\""
+	}
+	return combined
 }
 
 func systemdQuote(s string) string {

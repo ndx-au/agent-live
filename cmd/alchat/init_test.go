@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -513,4 +514,236 @@ func TestInitRealBinaryKnownBadControls(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestInitRelativeConfigDirResolvedAbsoluteRealBinary(t *testing.T) {
+	bin := buildAlchatBinary(t)
+	dir := shortTestDir(t)
+
+	workDir := filepath.Join(dir, "work")
+	otherDir := filepath.Join(dir, "other")
+	fakeHome := filepath.Join(dir, "home")
+	fakeBin := filepath.Join(dir, "bin")
+	for _, d := range []string{workDir, otherDir, fakeHome, fakeBin} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	passFile := filepath.Join(dir, "pass.txt")
+	if err := os.WriteFile(passFile, []byte("SYNTH_REL_E2E_PASS_5566\n"), 0o600); err != nil {
+		t.Fatalf("write passFile: %v", err)
+	}
+	_ = os.Chmod(passFile, 0o600)
+
+	// 1. Relative --config-dir ./relcfg with --install-service from workDir.
+	svcDir := filepath.Join(dir, "svc-flag")
+	cmd := exec.Command(bin, "init",
+		"--non-interactive",
+		"--harnesses", "claude-code",
+		"--config-dir", "./relcfg",
+		"--install-service",
+		"--service-scope", "user",
+		"--service-dir", svcDir,
+	)
+	cmd.Dir = workDir
+	cmd.Env = makeIsolatedEnv(fakeHome, fakeBin, "ALCHAT_PASSPHRASE_FILE="+passFile)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("alchat init --config-dir ./relcfg failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	var res installer.Result
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("parse JSON stdout: %v\n%s", err, stdout.String())
+	}
+
+	wantCfg := filepath.Join(workDir, "relcfg")
+	if !filepath.IsAbs(res.ConfigDir) || res.ConfigDir != wantCfg {
+		t.Fatalf("res.ConfigDir = %q, want absolute %q", res.ConfigDir, wantCfg)
+	}
+	if res.AuthorizedKeysFile != filepath.Join(wantCfg, "authorized_keys.json") {
+		t.Fatalf("res.AuthorizedKeysFile = %q, want %q", res.AuthorizedKeysFile, filepath.Join(wantCfg, "authorized_keys.json"))
+	}
+	if len(res.Provisioned) != 1 {
+		t.Fatalf("expected 1 provisioned key, got %d", len(res.Provisioned))
+	}
+	usage := res.Provisioned[0].Usage
+	if usage.ConfigDir != wantCfg {
+		t.Fatalf("usage.ConfigDir = %q, want %q", usage.ConfigDir, wantCfg)
+	}
+	for label, s := range map[string]string{
+		"env_example":    usage.EnvExample,
+		"status_command": usage.StatusCommand,
+		"say_command":    usage.SayCommand,
+	} {
+		if !strings.Contains(s, "ALCHAT_CONFIG_DIR="+wantCfg) {
+			t.Fatalf("%s = %q, want absolute ALCHAT_CONFIG_DIR=%s", label, s, wantCfg)
+		}
+		if strings.Contains(s, "ALCHAT_CONFIG_DIR=relcfg") || strings.Contains(s, "./relcfg") {
+			t.Fatalf("%s leaked relative path: %q", label, s)
+		}
+	}
+
+	if res.Service == nil || !res.Service.Written {
+		t.Fatalf("expected written service result, got %+v", res.Service)
+	}
+	unitRaw, err := os.ReadFile(res.Service.UnitPath)
+	if err != nil {
+		t.Fatalf("read unit %s: %v", res.Service.UnitPath, err)
+	}
+	unit := string(unitRaw)
+	if !strings.Contains(unit, wantCfg) {
+		t.Fatalf("rendered unit missing absolute config_dir %q:\n%s", wantCfg, unit)
+	}
+	for _, forbidden := range []string{"--config-dir relcfg", "--config-dir ./relcfg", "<string>relcfg</string>", "<string>./relcfg</string>"} {
+		if strings.Contains(unit, forbidden) {
+			t.Fatalf("rendered unit contains relative path %q:\n%s", forbidden, unit)
+		}
+	}
+
+	// On Linux, verify the generated systemd user unit passes systemd-analyze verify --man=no when available.
+	if runtime.GOOS == "linux" {
+		if sa, lookErr := exec.LookPath("systemd-analyze"); lookErr == nil {
+			saCmd := exec.Command(sa, "--user", "verify", "--man=no", res.Service.UnitPath)
+			if saOut, saErr := saCmd.CombinedOutput(); saErr != nil {
+				t.Fatalf("systemd-analyze --user verify --man=no failed: %v\n%s\nunit:\n%s", saErr, string(saOut), unit)
+			}
+		}
+	}
+
+	// Verify alchat serve boots cleanly from a DIFFERENT CWD using the resolved absolute config_dir.
+	sock := filepath.Join(dir, "rel.sock")
+	serveCmd := exec.Command(bin, "serve", "--config-dir", res.ConfigDir, "--socket", sock, "--log-format", "json")
+	serveCmd.Dir = otherDir
+	if err := serveCmd.Start(); err != nil {
+		t.Fatalf("start alchat serve from otherDir: %v", err)
+	}
+	t.Cleanup(func() {
+		if serveCmd.Process != nil {
+			_ = serveCmd.Process.Signal(syscall.SIGTERM)
+			_ = serveCmd.Wait()
+		}
+	})
+	waitForServing(t, sock, 5*time.Second)
+
+	statusCmd := exec.Command(bin, "status", "--config-dir", res.ConfigDir, "--socket", sock, "--key", "claude-code")
+	statusCmd.Dir = otherDir
+	statusCmd.Env = makeIsolatedEnv(fakeHome, fakeBin, "ALCHAT_PASSPHRASE_FILE="+passFile)
+	if out, err := statusCmd.CombinedOutput(); err != nil {
+		t.Fatalf("alchat status from otherDir failed: %v\n%s", err, string(out))
+	}
+
+	// 2. Relative ALCHAT_CONFIG_DIR env var with --install-service also resolves to absolute path.
+	svcDirEnv := filepath.Join(dir, "svc-env")
+	envCmd := exec.Command(bin, "install",
+		"--non-interactive",
+		"--harnesses", "codex",
+		"--install-service",
+		"--service-scope", "user",
+		"--service-dir", svcDirEnv,
+	)
+	envCmd.Dir = workDir
+	envCmd.Env = makeIsolatedEnv(fakeHome, fakeBin, "ALCHAT_CONFIG_DIR=./envrelcfg", "ALCHAT_PASSPHRASE_FILE="+passFile)
+	var envOut, envErr bytes.Buffer
+	envCmd.Stdout = &envOut
+	envCmd.Stderr = &envErr
+	if err := envCmd.Run(); err != nil {
+		t.Fatalf("alchat install with relative ALCHAT_CONFIG_DIR failed: %v\nstdout:\n%s\nstderr:\n%s", err, envOut.String(), envErr.String())
+	}
+	var envRes installer.Result
+	if err := json.Unmarshal(envOut.Bytes(), &envRes); err != nil {
+		t.Fatalf("parse env JSON stdout: %v\n%s", err, envOut.String())
+	}
+	wantEnvCfg := filepath.Join(workDir, "envrelcfg")
+	if envRes.ConfigDir != wantEnvCfg {
+		t.Fatalf("envRes.ConfigDir = %q, want %q", envRes.ConfigDir, wantEnvCfg)
+	}
+	envUnitRaw, err := os.ReadFile(envRes.Service.UnitPath)
+	if err != nil {
+		t.Fatalf("read env unit: %v", err)
+	}
+	if !strings.Contains(string(envUnitRaw), wantEnvCfg) || strings.Contains(string(envUnitRaw), "--config-dir envrelcfg") {
+		t.Fatalf("env rendered unit did not resolve relative ALCHAT_CONFIG_DIR:\n%s", string(envUnitRaw))
+	}
+}
+
+func TestInitAllDetectedZeroHarnessesFailClosedRealBinary(t *testing.T) {
+	bin := buildAlchatBinary(t)
+	dir := shortTestDir(t)
+
+	emptyHome := filepath.Join(dir, "empty-home")
+	emptyBin := filepath.Join(dir, "empty-bin")
+	if err := os.MkdirAll(emptyHome, 0o700); err != nil {
+		t.Fatalf("mkdir emptyHome: %v", err)
+	}
+	if err := os.MkdirAll(emptyBin, 0o755); err != nil {
+		t.Fatalf("mkdir emptyBin: %v", err)
+	}
+
+	passFile := filepath.Join(dir, "pass.txt")
+	if err := os.WriteFile(passFile, []byte("SYNTH_ZERO_DETECT_PASS_9911\n"), 0o600); err != nil {
+		t.Fatalf("write passFile: %v", err)
+	}
+	_ = os.Chmod(passFile, 0o600)
+
+	cases := []struct {
+		name string
+		args []string
+		cfg  string
+		svc  string
+	}{
+		{
+			name: "init_all_detected_without_non_interactive",
+			args: []string{"init", "--all-detected", "--config-dir", filepath.Join(dir, "zero-cfg-1")},
+			cfg:  filepath.Join(dir, "zero-cfg-1"),
+		},
+		{
+			name: "init_all_detected_install_service_without_non_interactive",
+			args: []string{
+				"init", "--all-detected",
+				"--config-dir", filepath.Join(dir, "zero-cfg-2"),
+				"--install-service", "--service-scope", "user", "--service-dir", filepath.Join(dir, "zero-svc-2"),
+			},
+			cfg: filepath.Join(dir, "zero-cfg-2"),
+			svc: filepath.Join(dir, "zero-svc-2"),
+		},
+		{
+			name: "install_alias_all_detected_install_service",
+			args: []string{
+				"install", "--all-detected",
+				"--config-dir", filepath.Join(dir, "zero-cfg-3"),
+				"--install-service", "--service-scope", "user", "--service-dir", filepath.Join(dir, "zero-svc-3"),
+			},
+			cfg: filepath.Join(dir, "zero-cfg-3"),
+			svc: filepath.Join(dir, "zero-svc-3"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(bin, tc.args...)
+			cmd.Env = makeIsolatedEnv(emptyHome, emptyBin, "ALCHAT_PASSPHRASE_FILE="+passFile)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("%s: expected fail-closed non-zero exit on 0-harness host, got exit 0:\n%s", tc.name, string(out))
+			}
+			if !strings.Contains(string(out), "no harnesses selected") {
+				t.Fatalf("%s: expected actionable ErrNoHarnessesSelected message, got:\n%s", tc.name, string(out))
+			}
+			if _, statErr := os.Lstat(tc.cfg); !os.IsNotExist(statErr) {
+				t.Fatalf("%s: must not create config dir %s (err=%v)", tc.name, tc.cfg, statErr)
+			}
+			if _, statErr := os.Lstat(auth.RegistryPath(tc.cfg)); !os.IsNotExist(statErr) {
+				t.Fatalf("%s: must not create authorized_keys.json in %s", tc.name, tc.cfg)
+			}
+			if tc.svc != "" {
+				if entries, readErr := os.ReadDir(tc.svc); readErr == nil && len(entries) > 0 {
+					t.Fatalf("%s: must not write service unit files in %s, found %v", tc.name, tc.svc, entries)
+				}
+			}
+		})
+	}
 }

@@ -110,9 +110,9 @@ func Run(opts Options) (*Result, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	goos := strings.TrimSpace(opts.GOOS)
+	goos := strings.ToLower(strings.TrimSpace(opts.GOOS))
 	if goos == "" {
-		goos = opts.Scanner.TargetGOOS()
+		goos = strings.ToLower(strings.TrimSpace(opts.Scanner.TargetGOOS()))
 	}
 	if goos == "" {
 		goos = runtime.GOOS
@@ -157,6 +157,52 @@ func Run(opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	configDir, err = filepath.Abs(configDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve config directory %q: %w", configDir, err)
+	}
+
+	var (
+		resolvedBinPath    string
+		resolvedSockPath   string
+		resolvedServiceDir string
+	)
+	if opts.InstallService {
+		resolvedBinPath = strings.TrimSpace(opts.BinaryPath)
+		if resolvedBinPath == "" {
+			if exe, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exe) != "" {
+				resolvedBinPath = exe
+			} else {
+				resolvedBinPath = "/usr/local/bin/alchat"
+			}
+		}
+		resolvedBinPath, err = filepath.Abs(resolvedBinPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve binary path %q: %w", resolvedBinPath, err)
+		}
+
+		resolvedSockPath = strings.TrimSpace(opts.SocketPath)
+		if resolvedSockPath != "" {
+			if isSystemdSpecifierPath(resolvedSockPath) {
+				if goos != "linux" {
+					return nil, fmt.Errorf("%w: systemd socket_path specifier %q is only supported on linux", ErrInvalidOption, resolvedSockPath)
+				}
+			} else {
+				resolvedSockPath, err = filepath.Abs(resolvedSockPath)
+				if err != nil {
+					return nil, fmt.Errorf("resolve socket path %q: %w", resolvedSockPath, err)
+				}
+			}
+		}
+
+		resolvedServiceDir = strings.TrimSpace(opts.ServiceDir)
+		if resolvedServiceDir != "" {
+			resolvedServiceDir, err = filepath.Abs(resolvedServiceDir)
+			if err != nil {
+				return nil, fmt.Errorf("resolve service directory %q: %w", resolvedServiceDir, err)
+			}
+		}
+	}
 
 	// Scan host harnesses.
 	scanner := opts.Scanner
@@ -184,8 +230,8 @@ func Run(opts Options) (*Result, error) {
 		} else {
 			selected = explicitTargets
 		}
-		if opts.NonInteractive && len(selected) == 0 {
-			return nil, fmt.Errorf("%w: --all-detected found 0 harnesses on this host; pass --harnesses <id,...>", ErrNoHarnessesSelected)
+		if len(selected) == 0 {
+			return nil, fmt.Errorf("%w: --all-detected found 0 harnesses on this host; pass --harnesses <id,...> or run interactively without --all-detected", ErrNoHarnessesSelected)
 		}
 	} else if opts.NonInteractive {
 		return nil, fmt.Errorf("%w: --non-interactive requires --harnesses <id,...> or --all-detected", ErrNoHarnessesSelected)
@@ -337,6 +383,13 @@ func Run(opts Options) (*Result, error) {
 	}
 
 	if opts.InstallService {
+		if len(selected) == 0 {
+			reg, regErr := auth.LoadRegistry(configDir)
+			if regErr != nil || !hasActiveKey(reg) {
+				return nil, fmt.Errorf("%w: cannot install service without at least one active authorized key in %s", ErrNoHarnessesSelected, configDir)
+			}
+			res.AuthorizedKeysFile = auth.RegistryPath(configDir)
+		}
 		svcInstaller := opts.ServiceInstaller
 		if svcInstaller == nil {
 			svcInstaller = DefaultServiceInstaller{}
@@ -347,22 +400,14 @@ func Run(opts Options) (*Result, error) {
 				home = h
 			}
 		}
-		binPath := strings.TrimSpace(opts.BinaryPath)
-		if binPath == "" {
-			if exe, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exe) != "" {
-				binPath = exe
-			} else {
-				binPath = "/usr/local/bin/alchat"
-			}
-		}
 		svcRes, err := svcInstaller.Install(ServiceInstallRequest{
 			GOOS:       goos,
 			Scope:      resolvedScope,
-			ServiceDir: opts.ServiceDir,
+			ServiceDir: resolvedServiceDir,
 			HomeDir:    home,
 			ConfigDir:  configDir,
-			BinaryPath: binPath,
-			SocketPath: opts.SocketPath,
+			BinaryPath: resolvedBinPath,
+			SocketPath: resolvedSockPath,
 			Getenv:     getenv,
 		})
 		if err != nil {
@@ -584,6 +629,18 @@ func resolveBatchPassphrase(opts Options, getenv func(string) string, selectedID
 		PromptTTY: promptTTY,
 		Prompt:    firstPrompt,
 	})
+}
+
+func hasActiveKey(reg *auth.Registry) bool {
+	if reg == nil {
+		return false
+	}
+	for _, k := range reg.List() {
+		if !k.Revoked {
+			return true
+		}
+	}
+	return false
 }
 
 func zeroBytes(b []byte) {
