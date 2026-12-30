@@ -1,11 +1,11 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T00:46:28Z",
+  "reconciled_at": "2026-12-30T01:11:38Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "9709cb515f10fbf07203a4a84eeb1d56cf712591c5c845a793376f6ce583482e",
   "fetch_complete": true,
-  "earliest_eligible_slice": "P01-S01",
+  "earliest_eligible_slice": "P01-S04",
   "anomalies": [],
   "phases": {
     "P00": {
@@ -95,7 +95,7 @@
     "P01": {
       "milestone": "M1",
       "title": "Hardened AF_UNIX gRPC Server, Default-ON Ed25519 Auth, Peer Credentials & Graceful Drain",
-      "status": "planned",
+      "status": "in_progress",
       "complete": false,
       "mapped": true,
       "integrated_acceptance_passed": false,
@@ -109,10 +109,12 @@
           "dependencies": [
             "P00-S04"
           ],
-          "state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-30T00:44:59Z",
-          "evidence_links": [],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T01:02:16Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/6#issuecomment-8205544015"
+          ],
           "blocking_links": [],
           "anomalies": []
         },
@@ -124,10 +126,12 @@
           "dependencies": [
             "P01-S01"
           ],
-          "state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-30T00:45:28Z",
-          "evidence_links": [],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T01:06:31Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/7#issuecomment-8205639686"
+          ],
           "blocking_links": [],
           "anomalies": []
         },
@@ -140,10 +144,12 @@
             "P01-S01",
             "P01-S02"
           ],
-          "state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-30T00:45:54Z",
-          "evidence_links": [],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T01:11:26Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/8#issuecomment-8205749011"
+          ],
           "blocking_links": [],
           "anomalies": []
         },
@@ -160,8 +166,10 @@
           "independent_verification": true,
           "state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-30T00:46:09Z",
-          "evidence_links": [],
+          "updated_at": "2026-12-30T01:11:27Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/9#issuecomment-8205750236"
+          ],
           "blocking_links": [],
           "anomalies": []
         }
