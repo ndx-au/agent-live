@@ -1,9 +1,9 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T23:39:14Z",
+  "reconciled_at": "2026-12-30T23:44:18Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "3035bae596882ac91b645dd49af10ec151a2ae655fa829b9c7de1468bf4945b3",
+  "roadmap_sha256": "5d08a8e1a27bad27679802a54cec3000fb885ebe07e797624d550946ef7d5e73",
   "fetch_complete": true,
   "earliest_eligible_slice": null,
   "anomalies": [],
