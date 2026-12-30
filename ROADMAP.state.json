@@ -1,11 +1,11 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T16:56:00Z",
+  "reconciled_at": "2026-12-30T16:59:00Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "935f33acf776560c4b01af62ff59282edcb99e2e5257d5b4afb9c9ab20360ed7",
   "fetch_complete": true,
-  "earliest_eligible_slice": "P11-S05",
+  "earliest_eligible_slice": null,
   "anomalies": [],
   "phases": {
     "P00": {
@@ -1005,10 +1005,10 @@
     "P11": {
       "milestone": "M4",
       "title": "CI Discipline, Concurrency Hardening, Remote Install Delivery & Reproducible Beta Release (v0.1.0-beta.1)",
-      "status": "in_progress",
-      "complete": false,
+      "status": "complete",
+      "complete": true,
       "mapped": true,
-      "integrated_acceptance_passed": false,
+      "integrated_acceptance_passed": true,
       "anomalies": [],
       "required_slices": [
         {
@@ -1095,10 +1095,12 @@
             "P11-S03",
             "P11-S04"
           ],
-          "state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-30T13:17:19Z",
-          "evidence_links": [],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T16:58:00Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/52#issuecomment-8228184371"
+          ],
           "blocking_links": [],
           "anomalies": [],
           "independent_verification": true
