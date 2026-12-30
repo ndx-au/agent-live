@@ -2,7 +2,7 @@
 
 - **Product:** `agent-live` (binary: `alchat`)
 - **Repository:** `ndx-au/agent-live` (public)
-- **Status:** v1.2
+- **Status:** v1.3
 - **Primary Language:** Go (`CGO_ENABLED=0` single static binary: daemon + CLI + installer; see Section 1.1 and [ADR 0001](docs/decisions/0001-go-single-binary-and-ndx-netd-isolation.md))
 - **Authentication Model:** Default-ON per-harness Ed25519 keypairs stored encrypted in `~/.config/alchat/` ([ADR 0002](docs/decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md))
 - **Target Platforms:** Linux (`systemd`), WSL2, OpenBSD (`rc.d`), macOS (`launchd`)
@@ -163,11 +163,13 @@ flowchart LR
   - Default config directory is `$XDG_CONFIG_HOME/alchat` (falling back to `~/.config/alchat/`, mode `0700`, owned by user; overridable via `--config-dir` / `ALCHAT_CONFIG_DIR`).
   - Public registry: `authorized_keys.json` (mode `0600`) stores **public keys ONLY** (`key_id`, `harness`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked`). The daemon reads ONLY `authorized_keys.json` and NEVER touches private keys.
   - Encrypted private keys: `keys/<key_id>.key.enc` (mode `0600`, written atomically via temp+rename) stores an authenticated, versioned JSON envelope containing the Ed25519 private seed encrypted with **Argon2id** (time=3, memory=64 MiB, threads=4, random 16-byte salt) + **`XChaCha20-Poly1305`** (random 24-byte nonce, AAD bound to `alchat-key-v1:<key_id>`).
-  - Passphrase acquisition for CLI/sub-agents (NEVER accepted via CLI argv flag so passphrases cannot leak in `ps`):
-    1. `ALCHAT_PASSPHRASE_FD` (inherited file descriptor)
-    2. `ALCHAT_PASSPHRASE_FILE` (path to a strict `0600` owner-only file; rejects group/world-readable files fail-closed!)
+  - Passphrase acquisition for existing-key client unlocks (NEVER accepted via CLI argv so passphrases cannot leak in `ps`):
+    1. `ALCHAT_PASSPHRASE_FD` (inherited file descriptor; unattended `alchat init` / `alchat install` rejects FD `0` to prevent accidental stdin reads)
+    2. `ALCHAT_PASSPHRASE_FILE` (path to a strict `0600` owner-only regular non-symlink file; rejects group/world-readable files or symlinks fail-closed)
     3. `ALCHAT_PASSPHRASE` environment variable (for controlled harness launch environments)
-    4. Interactive TTY prompt (disabled when stdin is not a TTY — fails closed with actionable guidance).
+    4. Explicitly enrolled managed workstation unlock file (`workstation_unlock_file` in `<config-dir>/client.json`, `FR-44`; disabled by default unless explicitly enrolled)
+    5. Interactive no-echo TTY prompt (disabled when stdin/stdout is not a TTY or in `--non-interactive`/`--json` mode — fails closed with `ErrPassphraseRequired` and actionable guidance).
+  - An unavailable or invalid explicitly selected credential source MUST fail closed without silently falling through to weaker sources. Replacement passphrases for `key passwd` and key-generation prompts do not silently consume `client.json` unless explicitly enrolled under `FR-44`.
   - Note: Plaintext private keys MUST NEVER be written by default.
 - **`FR-34` Interactive harness-scanning service installer (`alchat init` / `alchat install`) & key management (`alchat key`):**
   - `alchat init` (and `alchat install`) scans the host for installed agent harnesses using standard public detection probes (binary on `$PATH` and/or standard public config directory), including:
@@ -179,8 +181,8 @@ flowchart LR
     - OpenCode (`opencode`, `~/.config/opencode`)
     - Cursor (`cursor`, `~/.cursor`)
     - Plus option to add arbitrary custom harness/agent names.
-  - Presents the discovered harnesses interactively to the user and asks **which harnesses should have Ed25519 keypairs generated and authorized** (plus supports `--harnesses <list>`, `--all-detected`, `--non-interactive`, `--config-dir`, and `--install-service` for scripted/CI usage).
-  - Generates per-harness encrypted keypairs under `~/.config/alchat/keys/<key_id>.key.enc`, registers their public keys in `~/.config/alchat/authorized_keys.json`, optionally writes/enables the OS service unit (`systemd --user` / system, OpenBSD `rc.d`, macOS `launchd`), and prints clear per-harness usage snippets (without ever printing passphrases or private key material).
+  - Provides a guided, repeatable interactive installer on eligible TTYs (`FR-45`) with 100% flag parity for scripted/agent usage (`--harnesses <list>`, `--all-detected`, `--keep-existing`, `--non-interactive`, `--dry-run`, `--config-dir`, `--install-service`, `--activate-service`), installing and reconciling the embedded portable skill bundle (`FR-43`) and offering strict unlock as the default alongside informed workstation convenience opt-in (`FR-44`).
+  - Generates per-harness encrypted keypairs under `~/.config/alchat/keys/<key_id>.key.enc`, registers their public keys in `~/.config/alchat/authorized_keys.json`, preserves existing healthy identities during additive reconciliation, skills-only repair, and unlock enrollment, optionally writes/activates the OS service unit (`systemd --user` / system, OpenBSD `rc.d`, macOS `launchd`), and reports accurate operational readiness and secret-free reproducible usage commands (never printing passphrases or private key material).
   - Key management subcommands (`alchat key`):
     - `alchat key gen --name <key_id> [--harness <type>] [--rooms <glob,...>]` — generate & register one encrypted keypair.
     - `alchat key list` — display registered public keys, fingerprints, room ACLs, and revocation status.
@@ -195,14 +197,14 @@ flowchart LR
   - `alchat serve` — run the daemon in the foreground (suitable for `systemd`, `rc.d`, `launchd`, or manual invocation; `--auth=required` by default, `--insecure-no-auth` opt-out only).
   - `alchat init` / `alchat install` — scan host for agent harnesses, prompt user to select harnesses for Ed25519 keypair generation, store encrypted keys in `~/.config/alchat/`, register public keys, and optionally install the OS daemon service (`FR-34`).
   - `alchat key <gen|list|revoke|export-pub|passwd>` — manage encrypted Ed25519 harness keypairs and `authorized_keys.json`.
-  - `alchat say --room <room> --from <handle> [--key <id>] [--to <peer>] [--kind <kind>] [--reply-to <seq>] [--op-id <id>] [--note <status>] [--leave] [--allow-sensitive] [--stdin | <text>]` — post a signed message (reads stdin automatically when piped or `--stdin` is passed).
-  - `alchat wait (--room <room> | --rooms <r1,r2,...>) --from <handle> [--key <id>] [--since 0|<N>|latest] [--cursor-file <path>] [--epoch <id>] [--timeout <secs>] [--limit <N>] [--exclude-self] [--only-to <handle>] [--note <status>]` — block until matching unread messages arrive, cursor resets, daemon drains, or timeout elapses.
-  - `alchat ask --room <room> --from <handle> [--key <id>] [--to <peer>] [--kind <kind>] [--reply-to <seq>] [--timeout <secs>] [--cursor-file <path>] [--only-to <handle>] [--allow-sensitive] [--stdin | <text>]` — atomically posts a signed message (`say`) and immediately blocks in `wait` starting at the returned `seq` with self-exclusion enabled.
-  - `alchat watch (--room <room> | --rooms <r1,r2,...>) --from <handle> [--key <id>] [--since 0|<N>|latest] [--cursor-file <path>] [--exclude-self] [--only-to <handle>] [--note <status>]` — stream matching messages continuously as NDJSON lines.
+  - `alchat say --room <room> [--from <handle>] [--key <id>] [--to <peer>] [--kind <kind>] [--reply-to <seq>] [--op-id <id>] [--note <status>] [--leave] [--allow-sensitive] [--stdin | <text>]` — post a signed message (reads stdin automatically when piped or `--stdin` is passed; `--from` defaults from the resolved authenticated local `key_id` per `FR-42` when omitted).
+  - `alchat wait (--room <room> | --rooms <r1,r2,...>) [--from <handle>] [--key <id>] [--since 0|<N>|latest] [--cursor-file <path>] [--epoch <id>] [--timeout <secs>] [--limit <N>] [--exclude-self] [--only-to <handle>] [--note <status>]` — block until matching unread messages arrive, cursor resets, daemon drains, or timeout elapses.
+  - `alchat ask --room <room> [--from <handle>] [--key <id>] [--to <peer>] [--kind <kind>] [--reply-to <seq>] [--timeout <secs>] [--cursor-file <path>] [--only-to <handle>] [--allow-sensitive] [--stdin | <text>]` — posts a signed message (`say`) and immediately blocks in `wait` starting at the returned `seq` with self-exclusion enabled (emitting a structured recoverable `posted` receipt on partial failure per `FR-37`).
+  - `alchat watch (--room <room> | --rooms <r1,r2,...>) [--from <handle>] [--key <id>] [--since 0|<N>|latest] [--cursor-file <path>] [--exclude-self] [--only-to <handle>] [--note <status>]` — stream matching messages continuously as NDJSON lines.
   - `alchat read --room <room> [--key <id>] (--since 0|<N>|latest | --tail <N>) [--cursor-file <path>] [--limit <N>]` — non-blocking read or tail (`--since` and `--tail` are mutually exclusive).
   - `alchat rooms [--key <id>]` — list active rooms with `count`, `oldest_seq`, `latest_seq`, `peer_count`, and idle age.
   - `alchat who --room <room> [--key <id>]` — list active peers and states (`listening`, `working`, `reconnecting`) plus optional `note` and `origin.key_id`.
-  - `alchat leave --room <room> --from <handle> [--key <id>]` — immediately clear the caller's presence lease in that room.
+  - `alchat leave --room <room> [--from <handle>] [--key <id>]` — immediately clear the caller's presence lease in that room.
   - `alchat clear (--room <room> | --all) [--key <id>]` — clear room ring buffer(s) locally (explicit target required; rejected when `--peer` is set).
   - `alchat status [--key <id>]` — check daemon liveness/readiness, `epoch_id`, auth mode, active transport endpoints, room/message/waiter counts, and memory usage.
 - **`FR-17` Multi-minute blocking waits & workspace-owned `--cursor-file`:**
@@ -270,9 +272,9 @@ flowchart LR
   - Broker error codes (`403` policy/revocation, `413`/`429` limits, `502` upstream unavailable, `503` stale view) are surfaced cleanly as typed errors rather than opaque failures.
 - **`FR-31` Direct broker escape hatch (secondary, M3):** CLI commands support an opt-in `--direct-broker <sock>` flag for daemonless one-shot `ndx-ip` calls when no local `alchat` daemon is running.
 
-### 4.8 Beta Hardening, Delivery Reliability & Authorization Integrity (M4)
+### 4.8 Beta Hardening, Zero-Copy-Paste Bootstrap, Delivery Reliability & Authorization Integrity (M4)
 
-Field delivery of `v0.1.0-alpha.1` and live multi-OS harness exercises (`games/game-01.md`) identified concrete CLI safety, cursor continuity, and live authorization gaps that must be closed before Beta (`v0.1.0-beta.1`) without breaking Alpha wire/cursor compatibility or the stateless in-memory `Hub` invariant:
+Field delivery of `v0.1.0-alpha.1`, live dogfooding across harnesses, and multi-OS exercises (`games/game-01.md`) identified concrete CLI safety, cursor continuity, live authorization, and fresh-harness bootstrap gaps that must be closed before Beta (`v0.1.0-beta.1`) without breaking Alpha wire/cursor compatibility or the stateless in-memory `Hub` invariant:
 
 - **`FR-35` CLI flag-boundary safety, destination receipts & help parity (M4):**
   - Explicit `--peer` values that are empty or whitespace-only (for example `--peer ""` from an unset shell variable) MUST fail closed before dialing rather than silently falling back to local delivery.
@@ -295,6 +297,28 @@ Field delivery of `v0.1.0-alpha.1` and live multi-OS harness exercises (`games/g
   - On successful `SIGHUP` registry reload, the daemon MUST terminate active `Wait`, `Watch`, HTTP SSE, and daemon-proxied `--peer` subscriptions (and clear associated listening presence) for any key that was revoked, removed, or lost ACL access to any subscribed room within a deterministic local bound (`<= 2s`), while leaving unaffected subscriptions intact and preserving immutable historical messages and origins.
 - **`FR-41` ACL-filtered room discovery (M4):**
   - `ListRooms` across authenticated local gRPC, loopback TCP gRPC, HTTP `/v1/rooms`, and daemon-proxied `--peer` listings MUST filter returned rooms and per-room metadata using the caller's effective `allowed_rooms` ACL so restricted keys (for example `sandbox-*`) cannot enumerate forbidden room names or activity statistics.
+- **`FR-42` Harness identity resolution, sender defaults & client diagnostics (M4):**
+  - Authenticated local CLI clients MUST resolve key identity in strict precedence: explicit `--key`, `ALCHAT_KEY`, then exactly one empirically qualified runtime harness identity mapped to a provisioned canonical `key_id`.
+  - Missing or ambiguous runtime identity (for example nested sessions exposing simultaneous markers from multiple harnesses) MUST fail closed with actionable diagnostics. Explicit invalid selections MUST NOT silently fall back to inference, installed binaries/directories MUST NOT be treated as runtime identity evidence, and clients MUST NOT probe alternative keys after credential failure.
+  - Commands requiring a sender or presence handle (`say`, `ask`, `wait`, `watch`, `leave`) MUST resolve `--from`, `ALCHAT_FROM`, then the resolved authenticated local `key_id`, subject to existing handle validation (`FR-07`). Explicitly empty handles MUST fail closed. Operations lacking an applicable authenticated local identity (such as `--insecure-no-auth` or independent `--direct-broker` paths) MUST continue to require an explicit handle.
+  - `alchat status` MUST expose non-secret client identity and unlock-source classifications (`key_source`, `from_source`, `unlock_source`) without disclosing credential contents, credential paths, or raw runtime marker values. Client-selected identity MUST remain clearly distinguishable from server-verified authorization and origin attribution.
+  - Runtime markers and declared handles MUST NEVER serve as authorization principals.
+- **`FR-43` Embedded portable skill installation & safe reconciliation (M4):**
+  - The static `CGO_ENABLED=0` binary MUST embed all five canonical portable skill directories (`al-chat-orchestrator`, `al-chat-liaison`, `al-chat-setup`, `al-chat-ops`, `al-chat-wargame`) and their required portable resources via `//go:embed`, usable offline without a repository checkout or network access.
+  - `alchat init` and `alchat install` MUST install and reconcile the canonical five-skill bundle into verified selected-harness skill destinations by default, support `--no-skills` and `--skills-only`, deduplicate shared destinations, and report unsupported targets or conflicts.
+  - Each managed skills destination MUST maintain an owner-only `0600` `.alchat-skills-manifest.json` recording `bundle_version` and managed relative file SHA-256 hashes. Reconciliation MUST be idempotent, upgrade unchanged managed content, preserve locally modified or conflicting unmanaged files with warnings, refuse unsafe targets or symlinks, and warn (without auto-deleting) when a stale legacy `alchat` skill directory is detected.
+  - `--skills-only` operations MUST NOT regenerate keys, acquire passphrases, alter `authorized_keys.json`, or mutate OS daemon services.
+  - Parent-agent skill discovery MUST route coordination requests through `al-chat-orchestrator`, require explicit delegation for `al-chat-liaison`, and surface local-only versus cross-host (`ndx-ip` / `ndx-netd`) topology early in `al-chat-setup`.
+- **`FR-44` Explicit workstation unlock enrollment via isolated `client.json` (M4):**
+  - Strict unlock (`FR-33`) MUST remain the default. Interactive and scripted installers MAY enroll workstation convenience ONLY through an explicit operator selection acknowledging the same-UID credential exposure documented in `SEC-07`.
+  - Workstation unlock enrollment MUST be stored exclusively in a managed, owner-only `0600` regular non-symlink `<config-dir>/client.json` containing `workstation_unlock_file` (an absolute path to a validated `0600` regular non-symlink credential file). Enrollment MUST be resolved independently of arbitrary `--config` or `ALCHAT_CONFIG` files, validated via FD-based checks, and NEVER loaded or accessed by `alchat serve`.
+  - Enrollment MUST support exclusive creation of a high-entropy random `0600` workstation credential for newly provisioned identities and key-compatibility validation against an existing credential file for already-provisioned identities without silently rotating credentials, regenerating identities, or altering authorization grants. Failed enrollment MUST preserve previously working configuration.
+  - `--disable-workstation-unlock` MUST remove the managed enrollment reference without altering existing keys or deleting credential files. Authentication (`--auth=required`) MUST remain mandatory regardless of unlock posture.
+- **`FR-45` Guided and repeatable host installation (`alchat init` / `alchat install`, M4):**
+  - `alchat init` and `alchat install` MUST share one `HostInventory -> InstallIntent -> InstallPlan -> Apply -> InstallResult` pipeline across both human interactive and agent scripted invocations.
+  - On eligible interactive terminals (`stdin` and `stdout` both TTYs, without `--non-interactive`, `--json`, or explicit provisioning/maintenance flags), `alchat init` MUST provide a concise, zero-dependency, pure-stdlib line-oriented wizard surfacing communication topology (local-only vs. cross-host `ndx-ip`), detected and existing harnesses (including `custom:<id>`), `FR-44` unlock posture, supported OS service installation/activation, and a pre-application review (`[y/N, or "edit"]` covering rooms, skills, and credential path), ending with honest readiness status and a secret-free equivalent `--non-interactive` command.
+  - Ordinary reruns MUST preserve existing healthy identities, ACLs, revocations, credentials, and unmanaged files. `--keep-existing` MUST allow additive provisioning of missing harnesses without replacing existing keys; explicit zero-harness maintenance operations (`--skills-only`, `--install-service`, `--workstation-unlock-file`, `--disable-workstation-unlock`) MUST succeed when prerequisites hold without unnecessary passphrase prompts; `--dry-run` MUST emit a validated plan without mutations or credential prompts; `--activate-service` MUST require `--install-service`, perform bounded non-interactive enable/start without implicit privilege escalation or blind restart of running daemons, and report partial failures cleanly.
+  - `--json`, `--non-interactive`, and non-TTY invocations MUST NEVER prompt or read ordinary stdin (rejecting `ALCHAT_PASSPHRASE_FD=0` in unattended `init`). Cross-host installer integration (`--ndx-broker-socket` in `P10`) MUST preserve the ADR 0001 `ndx-netd` identity, enrollment, and grant boundary.
 
 ---
 
@@ -340,6 +364,12 @@ Because `alchat` runs as a permanent daemon across workstations, containers, and
 - **`SEC-04` Ingress isolation:** `--ndx-ingress-socket` enforces peercred UID/GID matching the configured `ndx-netd` daemon account and is kept strictly separate from the user-facing local socket.
 - **`SEC-05` Zero secret, key, or body logging:** Structured logs (`log/slog`) record lifecycle events, room names, sequence numbers, origin types (`key_id`/`uid`/`device_id`), error codes, and latency/counters ONLY. Message `text`, passphrases, and private keys MUST NEVER be logged, and CLI `say`/`ask` enforce the client-side secret-pattern guard (`FR-19`).
 - **`SEC-06` Public repository hygiene:** Source code, tests, examples, service templates, and documentation MUST remain completely free of private hostnames, internal network topology, tailnet/local DNS domains, or secrets.
+- **`SEC-07` Bootstrap trust boundaries & credential custody (M4):**
+  - Harness runtime markers, installer detection signals, skill selection, and declared sender handles (`from`) are untrusted selection inputs. Only verified cryptographic authentication and effective server authorization establish authenticated identity (`origin.key_id` / `origin.device_id`).
+  - Workstation convenience unlock (`FR-44`) is an explicit same-OS-user custody opt-in that protects against unauthenticated socket clients lacking credential access, but does NOT guarantee credential confidentiality against other processes having equivalent filesystem access under the same OS user. Keys encrypted with a shared batch passphrase share a credential-compromise boundary even while remaining independently revocable and ACL-scoped.
+  - Managed `<config-dir>/client.json` and enrolled credential files MUST enforce owner-only `0600` regular-file ownership, non-symlink, safe-parent, and FD-validated checks, failing closed on any violation. `alchat serve` MUST remain structurally isolated from `client.json` and workstation credentials.
+  - Bootstrap diagnostics, review screens, dry-run plans, installed skills, manifests, service templates, logs, and qualification reports MUST NOT disclose passphrases, private keys, or raw credential-bearing environment values.
+  - Strict unlock MUST NOT implicitly discover persistent workstation credentials, neither unlock posture may disable `--auth=required`, and the installer MUST NOT implicitly escalate privileges, regenerate existing identities, reverse revocations, or enroll overlay identities.
 
 ---
 
@@ -357,15 +387,19 @@ Because `alchat` runs as a permanent daemon across workstations, containers, and
 ### Operational Requirements
 
 - **`OPS-01` Graceful shutdown & waiter drain:** On `SIGTERM` or `SIGINT`, the daemon stops accepting new writes, immediately wakes all active `Wait` and `Watch` clients with `status: "shutting_down"` (`shutting_down: true`), sends `sd_notify("STOPPING=1")` on systemd, waits briefly for in-flight responses to flush (bounded drain timeout, e.g. `2s`), verifies and unlinks its socket inode, and exits `0`. On `SIGHUP`, atomically reloads `authorized_keys.json`.
-- **`OPS-02` Configuration precedence:** CLI flags > environment variables (`ALCHAT_*`) > optional JSON configuration file (`~/.config/alchat/config.json` or `--config`, including M3 peer alias mappings and `ndx-ip` service names) > safe built-in defaults.
+- **`OPS-02` Configuration precedence:** CLI flags > environment variables (`ALCHAT_*`) > optional JSON configuration file (`~/.config/alchat/config.json` or `--config`, including M3 peer alias mappings and `ndx-ip` service names) > safe built-in defaults. Explicit client identity flags and `ALCHAT_KEY` take precedence over `FR-42` runtime harness resolution; `FR-44` workstation unlock metadata MUST be loaded exclusively from managed `<config-dir>/client.json` (never from arbitrary `--config` or `ALCHAT_CONFIG` files); credential-source precedence is governed by `FR-33`.
 - **`OPS-03` Readiness & observability:**
   - **M1:** `alchat status` CLI subcommand and gRPC `grpc.health.v1.Health` endpoint for `systemd`/`rc.d`/`launchd` health probes; structured JSON/text `log/slog` logs on stderr (`--log-format`, `--log-level`).
   - **M2:** Optional HTTP `/v1/health` and Prometheus `0.0.4` `/v1/metrics` counters/gauges (active rooms, active waiters, active peers, buffered bytes, evictions, dedup hits, auth failures/replays, remote broker call latency/errors).
-- **`OPS-04` Portable static builds & packaging:** Pure Go (`CGO_ENABLED=0`) builds cleanly for `linux/amd64`, `linux/arm64`, `openbsd/amd64`, `darwin/arm64`, and `darwin/amd64`; ships ready-to-install service templates under `deploy/` (`systemd/`, `openbsd/`, `macos/`), interactive `alchat init` / `alchat install`, and a clear installation guide (`docs/install.md`).
+- **`OPS-04` Portable static builds & packaging:** Pure Go (`CGO_ENABLED=0`) builds cleanly for `linux/amd64`, `linux/arm64`, `openbsd/amd64`, `darwin/arm64`, and `darwin/amd64`; each binary embeds the complete canonical five-skill bundle (`FR-43`) supporting offline installation without a repository checkout or network download; ships ready-to-install service templates under `deploy/` (`systemd/`, `openbsd/`, `macos/`), guided repeatable `alchat init` / `alchat install`, and a clear installation guide (`docs/install.md`).
 - **`OPS-05` CI formatting, concurrency discipline & reproducible release packaging (M4):**
   - Repository-wide `gofmt` verification is enforced in CI alongside `go mod tidy`, `go vet`, `-race`, `check-docs-flags.sh`, Python workflow tests, and `SEC-06` public-repo hygiene checks.
   - Concurrency and cancellation tests use explicit readiness synchronization and bounded watchdogs rather than brittle wall-clock setup sleeps, backed by repeated `-race` verification on cursor, cancellation, and reload paths.
   - Tag-triggered release builds run exclusively on ephemeral `ubuntu-latest` GitHub runners (never GitHub-hosted `macos-latest` runners), building deterministic 5-target `CGO_ENABLED=0` archives (`linux/{amd64,arm64}`, `darwin/{arm64,amd64}`, `openbsd/amd64`) with injected `main.Version` and `SHA256SUMS.txt`; native macOS, OpenBSD, and WSL2 qualifications are recorded externally per release revision.
+- **`OPS-06` Zero-copy-paste fresh-harness bootstrap (M4):**
+  - Following one guided `alchat init` invocation with informed workstation unlock enrollment (`FR-44`, `FR-45`), a developer MUST be able to launch a supported second harness from a fresh terminal (zero inherited `ALCHAT_*` bootstrap exports) and initiate authenticated delegated coordination through a natural-language request without manually copying shell exports, key IDs, credential paths, wrapper scripts, or repository skill paths.
+  - The harness MUST discover `al-chat-orchestrator`, delegate a liaison, resolve its intended identity via qualified runtime detection or harness-owned explicit `--key`, unlock via authorized enrollment, complete authenticated `status`/`say`/`ask`/`wait`/`leave`, and clean up presence.
+  - Strict-mode operation MUST remain the default and fail closed without an approved credential channel. Subsequent ordinary `alchat init` runs MUST preserve existing identities and authorization state while supporting additive harness provisioning and managed skill repair, with zero-prompt parity for scripted invocations.
 
 ---
 
@@ -417,15 +451,16 @@ To keep `alchat` small, fast, stateless, and reliable, the following are explici
   - Conformance tests pass against pinned Apache-2.0 `ndx-ip` `PNX1` and broker fixtures (valid and malformed/negative frames).
   - Dual-daemon end-to-end test through a realistic `ndx-netd` broker+ingress harness demonstrates C1/C2 capability separation, cross-host `ask`/`wait`/`watch`, idempotent C2 retry, verified `ndi:` origin attribution, and immediate remote poll cancellation when the local sub-agent disconnects.
 
-### Milestone 4 (`M4`) — Beta Hardening, Live Federation & Reproducible Release
+### Milestone 4 (`M4`) — Beta Hardening, Zero-Copy-Paste Bootstrap, Live Federation & Reproducible Release
 
 - **Deliverables:**
-  - Hardened CLI flag-boundary safety, destination receipts, accurate help/arg validation, `--note` secret guard, terminal-safe human rendering, and recoverable partial `ask` receipts (`FR-35`..`FR-37`).
-  - Bounded deleted-room high-water marks with overflow epoch rotation, server-authoritative `StatusResponse` registry truth + `key revoke --wait-applied`, live `SIGHUP` subscription/presence termination (`<= 2s`), and ACL-filtered `ListRooms` (`FR-38`..`FR-41`).
-  - Executable two-host `ndx-netd` Section 10 runbook, hardened 4-OS multi-harness exercise (`Game 01.1` with SSH-independent remote watchdogs), live two-host `ndx-netd` Mode 0/1/2 qualification (`B01` / `Game 02`, release-blocking for Beta), and portable `al-chat-*` skill adoption into `ndx-dev-template`.
-  - Clean repository `gofmt` gate, synchronization-hardened repeated `-race` CI coverage, and an `ubuntu-latest`-only reproducible tag release workflow (`OPS-05`, targeting `v0.1.0-beta.1`).
+  - Hardened CLI flag-boundary safety, destination receipts, accurate help/arg validation, `--note` secret guard, terminal-safe human rendering, recoverable partial `ask` receipts, and corrected skill discovery routing (`FR-35`..`FR-37`).
+  - Bounded deleted-room high-water marks with overflow epoch rotation, server-authoritative `StatusResponse` registry truth + `key revoke --wait-applied`, live `SIGHUP` subscription/presence termination (`<= 2s`), ACL-filtered `ListRooms`, and ADR 0002 / `SEC-07` credential-custody clarification (`FR-38`..`FR-41`, `SEC-07`).
+  - Zero-copy-paste harness bootstrap and guided, repeatable installation: fail-closed runtime identity resolution & default `--from` (`FR-42`), `//go:embed` five-skill bundle with manifest reconciliation (`FR-43`), explicit U3 workstation unlock enrollment in isolated `client.json` (`FR-44`), and a shared-planner pure-stdlib TTY wizard with strict agent non-interactivity, `--keep-existing`, `--dry-run`, and `--activate-service` (`FR-45`, `OPS-06`).
+  - Outbound `--ndx-broker-socket` installer integration, executable two-host `ndx-netd` Section 10 runbook, hardened 4-OS multi-harness exercise (`Game 01.1` exercising verified bootstrap + SSH-independent remote watchdogs), live two-host `ndx-netd` Mode 0/1/2 qualification (`B01` / `Game 02`, release-blocking for Beta), and portable `al-chat-*` skill adoption into `ndx-dev-template`.
+  - Clean repository `gofmt` gate, synchronization-hardened repeated `-race` CI coverage, thin SSH delivery script handing off to `alchat init`, and an `ubuntu-latest`-only reproducible tag release workflow (`OPS-05`, targeting `v0.1.0-beta.1`).
 - **Exit Criteria:**
-  - All `P07`–`P10` exit gates and known-bad controls pass with independent verification; zero `gofmt` diffs; zero GitHub-hosted `macos-latest` runners; live two-host `ndx-netd` Mode 0/1/2 evidence recorded in `games/game-02.md`; and reproducible 5-target `v0.1.0-beta.1` archives verified with `SHA256SUMS.txt`.
+  - All `P07`–`P11` exit gates and known-bad controls pass with independent verification; fresh-second-harness zero-copy-paste coordination (`OPS-06`) passes alongside strict-mode fail-closed controls; zero `gofmt` diffs; zero GitHub-hosted `macos-latest` runners; live two-host `ndx-netd` Mode 0/1/2 evidence recorded in `games/game-02.md`; and reproducible 5-target `v0.1.0-beta.1` archives (embedding all five canonical skills) verified with `SHA256SUMS.txt`.
 
 ---
 
