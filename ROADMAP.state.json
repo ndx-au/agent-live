@@ -1,14 +1,12 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T07:05:35Z",
+  "reconciled_at": "2026-12-30T07:23:29Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "c38d1e960d7c17a2462abbbf710ec0dd0083909b9ec6acc5dcc1ad6247290bff",
   "fetch_complete": true,
-  "earliest_eligible_slice": "P06-S03",
-  "anomalies": [
-    "Pass 2 finding F05 resolved on P06-S01 (#25) at ab1c1b65e854c83a64652f885fa0801f494a768b and #25 closed as completed; awaiting independent P06 Pass 3 gate review on P06-S03 (#27)."
-  ],
+  "earliest_eligible_slice": null,
+  "anomalies": [],
   "phases": {
     "P00": {
       "milestone": "M1",
@@ -518,13 +516,11 @@
     "P06": {
       "milestone": "M3",
       "title": "Outbound ndx-netd Broker Client, --peer Transparent Proxy & Overlay Verification",
-      "status": "in_progress",
-      "complete": false,
+      "status": "complete",
+      "complete": true,
       "mapped": true,
-      "integrated_acceptance_passed": false,
-      "anomalies": [
-        "Pass 2 finding F05 resolved on P06-S01 (#25) at ab1c1b65e854c83a64652f885fa0801f494a768b and #25 closed as completed; awaiting independent P06 Pass 3 gate review (#27)."
-      ],
+      "integrated_acceptance_passed": true,
+      "anomalies": [],
       "required_slices": [
         {
           "id": "P06-S01",
@@ -537,11 +533,12 @@
           ],
           "state": "closed",
           "state_reason": "completed",
-          "updated_at": "2026-12-30T07:05:24Z",
+          "updated_at": "2026-12-30T07:23:05Z",
           "evidence_links": [
             "https://github.com/ndx-au/agent-live/issues/25#issuecomment-8211780835",
             "https://github.com/ndx-au/agent-live/issues/25#issuecomment-8212813113",
-            "https://github.com/ndx-au/agent-live/issues/25#issuecomment-8213106434"
+            "https://github.com/ndx-au/agent-live/issues/25#issuecomment-8213106434",
+            "https://github.com/ndx-au/agent-live/issues/25#issuecomment-8213504802"
           ],
           "blocking_links": [],
           "anomalies": []
@@ -578,19 +575,18 @@
             "P06-S02"
           ],
           "independent_verification": true,
-          "state": "open",
-          "state_reason": "reopened",
-          "updated_at": "2026-12-30T06:51:50Z",
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T07:23:15Z",
           "evidence_links": [
             "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8211783529",
             "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8211942731",
             "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8212751178",
-            "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8212814103"
+            "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8212814103",
+            "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8213507709"
           ],
           "blocking_links": [],
-          "anomalies": [
-            "Awaiting independent P06 Pass 3 gate review after F05 resolution on #25."
-          ]
+          "anomalies": []
         }
       ]
     }
