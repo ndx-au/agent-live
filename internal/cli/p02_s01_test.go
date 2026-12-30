@@ -8,14 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/ndx-au/agent-live/internal/auth"
+	"golang.org/x/sys/unix"
 )
 
 func TestSecretPatternGuardAllRulesAndKnownBad3f(t *testing.T) {
@@ -165,6 +168,56 @@ func TestCursorFileAtomicPermissionsSymlinkAndConcurrency(t *testing.T) {
 	}
 	if err := SaveCursorFile(dir, loaded); err == nil {
 		t.Fatal("SaveCursorFile on directory must fail closed")
+	}
+
+	// F04: FIFO / named pipe must fail closed immediately (< 200ms, never hang).
+	fifoPath := filepath.Join(dir, "cursor.fifo")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	fifoDone := make(chan error, 1)
+	go func() {
+		_, _, err := LoadCursorFile(fifoPath)
+		fifoDone <- err
+	}()
+	select {
+	case err := <-fifoDone:
+		if !errors.Is(err, auth.ErrInsecurePermissions) {
+			t.Fatalf("LoadCursorFile FIFO: expected ErrInsecurePermissions, got %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("LoadCursorFile hung on FIFO instead of failing closed immediately")
+	}
+	if err := SaveCursorFile(fifoPath, loaded); !errors.Is(err, auth.ErrInsecurePermissions) {
+		t.Fatalf("SaveCursorFile FIFO: expected ErrInsecurePermissions, got %v", err)
+	}
+
+	// F04: Unix domain socket path must fail closed immediately without blocking.
+	sockDir, err := os.MkdirTemp("", "alc")
+	if err != nil {
+		t.Fatalf("MkdirTemp for socket: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "c.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix socket: %v", err)
+	}
+	defer ln.Close()
+	if _, _, err := LoadCursorFile(sockPath); !errors.Is(err, auth.ErrInsecurePermissions) {
+		t.Fatalf("LoadCursorFile unix socket: expected ErrInsecurePermissions, got %v", err)
+	}
+
+	// F04: Permissive mode (0644) cursor file must fail closed on LoadCursorFile.
+	badModePath := filepath.Join(dir, "cursor-0644.json")
+	if err := os.WriteFile(badModePath, []byte(`{"epoch_id":"e1","cursors":{}}`), 0o644); err != nil {
+		t.Fatalf("write 0644 cursor: %v", err)
+	}
+	if err := os.Chmod(badModePath, 0o644); err != nil {
+		t.Fatalf("chmod 0644 cursor: %v", err)
+	}
+	if _, _, err := LoadCursorFile(badModePath); !errors.Is(err, auth.ErrInsecurePermissions) {
+		t.Fatalf("LoadCursorFile 0644: expected ErrInsecurePermissions, got %v", err)
 	}
 
 	// Malformed JSON, unknown fields, trailing garbage, and invalid room slugs fail closed.
@@ -323,13 +376,61 @@ func TestPassphrasePrecedenceAndKnownBad3b(t *testing.T) {
 		t.Fatalf("3b symlink passphrase file: expected ErrSymlinkRejected, got %v", err)
 	}
 
-	// Same 0644 enforcement applies to ALCHAT_NEW_PASSPHRASE_FILE.
+	// Same 0644 enforcement applies to ALCHAT_NEW_PASSPHRASE_FILE (F04: clean single prefix & intact chain).
 	_, err = ResolveNewPassphrase(IO{
 		LookupEnv:  lookupOnly(EnvNewPassphraseFile, badFile),
 		IsStdinTTY: func() bool { return false },
 	}, "alice")
-	if !auth.IsInsecurePermissions(err) {
-		t.Fatalf("ALCHAT_NEW_PASSPHRASE_FILE 0644: expected insecure permissions error, got %v", err)
+	if !errors.Is(err, auth.ErrInsecurePermissions) || errors.Is(err, auth.ErrSymlinkRejected) {
+		t.Fatalf("ALCHAT_NEW_PASSPHRASE_FILE 0644: expected ErrInsecurePermissions only, got %v", err)
+	}
+	if !strings.Contains(err.Error(), EnvNewPassphraseFile) {
+		t.Fatalf("ALCHAT_NEW_PASSPHRASE_FILE 0644: expected error to reference %s, got %q", EnvNewPassphraseFile, err.Error())
+	}
+	if strings.Count(err.Error(), auth.ErrInsecurePermissions.Error()) != 1 {
+		t.Fatalf("ALCHAT_NEW_PASSPHRASE_FILE 0644: duplicated prefix in error %q", err.Error())
+	}
+
+	// F04: Symlink ALCHAT_NEW_PASSPHRASE_FILE preserves BOTH ErrSymlinkRejected and ErrInsecurePermissions without duplicating prefixes.
+	_, err = ResolveNewPassphrase(IO{
+		LookupEnv:  lookupOnly(EnvNewPassphraseFile, symPass),
+		IsStdinTTY: func() bool { return false },
+	}, "alice")
+	if !errors.Is(err, auth.ErrSymlinkRejected) {
+		t.Fatalf("ALCHAT_NEW_PASSPHRASE_FILE symlink: expected errors.Is(ErrSymlinkRejected)==true, got %v", err)
+	}
+	if !errors.Is(err, auth.ErrInsecurePermissions) {
+		t.Fatalf("ALCHAT_NEW_PASSPHRASE_FILE symlink: expected errors.Is(ErrInsecurePermissions)==true, got %v", err)
+	}
+	if !strings.Contains(err.Error(), EnvNewPassphraseFile) {
+		t.Fatalf("ALCHAT_NEW_PASSPHRASE_FILE symlink: expected error to reference %s, got %q", EnvNewPassphraseFile, err.Error())
+	}
+	if strings.Count(err.Error(), auth.ErrInsecurePermissions.Error()) != 1 {
+		t.Fatalf("ALCHAT_NEW_PASSPHRASE_FILE symlink: duplicated prefix in error %q", err.Error())
+	}
+
+	// F04: Malformed ALCHAT_NEW_PASSPHRASE_FD preserves auth.ErrInvalidArgument.
+	_, err = ResolveNewPassphrase(IO{
+		LookupEnv:  lookupOnly(EnvNewPassphraseFD, "not-an-fd"),
+		IsStdinTTY: func() bool { return false },
+	}, "alice")
+	if !errors.Is(err, auth.ErrInvalidArgument) {
+		t.Fatalf("ALCHAT_NEW_PASSPHRASE_FD invalid: expected errors.Is(ErrInvalidArgument)==true, got %v", err)
+	}
+	if !strings.Contains(err.Error(), EnvNewPassphraseFD) {
+		t.Fatalf("ALCHAT_NEW_PASSPHRASE_FD invalid: expected error to reference %s, got %q", EnvNewPassphraseFD, err.Error())
+	}
+
+	// F04: Missing non-TTY new passphrase preserves auth.ErrPassphraseRequired and rewrites env names.
+	_, err = ResolveNewPassphrase(IO{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		IsStdinTTY: func() bool { return false },
+	}, "alice")
+	if !errors.Is(err, auth.ErrPassphraseRequired) {
+		t.Fatalf("ALCHAT_NEW_PASSPHRASE non-TTY: expected ErrPassphraseRequired, got %v", err)
+	}
+	if !strings.Contains(err.Error(), EnvNewPassphraseFile) || strings.Contains(err.Error(), "ALCHAT_PASSPHRASE_FILE") {
+		t.Fatalf("ALCHAT_NEW_PASSPHRASE non-TTY: env names not rewritten cleanly: %q", err.Error())
 	}
 
 	// Double-entry TTY mismatch fails closed on key gen / passwd.

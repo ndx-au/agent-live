@@ -15,6 +15,7 @@ import (
 	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
 	"github.com/ndx-au/agent-live/internal/auth"
 	"github.com/ndx-au/agent-live/internal/grpcserver"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -169,5 +170,26 @@ func TestKeySubcommandsRealBinaryAndSIGHUPReload(t *testing.T) {
 
 	if _, err := agentlivev1.NewChatServiceClient(ccBob).Status(ctx, &agentlivev1.StatusRequest{}); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("bob Status after revoke+SIGHUP expected Unauthenticated, got %v", err)
+	}
+
+	// F04 real-binary regression: FIFO --cursor-file fails closed immediately (< 500ms, exit 1) without hanging.
+	fifoPath := filepath.Join(dir, "cursor.fifo")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	fifoCtx, fifoCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer fifoCancel()
+	fifoCmd := exec.CommandContext(fifoCtx, bin, "read", "--room", "dev", "--cursor-file", fifoPath, "--insecure-no-auth", "--socket", filepath.Join(dir, "none.sock"))
+	fifoStart := time.Now()
+	fifoOut, fifoErr := fifoCmd.CombinedOutput()
+	fifoElapsed := time.Since(fifoStart)
+	if fifoCtx.Err() != nil {
+		t.Fatalf("F04: alchat read --cursor-file FIFO timed out after %s (hung)", fifoElapsed)
+	}
+	if fifoErr == nil {
+		t.Fatalf("F04: expected FIFO --cursor-file to fail closed (exit 1), got exit 0: %s", string(fifoOut))
+	}
+	if !strings.Contains(string(fifoOut), "regular file") {
+		t.Fatalf("F04: expected regular-file error for FIFO, got: %s", string(fifoOut))
 	}
 }

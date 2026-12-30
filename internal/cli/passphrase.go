@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +9,14 @@ import (
 
 	"github.com/ndx-au/agent-live/internal/auth"
 )
+
+type rewrittenError struct {
+	msg string
+	err error
+}
+
+func (e *rewrittenError) Error() string { return e.msg }
+func (e *rewrittenError) Unwrap() error { return e.err }
 
 // Environment variable names for acquiring a new passphrase on `alchat key passwd`.
 const (
@@ -163,21 +170,14 @@ func ResolveNewPassphrase(ioCfg IO, keyID string) ([]byte, error) {
 		Prompt: prompt,
 	})
 	if err != nil {
-		// Rewrite env var names in error messages so diagnostics point accurately to ALCHAT_NEW_PASSPHRASE_*.
+		// Rewrite env var names in error messages so diagnostics point accurately
+		// to ALCHAT_NEW_PASSPHRASE_*, while preserving the full sentinel error chain
+		// via Unwrap() without duplicating error prefixes.
 		msg := err.Error()
 		msg = strings.ReplaceAll(msg, auth.EnvPassphraseFD, EnvNewPassphraseFD)
 		msg = strings.ReplaceAll(msg, auth.EnvPassphraseFile, EnvNewPassphraseFile)
 		msg = strings.ReplaceAll(msg, auth.EnvPassphrase, EnvNewPassphrase)
-		if errors.Is(err, auth.ErrPassphraseRequired) {
-			return nil, fmt.Errorf("%w: %s", auth.ErrPassphraseRequired, strings.TrimPrefix(msg, auth.ErrPassphraseRequired.Error()+": "))
-		}
-		if errors.Is(err, auth.ErrInsecurePermissions) {
-			return nil, fmt.Errorf("%w: %s", auth.ErrInsecurePermissions, msg)
-		}
-		if errors.Is(err, auth.ErrSymlinkRejected) {
-			return nil, fmt.Errorf("%w: %s", auth.ErrSymlinkRejected, msg)
-		}
-		return nil, errors.New(msg)
+		return nil, &rewrittenError{msg: msg, err: err}
 	}
 	return pass, nil
 }

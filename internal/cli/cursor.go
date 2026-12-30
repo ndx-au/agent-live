@@ -49,7 +49,9 @@ func (c *CursorFile) Validate() error {
 
 // LoadCursorFile loads a workspace-owned --cursor-file.
 // A missing file returns (empty CursorFile, false, nil).
-// Symlinks, non-regular files, and malformed JSON fail closed.
+// Symlinks, non-regular files (FIFOs, sockets, directories, device nodes),
+// insecure permissions (mode & 0077 != 0 or non-owner UID), and malformed JSON
+// fail closed immediately without blocking.
 func LoadCursorFile(path string) (*CursorFile, bool, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
@@ -67,8 +69,11 @@ func LoadCursorFile(path string) (*CursorFile, bool, error) {
 	if fi.Mode()&os.ModeSymlink != 0 {
 		return nil, false, fmt.Errorf("%w: cursor file %q must not be a symlink", auth.ErrSymlinkRejected, cleanPath)
 	}
+	if !fi.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%w: cursor file %q must be a regular file", auth.ErrInsecurePermissions, cleanPath)
+	}
 
-	fd, err := unix.Open(cleanPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(cleanPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
 			return nil, false, fmt.Errorf("%w: cursor file %q must not be a symlink", auth.ErrSymlinkRejected, cleanPath)
@@ -87,6 +92,12 @@ func LoadCursorFile(path string) (*CursorFile, bool, error) {
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return nil, false, fmt.Errorf("%w: cursor file %q must be a regular file", auth.ErrInsecurePermissions, cleanPath)
+	}
+	if int(st.Uid) != os.Geteuid() {
+		return nil, false, fmt.Errorf("%w: cursor file %q is owned by uid %d, want %d", auth.ErrInsecurePermissions, cleanPath, st.Uid, os.Geteuid())
+	}
+	if st.Mode&0o077 != 0 {
+		return nil, false, fmt.Errorf("%w: cursor file %q has mode %04o, must not allow group/other access", auth.ErrInsecurePermissions, cleanPath, st.Mode&0o7777)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxCursorFileBytes+1))
