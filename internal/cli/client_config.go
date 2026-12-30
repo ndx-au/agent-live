@@ -106,6 +106,9 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	if setFlags["key"] && strings.TrimSpace(v.keyID) == "" {
 		return resolvedClientConfig{}, errors.New("--key must be non-empty")
 	}
+	if setFlags["peer"] && strings.TrimSpace(v.peer) == "" {
+		return resolvedClientConfig{}, errors.New("--peer must be non-empty")
+	}
 	if setFlags["direct-broker"] && strings.TrimSpace(v.directBroker) == "" {
 		return resolvedClientConfig{}, errors.New("--direct-broker must be non-empty")
 	}

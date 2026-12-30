@@ -221,13 +221,46 @@ func cursorsMapToJSON(in map[string]*agentlivev1.RoomCursorState) map[string]Cur
 	return out
 }
 
+// DestinationJSON identifies the effective delivery target for a post receipt (FR-35).
+type DestinationJSON struct {
+	Mode string `json:"mode"`
+	Peer string `json:"peer,omitempty"`
+	Via  string `json:"via,omitempty"`
+}
+
+func effectiveDestination(cfg resolvedClientConfig) *DestinationJSON {
+	if cfg.peer == "" {
+		return &DestinationJSON{Mode: "local"}
+	}
+	via := "daemon"
+	if cfg.directBroker != "" {
+		via = "direct-broker"
+	}
+	return &DestinationJSON{
+		Mode: "peer",
+		Peer: cfg.peer,
+		Via:  via,
+	}
+}
+
+func (d *DestinationJSON) humanLabel() string {
+	if d == nil || d.Mode == "" || d.Mode == "local" {
+		return "local"
+	}
+	if d.Via != "" {
+		return fmt.Sprintf("peer:%s(%s)", d.Peer, d.Via)
+	}
+	return fmt.Sprintf("peer:%s", d.Peer)
+}
+
 type sayOutputJSON struct {
-	Status       string       `json:"status"`
-	EpochID      string       `json:"epoch_id"`
-	Deduplicated bool         `json:"deduplicated"`
-	DeliveredTo  uint32       `json:"delivered_to"`
-	Message      *MessageJSON `json:"message"`
-	Peers        []PeerJSON   `json:"peers"`
+	Status       string           `json:"status"`
+	EpochID      string           `json:"epoch_id"`
+	Destination  *DestinationJSON `json:"destination,omitempty"`
+	Deduplicated bool             `json:"deduplicated"`
+	DeliveredTo  uint32           `json:"delivered_to"`
+	Message      *MessageJSON     `json:"message"`
+	Peers        []PeerJSON       `json:"peers"`
 }
 
 type readOutputJSON struct {
@@ -245,15 +278,17 @@ type readOutputJSON struct {
 }
 
 type postedMetaJSON struct {
-	Message      *MessageJSON `json:"message"`
-	EpochID      string       `json:"epoch_id"`
-	Deduplicated bool         `json:"deduplicated"`
-	DeliveredTo  uint32       `json:"delivered_to"`
+	Message      *MessageJSON     `json:"message"`
+	EpochID      string           `json:"epoch_id"`
+	Destination  *DestinationJSON `json:"destination,omitempty"`
+	Deduplicated bool             `json:"deduplicated"`
+	DeliveredTo  uint32           `json:"delivered_to"`
 }
 
 type waitOutputJSON struct {
 	Status      string                     `json:"status"`
 	EpochID     string                     `json:"epoch_id"`
+	Destination *DestinationJSON           `json:"destination,omitempty"`
 	Room        string                     `json:"room,omitempty"`
 	OldestSeq   *uint64                    `json:"oldest_seq,omitempty"`
 	LatestSeq   *uint64                    `json:"latest_seq,omitempty"`
@@ -391,7 +426,7 @@ func printHumanMessage(w io.Writer, m MessageJSON) error {
 
 func printHumanWait(w io.Writer, out waitOutputJSON) error {
 	if out.Posted != nil && out.Posted.Message != nil {
-		if _, err := fmt.Fprintf(w, "posted %s #%d (delivered_to=%d)\n", out.Posted.Message.Room, out.Posted.Message.Seq, out.Posted.DeliveredTo); err != nil {
+		if _, err := fmt.Fprintf(w, "posted %s #%d (destination=%s delivered_to=%d)\n", out.Posted.Message.Room, out.Posted.Message.Seq, out.Posted.Destination.humanLabel(), out.Posted.DeliveredTo); err != nil {
 			return err
 		}
 	}

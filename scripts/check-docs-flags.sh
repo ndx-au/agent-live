@@ -53,6 +53,7 @@ SUBCOMMANDS = [
     ("leave",),
     ("clear",),
     ("status",),
+    ("version",),
 ]
 
 NON_ALCHAT_CMDS = {
@@ -150,7 +151,7 @@ def check_command_tokens(tokens, per_cmd, file_path, line_no, errors):
     if not tokens:
         return
     sub = tokens[0]
-    if sub in ("--help", "-h", "help", "version", "--version", "-v"):
+    if sub in ("--help", "-h", "help", "--version", "-v"):
         return
     if sub == "key":
         if len(tokens) < 2 or tokens[1].startswith("-"):

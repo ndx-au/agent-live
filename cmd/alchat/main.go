@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -59,8 +61,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "status":
 		return cli.RunStatus(args[1:], ioCfg)
 	case "version", "--version", "-v":
-		fmt.Fprintf(stdout, "alchat %s\n", Version)
-		return 0
+		return runVersion(args[0], args[1:], stdout, stderr)
 	case "help", "--help", "-h":
 		printUsage(stdout)
 		return 0
@@ -89,4 +90,38 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  alchat status [flags]        Check daemon readiness, epoch, auth, and counters")
 	fmt.Fprintln(w, "  alchat version               Print version information")
 	fmt.Fprintln(w, "  alchat --help                Show this help message")
+}
+
+func printVersionUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: alchat version")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Print version information and exit.")
+}
+
+func runVersion(cmd string, args []string, stdout, stderr io.Writer) int {
+	if cmd != "version" {
+		if len(args) > 0 {
+			fmt.Fprintf(stderr, "alchat %s: unexpected arguments: %v\n", cmd, args)
+			return 1
+		}
+		fmt.Fprintf(stdout, "alchat %s\n", Version)
+		return 0
+	}
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printVersionUsage(stdout)
+			return 0
+		}
+		fmt.Fprintf(stderr, "alchat version: %v\n", err)
+		printVersionUsage(stderr)
+		return 1
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "alchat version: unexpected positional arguments: %v\n", fs.Args())
+		return 1
+	}
+	fmt.Fprintf(stdout, "alchat %s\n", Version)
+	return 0
 }

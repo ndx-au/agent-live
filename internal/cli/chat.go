@@ -146,6 +146,79 @@ func resolveRoomsSelection(singleRoom string, singleSet bool, multiRooms string,
 	return out, nil
 }
 
+// terminatedByDoubleDash reports whether fs.Parse(rawArgs) stopped because of
+// an explicit standalone "--" option terminator (as opposed to a flag value
+// equal to "--", such as "--note --").
+func terminatedByDoubleDash(fs *flag.FlagSet, rawArgs []string) bool {
+	consumed := len(rawArgs) - fs.NArg()
+	if consumed <= 0 {
+		return false
+	}
+	type boolFlag interface {
+		IsBoolFlag() bool
+	}
+	i := 0
+	for i < consumed {
+		s := rawArgs[i]
+		if len(s) < 2 || s[0] != '-' {
+			return false
+		}
+		numMinuses := 1
+		if s[1] == '-' {
+			numMinuses++
+			if len(s) == 2 {
+				return i == consumed-1
+			}
+		}
+		name := s[numMinuses:]
+		if strings.IndexByte(name, '=') >= 0 {
+			i++
+			continue
+		}
+		if f := fs.Lookup(name); f != nil {
+			if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+				i++
+				continue
+			}
+		}
+		i += 2
+	}
+	return false
+}
+
+// findMisplacedFlag inspects positional arguments left unparsed by fs.Parse
+// (unless "--" explicitly terminated option parsing) and returns the first
+// token that matches a registered flag name on fs or help alias (-h/--help).
+func findMisplacedFlag(fs *flag.FlagSet, rawArgs []string) (string, bool) {
+	pos := fs.Args()
+	if len(pos) == 0 || terminatedByDoubleDash(fs, rawArgs) {
+		return "", false
+	}
+	for _, tok := range pos {
+		if len(tok) < 2 || tok[0] != '-' {
+			continue
+		}
+		trimmed := tok[1:]
+		if strings.HasPrefix(trimmed, "-") {
+			trimmed = trimmed[1:]
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+			continue
+		}
+		name := trimmed
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			name = name[:eq]
+		}
+		if name == "" {
+			continue
+		}
+		if name == "h" || name == "help" || fs.Lookup(name) != nil {
+			return tok, true
+		}
+	}
+	return "", false
+}
+
 func readMessageText(positional []string, stdinFlag bool, ioCfg IO) (string, error) {
 	if stdinFlag && len(positional) > 0 {
 		return "", errors.New("conflicting inputs: cannot combine --stdin with positional message text")
@@ -310,6 +383,9 @@ func buildWaitOutput(resp *agentlivev1.WaitResponse, singleRoom bool, posted *po
 		Peers:       peersToJSON(resp.GetPeers()),
 		Cursors:     cursorsMapToJSON(resp.GetCursors()),
 	}
+	if posted != nil {
+		out.Destination = posted.Destination
+	}
 	if singleRoom || resp.GetRoom() != "" {
 		out.Room = resp.GetRoom()
 		oldest := resp.GetOldestSeq()
@@ -357,6 +433,10 @@ func RunSay(args []string, ioCfg IO) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 1
+	}
+	if tok, ok := findMisplacedFlag(fs, args); ok {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: misplaced flag %s after message text\nPlace flags before the message, or use -- before literal text.\n", tok)
 		return 1
 	}
 	setFlags := map[string]bool{}
@@ -425,6 +505,7 @@ func RunSay(args []string, ioCfg IO) int {
 	out := sayOutputJSON{
 		Status:       "ok",
 		EpochID:      resp.GetEpochId(),
+		Destination:  effectiveDestination(cfg),
 		Deduplicated: resp.GetDeduplicated(),
 		DeliveredTo:  resp.GetDeliveredTo(),
 		Message:      messageToJSON(resp.GetMessage()),
@@ -437,7 +518,7 @@ func RunSay(args []string, ioCfg IO) int {
 				return 1
 			}
 		}
-		if _, err := fmt.Fprintf(ioCfg.Stdout, "delivered_to=%d deduplicated=%t epoch=%s\n", out.DeliveredTo, out.Deduplicated, out.EpochID); err != nil {
+		if _, err := fmt.Fprintf(ioCfg.Stdout, "destination=%s delivered_to=%d deduplicated=%t epoch=%s\n", out.Destination.humanLabel(), out.DeliveredTo, out.Deduplicated, out.EpochID); err != nil {
 			fmt.Fprintf(ioCfg.Stderr, "alchat say: write output: %v\n", err)
 			return 1
 		}
@@ -675,6 +756,10 @@ func RunAsk(args []string, ioCfg IO) int {
 		}
 		return 1
 	}
+	if tok, ok := findMisplacedFlag(fs, args); ok {
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: misplaced flag %s after message text\nPlace flags before the message, or use -- before literal text.\n", tok)
+		return 1
+	}
 	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
@@ -798,6 +883,7 @@ func RunAsk(args []string, ioCfg IO) int {
 	postedMeta := &postedMetaJSON{
 		Message:      messageToJSON(postResp.GetMessage()),
 		EpochID:      postedEpoch,
+		Destination:  effectiveDestination(cfg),
 		Deduplicated: postResp.GetDeduplicated(),
 		DeliveredTo:  postResp.GetDeliveredTo(),
 	}
@@ -1509,7 +1595,7 @@ func RunClear(args []string, ioCfg IO) int {
 		room   string
 		all    bool
 	)
-	registerClientFlags(fs, &common, true)
+	registerClientFlags(fs, &common, false)
 	fs.StringVar(&room, "room", "", "Single room slug to clear locally (mutually exclusive with --all)")
 	fs.BoolVar(&all, "all", false, "Clear all rooms locally (mutually exclusive with --room)")
 
@@ -1602,7 +1688,7 @@ func RunStatus(args []string, ioCfg IO) int {
 	fs.SetOutput(ioCfg.Stderr)
 
 	var common clientFlagValues
-	registerClientFlags(fs, &common, true)
+	registerClientFlags(fs, &common, false)
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

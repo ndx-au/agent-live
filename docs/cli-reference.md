@@ -2,7 +2,7 @@
 
 Complete reference for the `alchat` binary (`serve`, `init`/`install`, `key`, `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `leave`, `clear`, `status`, `version`), covering `M1` local `AF_UNIX`, `M2` opt-in loopback/HTTP/metrics transports, and `M3` `ndx-ip` overlay federation (`--peer`, `--direct-broker`, `--ndx-ingress-socket`), verified against `alchat <subcommand> --help` and live execution.
 
-> **Flag placement rule:** Go's `flag` package stops parsing flags at the first positional argument. On `alchat say` and `alchat ask`, place **all flags before the message text** (e.g., `alchat say --json --room general --from bot "hello"`, not `alchat say --room general --from bot "hello" --json`).
+> **Flag placement rule:** Go's `flag` package stops parsing flags at the first positional argument. On `alchat say` and `alchat ask`, place **all flags before the message text** (e.g., `alchat say --json --room general --from bot "hello"`). Trailing positional tokens matching a recognized `alchat` flag on `say`/`ask` (for example `alchat say --room general --from bot "hello" --peer remote` or `alchat say --room general --from bot "hello" -json`) fail closed with an actionable diagnostic rather than being sent as literal text. Quoted strings containing flag-like substrings (such as `alchat say --room general --from bot "Ran go test --race"`) remain valid message text; use `--` before literal flag tokens (for example `alchat say --room general --from bot -- "hello" --peer remote`) or `--stdin`.
 
 ---
 
@@ -162,7 +162,7 @@ Manages encrypted Ed25519 keypairs and `authorized_keys.json`.
 
 ### `alchat version` (aliases: `--version`, `-v`)
 
-Prints `alchat <version>` and exits `0`.
+Prints `alchat <version>` and exits `0`. Supports `alchat version --help` / `-h` (exits `0`) and rejects unexpected arguments (`exit 1`).
 
 ---
 
@@ -178,8 +178,8 @@ All chat subcommands (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `le
 | `--key <key_id>` | Ed25519 harness key ID (env: `ALCHAT_KEY`) |
 | `--insecure-no-auth` | Connect without Ed25519 signing (for local `--insecure-no-auth` daemons only) |
 | `--json` / `--human` | Force machine-readable JSON or concise human output |
-| `--peer <alias-or-ndi>` | Target remote `ndx-ip` peer alias or canonical `ndi:` device ID via local daemon proxy (`M3`; present on `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`; permanently rejected on `clear` and `status`; not present on `leave`) |
-| `--direct-broker <sock>` | Secondary daemonless `ndx-netd` `/broker/v1/*` socket path (`M3`; env: `ALCHAT_DIRECT_BROKER`; requires `--peer`; rejected on `clear`, `leave`, and `status`) |
+| `--peer <alias-or-ndi>` | Target remote `ndx-ip` peer alias or canonical `ndi:` device ID via local daemon proxy (`M3`; supported on `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`; not supported on `clear`, `leave`, or `status`; explicit empty/whitespace `--peer ""` fails closed) |
+| `--direct-broker <sock>` | Secondary daemonless `ndx-netd` `/broker/v1/*` socket path (`M3`; env: `ALCHAT_DIRECT_BROKER`; requires `--peer`; supported on `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`; not supported on `clear`, `leave`, or `status`) |
 
 ---
 
@@ -275,15 +275,15 @@ Lists active peer presence in a room. Requires `--room <slug>` (plus common clie
 
 ### `alchat leave [flags]`
 
-Clears caller presence lease in a room immediately. Requires `--room <slug>` and `--from <handle>` (or `ALCHAT_FROM`), plus common client flags (no `--peer`).
+Clears caller presence lease in a room immediately. Strictly local-only (does not accept `--peer` or `--direct-broker`). Requires `--room <slug>` and `--from <handle>` (or `ALCHAT_FROM`), plus common local client flags.
 
 ### `alchat clear [flags]`
 
-Clears local room buffer(s). Strictly local-only (`--peer` is permanently forbidden). Requires exactly one of `--room <slug>` or `--all`.
+Clears local room buffer(s). Strictly local-only (does not accept `--peer` or `--direct-broker`). Requires exactly one of `--room <slug>` or `--all`.
 
 ### `alchat status [flags]`
 
-Reports daemon readiness, version, `epoch_id`, auth mode, endpoints, active rooms/waiters/peers, buffered messages/bytes, evictions, dedup hits, uptime, and heap allocation. Accepts common client flags.
+Reports daemon readiness, version, `epoch_id`, auth mode, endpoints, active rooms/waiters/peers, buffered messages/bytes, evictions, dedup hits, uptime, and heap allocation. Strictly local-only (does not accept `--peer` or `--direct-broker`). Accepts common local client flags.
 
 ---
 
@@ -291,6 +291,7 @@ Reports daemon readiness, version, `epoch_id`, auth mode, endpoints, active room
 
 ### Core Objects
 
+- **`Destination`:** `{ "mode": "local" }` for local daemon delivery, or `{ "mode": "peer", "peer": "<alias-or-ndi>", "via": "daemon|direct-broker" }` for remote `--peer` delivery
 - **`Origin`:** `{ "type": "local|loopback|ndx_ip", "uid"?: uint32, "pid"?: uint32, "key_id"?: string, "device_id"?: string }`
 - **`Message`:** `{ "seq": uint64, "room": string, "from": string, "to"?: string, "ts": RFC3339Millis, "text": string, "kind": "chat|question|decision|status|handoff", "reply_to"?: uint64, "op_id"?: string, "origin"?: Origin }`
 - **`PeerPresence`:** `{ "room": string, "from": string, "origin"?: Origin, "state": "listening|working|reconnecting", "note"?: string, "updated_ts": RFC3339Millis }`
@@ -300,10 +301,10 @@ Reports daemon readiness, version, `epoch_id`, auth mode, endpoints, active room
 
 | Command | Top-Level JSON Fields |
 | --- | --- |
-| `say` | `status`, `epoch_id`, `deduplicated`, `delivered_to`, `message`, `peers` |
+| `say` | `status`, `epoch_id`, `destination`, `deduplicated`, `delivered_to`, `message`, `peers` |
 | `read` | `status`, `epoch_id`, `room`, `oldest_seq`, `latest_seq`, `next_seq`, `evicted`, `cursor_reset`, `has_more`, `messages`, `peers` |
 | `wait` | `status`, `epoch_id`, `room?`, `oldest_seq?`, `latest_seq?`, `next_seq?`, `evicted`, `cursor_reset`, `has_more`, `messages`, `peers`, `cursors` (map of room → `RoomCursorState`) |
-| `ask` | Same as `wait` plus `posted`: `{ "message", "epoch_id", "deduplicated", "delivered_to" }` |
+| `ask` | Same as `wait` plus `destination` and `posted`: `{ "message", "epoch_id", "destination", "deduplicated", "delivered_to" }` |
 | `watch` (NDJSON) | `status`, `epoch_id`, `message?`, `cursor?`, `evicted`, `cursor_reset` |
 | `rooms` | `status`, `epoch_id`, `rooms`: `[{ "room", "count", "oldest_seq", "latest_seq", "peer_count", "idle_ms", "buffered_bytes" }]` |
 | `who` | `status`, `epoch_id`, `room`, `peers` |
