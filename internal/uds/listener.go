@@ -17,8 +17,19 @@ import (
 
 const (
 	defaultProbeTimeout = 250 * time.Millisecond
-	dirLockFileName     = ".alchat.lock"
+	lockFilePrefix      = "."
+	lockFileSuffix      = ".lock"
 )
+
+// LockFileName returns the per-socket advisory lockfile name used for the
+// socket at socketPath: ".<socket-basename>.lock" in the socket's parent
+// directory. Deriving the lock from the socket basename lets several daemon
+// sockets (for example --socket and --http-socket) share one hardened parent
+// directory while still serializing every bind/stale-probe/unlink race on the
+// SAME socket path through an exclusive flock.
+func LockFileName(socketPath string) string {
+	return lockFilePrefix + filepath.Base(filepath.Clean(socketPath)) + lockFileSuffix
+}
 
 // ListenOptions configures hardened AF_UNIX socket creation and lifecycle.
 type ListenOptions struct {
@@ -100,7 +111,8 @@ func Listen(opts ListenOptions) (*Listener, error) {
 		return nil, err
 	}
 
-	lockFD, err := acquireDirFlock(dirFD, parentDir, uint32(os.Geteuid()))
+	lockName := LockFileName(cleanPath)
+	lockFD, err := acquireDirFlock(dirFD, parentDir, lockName, uint32(os.Geteuid()))
 	_ = unix.Close(dirFD)
 	if err != nil {
 		return nil, err
@@ -156,7 +168,7 @@ func Listen(opts ListenOptions) (*Listener, error) {
 	return &Listener{
 		unixLn:   unixLn,
 		path:     cleanPath,
-		lockPath: filepath.Join(parentDir, dirLockFileName),
+		lockPath: filepath.Join(parentDir, lockName),
 		lockFD:   lockFD,
 		dev:      uint64(boundSt.Dev),
 		ino:      uint64(boundSt.Ino),
@@ -299,8 +311,11 @@ func ensureAndOpenSecureParentDirWithHook(parentDir string, sharedGroup bool, gr
 	return fd, nil
 }
 
-func acquireDirFlock(dirFD int, parentDir string, wantUID uint32) (int, error) {
-	lockFD, err := unix.Openat(dirFD, dirLockFileName, unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+func acquireDirFlock(dirFD int, parentDir, lockName string, wantUID uint32) (int, error) {
+	if lockName == "" || lockName == lockFilePrefix+lockFileSuffix || filepath.Base(lockName) != lockName {
+		return -1, fmt.Errorf("%w: invalid lockfile name %q", ErrInvalidPath, lockName)
+	}
+	lockFD, err := unix.Openat(dirFD, lockName, unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
 			return -1, fmt.Errorf("%w: lockfile in %q is a symlink", ErrInsecureParentDir, parentDir)
@@ -322,7 +337,7 @@ func acquireDirFlock(dirFD int, parentDir string, wantUID uint32) (int, error) {
 	if err := unix.Flock(lockFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = unix.Close(lockFD)
 		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			return -1, fmt.Errorf("%w: directory lock held in %q", ErrSocketBusy, parentDir)
+			return -1, fmt.Errorf("%w: socket lock %q held in %q", ErrSocketBusy, lockName, parentDir)
 		}
 		return -1, fmt.Errorf("flock directory lockfile in %q: %w", parentDir, err)
 	}

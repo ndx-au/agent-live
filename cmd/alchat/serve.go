@@ -7,16 +7,20 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sync"
 	"syscall"
 
 	"github.com/ndx-au/agent-live/internal/auth"
 	"github.com/ndx-au/agent-live/internal/config"
 	"github.com/ndx-au/agent-live/internal/grpcserver"
+	"github.com/ndx-au/agent-live/internal/httpcompat"
 	"github.com/ndx-au/agent-live/internal/hub"
+	"github.com/ndx-au/agent-live/internal/metrics"
 	"github.com/ndx-au/agent-live/internal/platform"
 	"github.com/ndx-au/agent-live/internal/uds"
 )
@@ -112,43 +116,126 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	srv, err := grpcserver.New(grpcserver.Config{
-		Hub:            h,
-		Verifier:       verifier,
-		InsecureNoAuth: cfg.InsecureNoAuth,
-		PeerPolicy: uds.PeerPolicy{
-			AllowedUIDs: cfg.AllowUIDs,
-			AllowedGIDs: cfg.AllowGIDs,
-		},
-		MaxConnections: cfg.MaxConnections,
-		Version:        Version,
-		Endpoints:      []string{"unix://" + ln.Path()},
-		Logger:         logger,
-	})
-	if err != nil {
-		_ = ln.Close()
+	// Primary listener is acquired. From here every failure path MUST close
+	// every already-bound listener (inode-verified unlink for owned UDS paths)
+	// so no orphaned sockets are left behind.
+	ts := &transportSet{primary: ln}
+	failStartup := func(msg string, err error) int {
+		ts.closeAll()
 		h.Shutdown()
-		logger.Error("failed to initialize grpc server", "error", err.Error())
-		fmt.Fprintf(stderr, "alchat serve: server init failed: %v\n", err)
+		logger.Error(msg, "error", err.Error())
+		fmt.Fprintf(stderr, "alchat serve: %s: %v\n", msg, err)
 		return 1
+	}
+
+	// Optional M2 listeners (FR-23, FR-24, FR-32). Addresses were already
+	// validated fail-closed by config.LoadServeConfig before any bind; the
+	// Listen* helpers re-validate defensively before calling net.Listen.
+	if cfg.HTTPSocket != "" {
+		httpUnixLn, err := httpcompat.ListenUnix(uds.ListenOptions{
+			SocketPath:  cfg.HTTPSocket,
+			SharedGroup: cfg.SharedGroup,
+			SocketMode:  cfg.SocketMode,
+		})
+		if err != nil {
+			return failStartup("bind http socket failed", err)
+		}
+		ts.httpUnix = httpUnixLn
+	}
+	if cfg.GRPCListen != "" {
+		grpcTCPLn, err := grpcserver.ListenLoopbackTCP(cfg.GRPCListen)
+		if err != nil {
+			return failStartup("bind loopback grpc listener failed", err)
+		}
+		ts.grpcTCP = grpcTCPLn
+	}
+	if cfg.HTTPListen != "" {
+		httpTCPLn, err := httpcompat.ListenLoopbackTCP(cfg.HTTPListen)
+		if err != nil {
+			return failStartup("bind loopback http listener failed", err)
+		}
+		ts.httpTCP = httpTCPLn
+	}
+
+	endpoints := ts.endpoints()
+	peerPolicy := uds.PeerPolicy{
+		AllowedUIDs: cfg.AllowUIDs,
+		AllowedGIDs: cfg.AllowGIDs,
+	}
+
+	// One shared Hub + one shared Verifier + one metrics Registry across every
+	// active transport (OPS-03). Hub shutdown is coordinated once by runServe.
+	reg, err := metrics.New(metrics.Config{Hub: h, Verifier: verifier})
+	if err != nil {
+		return failStartup("metrics init failed", err)
+	}
+
+	newGRPC := func(mode grpcserver.TransportMode) (*grpcserver.Server, error) {
+		return grpcserver.New(grpcserver.Config{
+			Hub:             h,
+			Verifier:        verifier,
+			InsecureNoAuth:  cfg.InsecureNoAuth,
+			Transport:       mode,
+			PeerPolicy:      peerPolicy,
+			MaxConnections:  cfg.MaxConnections,
+			SkipHubShutdown: true,
+			Version:         Version,
+			Endpoints:       endpoints,
+			Logger:          logger,
+		})
+	}
+	newHTTP := func() (*httpcompat.Server, error) {
+		return httpcompat.New(httpcompat.Config{
+			Hub:            h,
+			Verifier:       verifier,
+			InsecureNoAuth: cfg.InsecureNoAuth,
+			PeerPolicy:     peerPolicy,
+			MetricsHandler: reg.Handler(),
+			MaxConnections: cfg.MaxConnections,
+			MaxNoteBytes:   cfg.Hub.MaxNoteBytes,
+			Version:        Version,
+			Logger:         logger,
+		})
+	}
+
+	var servers []runningServer
+	udsSrv, err := newGRPC(grpcserver.TransportUnix)
+	if err != nil {
+		return failStartup("server init failed", err)
+	}
+	servers = append(servers, runningServer{name: metrics.TransportUDSGRPC, srv: udsSrv, ln: ts.primary})
+	if ts.grpcTCP != nil {
+		s, err := newGRPC(grpcserver.TransportLoopbackTCP)
+		if err != nil {
+			return failStartup("loopback grpc server init failed", err)
+		}
+		servers = append(servers, runningServer{name: metrics.TransportLoopbackGRPC, srv: s, ln: ts.grpcTCP})
+	}
+	if ts.httpTCP != nil {
+		s, err := newHTTP()
+		if err != nil {
+			return failStartup("http server init failed", err)
+		}
+		servers = append(servers, runningServer{name: metrics.TransportHTTPTCP, srv: s, ln: ts.httpTCP})
+	}
+	if ts.httpUnix != nil {
+		s, err := newHTTP()
+		if err != nil {
+			return failStartup("http socket server init failed", err)
+		}
+		servers = append(servers, runningServer{name: metrics.TransportHTTPUnix, srv: s, ln: ts.httpUnix})
+	}
+	for _, rs := range servers {
+		if err := reg.RegisterTransport(rs.name, rs.srv); err != nil {
+			return failStartup("metrics transport registration failed", err)
+		}
 	}
 
 	// OpenBSD post-bind sandboxing (unveil + UnveilBlock + pledge). No-op on
 	// non-OpenBSD hosts; fails closed if sandboxing fails on OpenBSD.
-	sandboxRes, err := platform.ApplyPostBindSandbox(platform.SandboxConfig{
-		AuthReloadEnabled:   !cfg.InsecureNoAuth,
-		ConfigDir:           cfg.ConfigDir,
-		AuthorizedKeysPath:  auth.RegistryPath(cfg.ConfigDir),
-		DenyKeysDir:         filepath.Join(cfg.ConfigDir, auth.KeysSubdir),
-		DaemonManagedSocket: !ln.ExternallyManaged(),
-		SocketDir:           filepath.Dir(ln.Path()),
-	})
+	sandboxRes, err := platform.ApplyPostBindSandbox(buildSandboxConfig(cfg, ts))
 	if err != nil {
-		_ = ln.Close()
-		h.Shutdown()
-		logger.Error("post-bind sandbox failed", "error", err.Error())
-		fmt.Fprintf(stderr, "alchat serve: post-bind sandbox failed: %v\n", err)
-		return 1
+		return failStartup("post-bind sandbox failed", err)
 	}
 	if sandboxRes.Applied {
 		logger.Info("applied OpenBSD post-bind sandbox",
@@ -169,6 +256,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		"activation", activationSource,
 		"activation_name", activationName,
 		"externally_managed", ln.ExternallyManaged(),
+		"endpoints", endpoints,
 		"auth_mode", cfg.AuthMode,
 		"active_keys", activeKeys,
 		"max_connections", cfg.MaxConnections,
@@ -176,10 +264,17 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		"memory_limit_bytes", effectiveMemLimit,
 	)
 
-	serveErrCh := make(chan error, 1)
-	go func() {
-		serveErrCh <- srv.Serve(ln)
-	}()
+	type serveResult struct {
+		name string
+		err  error
+	}
+	serveErrCh := make(chan serveResult, len(servers))
+	for _, rs := range servers {
+		rs := rs
+		go func() {
+			serveErrCh <- serveResult{name: rs.name, err: rs.srv.Serve(rs.ln)}
+		}()
+	}
 
 	// OPS-01: Notify systemd (READY=1) once bound/activated and accepting.
 	// Notification errors log a warning without aborting daemon operation.
@@ -197,6 +292,32 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	signal.Notify(termCh, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(termCh)
 
+	// drainAll wakes every blocked Wait/Watch/HTTP wait/SSE stream with
+	// shutting_down via a single Hub.Shutdown, drains every server in parallel
+	// within DrainTimeout, collects every Serve result, and finally closes
+	// every listener (inode-verified unlink of daemon-owned UDS paths).
+	drainAll := func(pending int) []serveResult {
+		h.Shutdown()
+		drainCtx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
+		var wg sync.WaitGroup
+		for _, rs := range servers {
+			rs := rs
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = rs.srv.Shutdown(drainCtx)
+			}()
+		}
+		wg.Wait()
+		cancel()
+		results := make([]serveResult, 0, pending)
+		for i := 0; i < pending; i++ {
+			results = append(results, <-serveErrCh)
+		}
+		ts.closeAll()
+		return results
+	}
+
 	for {
 		select {
 		case <-sighupCh:
@@ -204,6 +325,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 				logger.Info("received SIGHUP; reload skipped under --insecure-no-auth")
 				continue
 			}
+			// The single shared Verifier is consulted by every transport, so one
+			// atomic reload applies to UDS gRPC, loopback gRPC, HTTP TCP and
+			// HTTP UDS simultaneously.
 			if err := verifier.Reload(); err != nil {
 				logger.Error("failed to reload authorized_keys.json; retaining previous key table",
 					"config_dir", cfg.ConfigDir,
@@ -214,12 +338,14 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 			logger.Info("reloaded authorized_keys.json",
 				"config_dir", cfg.ConfigDir,
 				"active_keys", verifier.ActiveKeyCount(),
+				"transports", len(servers),
 			)
 
 		case sig := <-termCh:
 			logger.Info("shutdown signal received",
 				"signal", sig.String(),
 				"drain_timeout_ms", cfg.DrainTimeout.Milliseconds(),
+				"transports", len(servers),
 			)
 			// OPS-01: Notify systemd (STOPPING=1) before draining active waiters.
 			if sent, notifyErr := platform.SendStopping(); notifyErr != nil {
@@ -228,28 +354,129 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 				logger.Debug("sent sd_notify STOPPING=1")
 			}
 
-			drainCtx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
-			_ = srv.Shutdown(drainCtx)
-			cancel()
-
-			serveErr := <-serveErrCh
-			_ = ln.Close()
-			if serveErr != nil {
-				logger.Error("server exited with error during shutdown", "error", serveErr.Error())
-				return 1
+			code := 0
+			for _, res := range drainAll(len(servers)) {
+				if res.err != nil {
+					logger.Error("server exited with error during shutdown",
+						"transport", res.name,
+						"error", res.err.Error(),
+					)
+					code = 1
+				}
 			}
-			return 0
-
-		case serveErr := <-serveErrCh:
-			_ = ln.Close()
-			h.Shutdown()
-			if serveErr != nil {
-				logger.Error("server exited unexpectedly", "error", serveErr.Error())
-				return 1
+			if code == 0 {
+				logger.Info("alchat daemon stopped", "transports", len(servers))
 			}
-			return 0
+			return code
+
+		case res := <-serveErrCh:
+			// One transport stopped on its own: tear down every transport so the
+			// daemon never keeps running in a partially-served state.
+			code := 0
+			if res.err != nil {
+				logger.Error("server exited unexpectedly",
+					"transport", res.name,
+					"error", res.err.Error(),
+				)
+				code = 1
+			}
+			for _, other := range drainAll(len(servers) - 1) {
+				if other.err != nil {
+					logger.Error("server exited with error during shutdown",
+						"transport", other.name,
+						"error", other.err.Error(),
+					)
+					code = 1
+				}
+			}
+			return code
 		}
 	}
+}
+
+// servable is the common surface of grpcserver.Server and httpcompat.Server.
+type servable interface {
+	Serve(net.Listener) error
+	Shutdown(context.Context) error
+	ActiveConnections() int
+	RejectedConnections() uint64
+}
+
+type runningServer struct {
+	name string
+	srv  servable
+	ln   net.Listener
+}
+
+// transportSet owns every bound listener for one alchat serve process.
+type transportSet struct {
+	primary  *uds.Listener
+	httpUnix *uds.Listener
+	grpcTCP  net.Listener
+	httpTCP  net.Listener
+}
+
+// endpoints returns the client-facing endpoint URIs of every active listener
+// (surfaced in StatusResponse.endpoints and startup logs).
+func (t *transportSet) endpoints() []string {
+	var out []string
+	if t.primary != nil {
+		out = append(out, "unix://"+t.primary.Path())
+	}
+	if t.grpcTCP != nil {
+		out = append(out, "grpc://"+t.grpcTCP.Addr().String())
+	}
+	if t.httpTCP != nil {
+		out = append(out, "http://"+t.httpTCP.Addr().String())
+	}
+	if t.httpUnix != nil {
+		out = append(out, "http+unix://"+t.httpUnix.Path())
+	}
+	return out
+}
+
+// closeAll closes every bound listener. uds.Listener.Close is idempotent and
+// unlinks only daemon-owned socket inodes; TCP double-close errors are ignored.
+func (t *transportSet) closeAll() {
+	if t.httpTCP != nil {
+		_ = t.httpTCP.Close()
+	}
+	if t.grpcTCP != nil {
+		_ = t.grpcTCP.Close()
+	}
+	if t.httpUnix != nil {
+		_ = t.httpUnix.Close()
+	}
+	if t.primary != nil {
+		_ = t.primary.Close()
+	}
+}
+
+// buildSandboxConfig derives the OpenBSD post-bind sandbox inputs from the
+// active transport set: "inet" is pledged only when a loopback TCP listener is
+// bound, and every daemon-owned socket directory is unveiled for shutdown
+// lstat/unlink.
+func buildSandboxConfig(cfg *config.ServeConfig, t *transportSet) platform.SandboxConfig {
+	sc := platform.SandboxConfig{
+		AuthReloadEnabled:  !cfg.InsecureNoAuth,
+		ConfigDir:          cfg.ConfigDir,
+		AuthorizedKeysPath: auth.RegistryPath(cfg.ConfigDir),
+		DenyKeysDir:        filepath.Join(cfg.ConfigDir, auth.KeysSubdir),
+		AllowInet:          t.grpcTCP != nil || t.httpTCP != nil,
+	}
+	var ownedDirs []string
+	if t.primary != nil && !t.primary.ExternallyManaged() {
+		ownedDirs = append(ownedDirs, filepath.Dir(t.primary.Path()))
+	}
+	if t.httpUnix != nil && !t.httpUnix.ExternallyManaged() {
+		ownedDirs = append(ownedDirs, filepath.Dir(t.httpUnix.Path()))
+	}
+	if len(ownedDirs) > 0 {
+		sc.DaemonManagedSocket = true
+		sc.SocketDir = ownedDirs[0]
+		sc.AdditionalSocketDirs = ownedDirs[1:]
+	}
+	return sc
 }
 
 func newServeLogger(w io.Writer, format, levelStr string) *slog.Logger {

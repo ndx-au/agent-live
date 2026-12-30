@@ -29,9 +29,13 @@ type SandboxConfig struct {
 	// needs inode-verified lstat/unlink + flock unlock during graceful shutdown.
 	DaemonManagedSocket bool
 	SocketDir           string
+	// AdditionalSocketDirs lists further daemon-owned socket parent directories
+	// (for example a --http-socket in a different directory than --socket).
+	// Each is unveiled "rwc" alongside SocketDir when DaemonManagedSocket is true.
+	AdditionalSocketDirs []string
 
 	// AllowInet adds the OpenBSD "inet" pledge promise when an opt-in loopback
-	// TCP listener is active (reserved for M2/P04; false in M1/P03).
+	// TCP listener (--grpc-listen or --http-listen) is active (M2/P04).
 	AllowInet bool
 }
 
@@ -88,8 +92,11 @@ func BuildOpenBSDSandboxPlan(cfg SandboxConfig) SandboxPlan {
 		}
 	}
 
-	if cfg.DaemonManagedSocket && strings.TrimSpace(cfg.SocketDir) != "" {
+	if cfg.DaemonManagedSocket {
 		addUnveil(cfg.SocketDir, "rwc")
+		for _, dir := range cfg.AdditionalSocketDirs {
+			addUnveil(dir, "rwc")
+		}
 	}
 
 	promises := []string{"stdio", "unix"}

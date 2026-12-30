@@ -185,7 +185,7 @@ Run `alchat serve` under a lightweight user supervisor (such as `tmux`, `supervi
 alchat serve --log-format json
 ```
 
-> **Windows-hosted agents:** Milestone `M2` (`P04`) adds opt-in fail-closed loopback TCP gRPC (`--grpc-listen 127.0.0.1:<port>`) and HTTP/1.1 + SSE (`--http-listen 127.0.0.1:<port>`) with default-ON Ed25519 authentication so native Windows harnesses can reach a WSL2 `alchat` daemon cleanly across localhost.
+> **Windows-hosted agents:** Milestone `M2` (`P04`) adds opt-in fail-closed loopback TCP gRPC (`--grpc-listen 127.0.0.1:<port>`) and HTTP/1.1 + SSE (`--http-listen 127.0.0.1:<port>`) with default-ON Ed25519 authentication so native Windows harnesses can reach a WSL2 `alchat` daemon cleanly across localhost. See [Section 9](#9-optional-m2-transports-loopback-grpc-http--sse-metrics).
 
 ---
 
@@ -228,10 +228,10 @@ Immediately after binding its `AF_UNIX` listener, `alchat serve` on OpenBSD rest
 - **`unveil(2)` rules:**
   - `<config-dir>` (`"r"`) and `<config-dir>/authorized_keys.json` (`"r"`) when Ed25519 auth is enabled (so `rcctl reload alchat` / `SIGHUP` can reload public keys in place).
   - `<config-dir>/keys` (`""`) when present on disk, explicitly denying the daemon access to encrypted private key files.
-  - `<socket-dir>` (`"rwc"`) when daemon-managed (for inode-verified `lstat`/`unlink` on shutdown).
+  - `<socket-dir>` (`"rwc"`) when daemon-managed (for inode-verified `lstat`/`unlink` on shutdown). When `--http-socket` lives in a different directory, that directory is unveiled `"rwc"` too.
   - `unix.UnveilBlock()` locks the filesystem view permanently.
 - **`pledge(2)` promises:**
-  - Minimal post-bind set: `"stdio unix rpath cpath flock"` for daemon-managed authenticated UDS mode (`"rpath"` for `SIGHUP` reload and shutdown `lstat`, `"cpath"` for inode-verified socket `unlink`, `"flock"` for releasing the directory advisory lock; `"inet"` is omitted unless a loopback TCP listener is explicitly enabled in `M2`).
+  - Minimal post-bind set: `"stdio unix rpath cpath flock"` for daemon-managed authenticated UDS mode (`"rpath"` for `SIGHUP` reload and shutdown `lstat`, `"cpath"` for inode-verified socket `unlink`, `"flock"` for releasing the per-socket advisory lock). `"inet"` is added only when `--grpc-listen` or `--http-listen` enables a loopback TCP listener (for example `"stdio unix inet rpath cpath flock"`).
 
 Peer credentials on OpenBSD are extracted purely in Go (`CGO_ENABLED=0`) via `SO_PEERCRED` (`struct sockpeercred`).
 
@@ -318,7 +318,36 @@ Configuration precedence (`OPS-02`): **CLI flags > `ALCHAT_*` environment variab
 | `unix socket path under /mnt/* is refused on WSL2` | Explicit `--socket` or `ALCHAT_SOCKET` points to Windows DrvFs | Use a Linux-native path such as `/run/user/$(id -u)/alchat/live.sock` or `/tmp/alchat-$(id -u)/live.sock`, or unset `ALCHAT_SOCKET`. |
 | `unix socket path exceeds portable sun_path limit (< 104 bytes)` | Explicit socket path is `>= 104` bytes (common with deep temp dirs) | Choose a short path `< 104` bytes (e.g., `/tmp/alchat-$(id -u)/live.sock`). |
 | `insecure socket parent directory` | Parent dir is a symlink, owned by another UID, or has group/world write bits (or `0750` under `0600` mode) | Use `0700` for default `0600` mode, or `0750` paired with `--socket-mode 0660` for shared-group system installs. |
-| `unix socket is already held by a live listener` | Another `alchat serve` instance already owns the socket or directory `flock` | Inspect existing service (`alchat status`, `systemctl`, `rcctl`, or `launchctl`); never delete a live socket manually. Stale sockets (`ECONNREFUSED`) are recovered automatically. |
+| `unix socket is already held by a live listener` | Another `alchat serve` instance already owns the socket or its per-socket `flock` (`.<socket-name>.lock` in the socket directory) | Inspect existing service (`alchat status`, `systemctl`, `rcctl`, or `launchctl`); never delete a live socket manually. Stale sockets (`ECONNREFUSED`) are recovered automatically. |
 | `socket activation failed` (`LISTEN_FDS` error) | `LISTEN_FDS > 1`, malformed `LISTEN_PID`/`LISTEN_FDS`, or FD `3` is not a listening `AF_UNIX` `SOCK_STREAM` socket | Verify the `.socket` unit exposes a single `ListenStream=` Unix path and check `journalctl -u alchat`. |
+| `invalid grpc_listen ...: non-loopback address rejected` (or `http_listen`) | `--grpc-listen` / `--http-listen` (or `ALCHAT_GRPC_LISTEN`, `ALCHAT_HTTP_LISTEN`, `grpc_listen`, `http_listen`) names a wildcard (`0.0.0.0`, `[::]`), an empty host (`:18788`), a non-loopback IP or a hostname other than `localhost` | Use an explicit loopback address such as `127.0.0.1:18788` or `[::1]:18788`. The daemon exits `1` before it binds any socket. |
+| `bind loopback ... listener failed` | The loopback port is already in use | Choose a free port. The daemon closes and unlinks every socket it already bound, then exits `1`. |
+
+---
+
+## 9. Optional M2 Transports (Loopback gRPC, HTTP + SSE, Metrics)
+
+The hardened `AF_UNIX` gRPC socket is always on. The three `M2` transports are **off by default** and each one must be enabled explicitly:
+
+| Flag | Environment | `config.json` key | Transport |
+| --- | --- | --- | --- |
+| `--grpc-listen <loopback-ip:port>` | `ALCHAT_GRPC_LISTEN` | `grpc_listen` | gRPC `agentlive.v1.ChatService` over loopback TCP |
+| `--http-listen <loopback-ip:port>` | `ALCHAT_HTTP_LISTEN` | `http_listen` | HTTP/1.1 JSON + SSE over loopback TCP |
+| `--http-socket <path>` | `ALCHAT_HTTP_SOCKET` | `http_socket` | HTTP/1.1 JSON + SSE over a hardened `AF_UNIX` socket (`< 104` bytes) |
+
+```bash
+alchat serve \
+  --grpc-listen 127.0.0.1:18788 \
+  --http-listen 127.0.0.1:18789 \
+  --http-socket /tmp/alchat-$(id -u)/http.sock
+```
+
+- **Loopback only (`SEC-01`):** TCP addresses must be `127.0.0.0/8`, `[::1]` or `localhost` (only when every resolved address is loopback). Wildcards, empty hosts and non-loopback addresses fail closed with exit `1` before any socket is bound.
+- **One daemon state:** every transport shares one in-memory hub, one Ed25519 verifier and one metrics registry. A message posted over one transport is visible over all of them with the same envelope. The server stamps `origin` as `local` (UID + `key_id`) on `AF_UNIX` transports and as `loopback` (`key_id`) on TCP transports.
+- **Authentication:** Ed25519 request signing stays required on every transport. Unsigned loopback gRPC calls get `UNAUTHENTICATED` and unsigned HTTP chat requests get `401`. `GET /v1/health` and `GET /v1/metrics` do not need a signature but stay behind the loopback and `AF_UNIX` peer checks.
+- **Shared socket directory:** `--socket` and `--http-socket` can share one `0700` directory. Each socket uses its own advisory lock file `.<socket-name>.lock`.
+- **Status:** `alchat status` lists every active endpoint (`unix://`, `grpc://`, `http://`, `http+unix://`).
+- **Metrics (`OPS-03`):** `GET /v1/metrics` on an enabled HTTP transport serves Prometheus text format `0.0.4` with live hub, auth and per-transport connection values (`uds_grpc`, `loopback_grpc`, `http_tcp`, `http_uds`). Metrics never contain message text, peer notes, room names or key material.
+- **Reload and shutdown:** `SIGHUP` reloads `authorized_keys.json` once for every transport. `SIGTERM`/`SIGINT` wakes every blocked gRPC `Wait`/`Watch`, HTTP `/wait` and SSE `/stream` client with `shutting_down`, drains every transport within `--drain-timeout`, unlinks the daemon-owned sockets and exits `0`.
 
 See [Delegated Sub-Agent Workflow Guide](subagent-workflow.md) for the complete `alchat` client CLI playbook, Ed25519 passphrase channels, secret-pattern guard, and recovery recipes.
