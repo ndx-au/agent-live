@@ -1,11 +1,11 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T03:10:20Z",
+  "reconciled_at": "2026-12-30T03:31:44Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "60f54445fd632fad7cf38414ddc1934827de92e5461ff4061f4daadb0665f990",
+  "roadmap_sha256": "6eaa279cf9fd61c6342a83841a1e94900ff9dc49914d15a31b5fdc7bb04a77b5",
   "fetch_complete": true,
-  "earliest_eligible_slice": null,
+  "earliest_eligible_slice": "P03-S04",
   "anomalies": [],
   "phases": {
     "P00": {
@@ -272,12 +272,85 @@
     "P03": {
       "milestone": "M1",
       "title": "Interactive Harness-Scanning Installer & Cross-Platform Daemon Packaging (systemd, WSL2, OpenBSD, macOS)",
-      "status": "unplanned",
+      "status": "in_progress",
       "complete": false,
-      "mapped": false,
+      "mapped": true,
       "integrated_acceptance_passed": false,
       "anomalies": [],
-      "required_slices": []
+      "required_slices": [
+        {
+          "id": "P03-S01",
+          "title": "[P03-S01] Interactive host harness-scanning installer (alchat init / alchat install)",
+          "issue_number": 14,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/14",
+          "dependencies": [
+            "P02-S04"
+          ],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T03:31:25Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/14#issuecomment-8208707871"
+          ],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P03-S02",
+          "title": "[P03-S02] Cross-platform daemon activation, OS sandboxing, WSL2 socket policy, service templates, and install docs",
+          "issue_number": 15,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/15",
+          "dependencies": [
+            "P02-S04"
+          ],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T03:31:29Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/15#issuecomment-8208709274"
+          ],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P03-S03",
+          "title": "[P03-S03] Native platform qualification (Apple Silicon darwin/arm64 and OpenBSD external qualification)",
+          "issue_number": 16,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/16",
+          "dependencies": [
+            "P03-S01",
+            "P03-S02"
+          ],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T03:31:33Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/16#issuecomment-8208710702"
+          ],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P03-S04",
+          "title": "[P03-S04] Independent P03 phase-exit verification and gate review",
+          "issue_number": 17,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/17",
+          "dependencies": [
+            "P03-S01",
+            "P03-S02",
+            "P03-S03"
+          ],
+          "independent_verification": true,
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T03:31:35Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/17#issuecomment-8208712155"
+          ],
+          "blocking_links": [],
+          "anomalies": []
+        }
+      ]
     },
     "P04": {
       "milestone": "M2",
