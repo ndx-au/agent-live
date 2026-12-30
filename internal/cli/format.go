@@ -1,0 +1,414 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+
+	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
+)
+
+func protoStatusString(s agentlivev1.ResponseStatus) string {
+	switch s {
+	case agentlivev1.ResponseStatus_RESPONSE_STATUS_OK:
+		return "ok"
+	case agentlivev1.ResponseStatus_RESPONSE_STATUS_TIMEOUT:
+		return "timeout"
+	case agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET:
+		return "reset"
+	case agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN:
+		return "shutting_down"
+	default:
+		return "error"
+	}
+}
+
+func protoKindString(k agentlivev1.MessageKind) string {
+	switch k {
+	case agentlivev1.MessageKind_MESSAGE_KIND_CHAT, agentlivev1.MessageKind_MESSAGE_KIND_UNSPECIFIED:
+		return "chat"
+	case agentlivev1.MessageKind_MESSAGE_KIND_QUESTION:
+		return "question"
+	case agentlivev1.MessageKind_MESSAGE_KIND_DECISION:
+		return "decision"
+	case agentlivev1.MessageKind_MESSAGE_KIND_STATUS:
+		return "status"
+	case agentlivev1.MessageKind_MESSAGE_KIND_HANDOFF:
+		return "handoff"
+	default:
+		return "chat"
+	}
+}
+
+func parseProtoKind(raw string) (agentlivev1.MessageKind, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "chat":
+		return agentlivev1.MessageKind_MESSAGE_KIND_CHAT, nil
+	case "question":
+		return agentlivev1.MessageKind_MESSAGE_KIND_QUESTION, nil
+	case "decision":
+		return agentlivev1.MessageKind_MESSAGE_KIND_DECISION, nil
+	case "status":
+		return agentlivev1.MessageKind_MESSAGE_KIND_STATUS, nil
+	case "handoff":
+		return agentlivev1.MessageKind_MESSAGE_KIND_HANDOFF, nil
+	default:
+		return agentlivev1.MessageKind_MESSAGE_KIND_UNSPECIFIED, fmt.Errorf("invalid --kind %q (allowed: chat, question, decision, status, handoff)", raw)
+	}
+}
+
+func protoPresenceString(s agentlivev1.PresenceState) string {
+	switch s {
+	case agentlivev1.PresenceState_PRESENCE_STATE_LISTENING:
+		return "listening"
+	case agentlivev1.PresenceState_PRESENCE_STATE_WORKING:
+		return "working"
+	case agentlivev1.PresenceState_PRESENCE_STATE_RECONNECTING:
+		return "reconnecting"
+	default:
+		return "unknown"
+	}
+}
+
+// OriginJSON mirrors PRD FR-07 origin JSON encoding.
+type OriginJSON struct {
+	Type     string  `json:"type"`
+	UID      *uint32 `json:"uid,omitempty"`
+	PID      *uint32 `json:"pid,omitempty"`
+	KeyID    string  `json:"key_id,omitempty"`
+	DeviceID string  `json:"device_id,omitempty"`
+}
+
+func originToJSON(o *agentlivev1.Origin) *OriginJSON {
+	if o == nil {
+		return nil
+	}
+	switch src := o.GetSource().(type) {
+	case *agentlivev1.Origin_Local:
+		uid := src.Local.GetUid()
+		out := &OriginJSON{
+			Type:  "local",
+			UID:   &uid,
+			KeyID: src.Local.GetKeyId(),
+		}
+		if src.Local.Pid != nil {
+			pid := src.Local.GetPid()
+			out.PID = &pid
+		}
+		return out
+	case *agentlivev1.Origin_Loopback:
+		return &OriginJSON{
+			Type:  "loopback",
+			KeyID: src.Loopback.GetKeyId(),
+		}
+	case *agentlivev1.Origin_NdxIp:
+		return &OriginJSON{
+			Type:     "ndx_ip",
+			DeviceID: src.NdxIp.GetDeviceId(),
+		}
+	default:
+		return nil
+	}
+}
+
+// MessageJSON mirrors PRD FR-07 lean v1 message envelope.
+type MessageJSON struct {
+	Seq     uint64      `json:"seq"`
+	Room    string      `json:"room"`
+	From    string      `json:"from"`
+	To      string      `json:"to,omitempty"`
+	TS      string      `json:"ts"`
+	Text    string      `json:"text"`
+	Kind    string      `json:"kind"`
+	ReplyTo uint64      `json:"reply_to,omitempty"`
+	OpID    string      `json:"op_id,omitempty"`
+	Origin  *OriginJSON `json:"origin,omitempty"`
+}
+
+func messageToJSON(m *agentlivev1.Message) *MessageJSON {
+	if m == nil {
+		return nil
+	}
+	return &MessageJSON{
+		Seq:     m.GetSeq(),
+		Room:    m.GetRoom(),
+		From:    m.GetFrom(),
+		To:      m.GetTo(),
+		TS:      m.GetTs(),
+		Text:    m.GetText(),
+		Kind:    protoKindString(m.GetKind()),
+		ReplyTo: m.GetReplyTo(),
+		OpID:    m.GetOpId(),
+		Origin:  originToJSON(m.GetOrigin()),
+	}
+}
+
+func messagesToJSON(msgs []*agentlivev1.Message) []MessageJSON {
+	out := make([]MessageJSON, 0, len(msgs))
+	for _, m := range msgs {
+		if mj := messageToJSON(m); mj != nil {
+			out = append(out, *mj)
+		}
+	}
+	return out
+}
+
+// PeerJSON mirrors PRD FR-12 presence entry encoding.
+type PeerJSON struct {
+	Room      string      `json:"room"`
+	From      string      `json:"from"`
+	Origin    *OriginJSON `json:"origin,omitempty"`
+	State     string      `json:"state"`
+	Note      string      `json:"note,omitempty"`
+	UpdatedTS string      `json:"updated_ts"`
+}
+
+func peersToJSON(peers []*agentlivev1.PeerPresence) []PeerJSON {
+	out := make([]PeerJSON, 0, len(peers))
+	for _, p := range peers {
+		if p == nil {
+			continue
+		}
+		out = append(out, PeerJSON{
+			Room:      p.GetRoom(),
+			From:      p.GetFrom(),
+			Origin:    originToJSON(p.GetOrigin()),
+			State:     protoPresenceString(p.GetState()),
+			Note:      p.GetNote(),
+			UpdatedTS: p.GetUpdatedTs(),
+		})
+	}
+	return out
+}
+
+// CursorStateJSON mirrors RoomCursorState.
+type CursorStateJSON struct {
+	Room        string     `json:"room"`
+	OldestSeq   uint64     `json:"oldest_seq"`
+	LatestSeq   uint64     `json:"latest_seq"`
+	NextSeq     uint64     `json:"next_seq"`
+	Evicted     bool       `json:"evicted"`
+	CursorReset bool       `json:"cursor_reset"`
+	HasMore     bool       `json:"has_more"`
+	Peers       []PeerJSON `json:"peers"`
+}
+
+func cursorStateToJSON(cs *agentlivev1.RoomCursorState) *CursorStateJSON {
+	if cs == nil {
+		return nil
+	}
+	return &CursorStateJSON{
+		Room:        cs.GetRoom(),
+		OldestSeq:   cs.GetOldestSeq(),
+		LatestSeq:   cs.GetLatestSeq(),
+		NextSeq:     cs.GetNextSeq(),
+		Evicted:     cs.GetEvicted(),
+		CursorReset: cs.GetCursorReset(),
+		HasMore:     cs.GetHasMore(),
+		Peers:       peersToJSON(cs.GetPeers()),
+	}
+}
+
+func cursorsMapToJSON(in map[string]*agentlivev1.RoomCursorState) map[string]CursorStateJSON {
+	out := make(map[string]CursorStateJSON, len(in))
+	for k, v := range in {
+		if cj := cursorStateToJSON(v); cj != nil {
+			out[k] = *cj
+		}
+	}
+	return out
+}
+
+type sayOutputJSON struct {
+	Status       string       `json:"status"`
+	EpochID      string       `json:"epoch_id"`
+	Deduplicated bool         `json:"deduplicated"`
+	DeliveredTo  uint32       `json:"delivered_to"`
+	Message      *MessageJSON `json:"message"`
+	Peers        []PeerJSON   `json:"peers"`
+}
+
+type readOutputJSON struct {
+	Status      string        `json:"status"`
+	EpochID     string        `json:"epoch_id"`
+	Room        string        `json:"room"`
+	OldestSeq   uint64        `json:"oldest_seq"`
+	LatestSeq   uint64        `json:"latest_seq"`
+	NextSeq     uint64        `json:"next_seq"`
+	Evicted     bool          `json:"evicted"`
+	CursorReset bool          `json:"cursor_reset"`
+	HasMore     bool          `json:"has_more"`
+	Messages    []MessageJSON `json:"messages"`
+	Peers       []PeerJSON    `json:"peers"`
+}
+
+type postedMetaJSON struct {
+	Message      *MessageJSON `json:"message"`
+	EpochID      string       `json:"epoch_id"`
+	Deduplicated bool         `json:"deduplicated"`
+	DeliveredTo  uint32       `json:"delivered_to"`
+}
+
+type waitOutputJSON struct {
+	Status      string                     `json:"status"`
+	EpochID     string                     `json:"epoch_id"`
+	Room        string                     `json:"room,omitempty"`
+	OldestSeq   *uint64                    `json:"oldest_seq,omitempty"`
+	LatestSeq   *uint64                    `json:"latest_seq,omitempty"`
+	NextSeq     *uint64                    `json:"next_seq,omitempty"`
+	Evicted     bool                       `json:"evicted"`
+	CursorReset bool                       `json:"cursor_reset"`
+	HasMore     bool                       `json:"has_more"`
+	Posted      *postedMetaJSON            `json:"posted,omitempty"`
+	Messages    []MessageJSON              `json:"messages"`
+	Peers       []PeerJSON                 `json:"peers"`
+	Cursors     map[string]CursorStateJSON `json:"cursors"`
+}
+
+type watchEventJSON struct {
+	Status      string           `json:"status"`
+	EpochID     string           `json:"epoch_id"`
+	Message     *MessageJSON     `json:"message,omitempty"`
+	Cursor      *CursorStateJSON `json:"cursor,omitempty"`
+	Evicted     bool             `json:"evicted"`
+	CursorReset bool             `json:"cursor_reset"`
+}
+
+type roomSummaryJSON struct {
+	Room          string `json:"room"`
+	Count         uint32 `json:"count"`
+	OldestSeq     uint64 `json:"oldest_seq"`
+	LatestSeq     uint64 `json:"latest_seq"`
+	PeerCount     uint32 `json:"peer_count"`
+	IdleMS        uint64 `json:"idle_ms"`
+	BufferedBytes uint64 `json:"buffered_bytes"`
+}
+
+type roomsOutputJSON struct {
+	Status  string            `json:"status"`
+	EpochID string            `json:"epoch_id"`
+	Rooms   []roomSummaryJSON `json:"rooms"`
+}
+
+type whoOutputJSON struct {
+	Status  string     `json:"status"`
+	EpochID string     `json:"epoch_id"`
+	Room    string     `json:"room"`
+	Peers   []PeerJSON `json:"peers"`
+}
+
+type leaveOutputJSON struct {
+	Status  string `json:"status"`
+	EpochID string `json:"epoch_id"`
+	Room    string `json:"room"`
+	From    string `json:"from"`
+	Removed bool   `json:"removed"`
+}
+
+type clearOutputJSON struct {
+	Status          string `json:"status"`
+	EpochID         string `json:"epoch_id"`
+	ClearedRooms    uint32 `json:"cleared_rooms"`
+	ClearedMessages uint64 `json:"cleared_messages"`
+}
+
+type statusOutputJSON struct {
+	Status           string   `json:"status"`
+	Version          string   `json:"version"`
+	EpochID          string   `json:"epoch_id"`
+	AuthRequired     bool     `json:"auth_required"`
+	AuthMode         string   `json:"auth_mode"`
+	Endpoints        []string `json:"endpoints"`
+	ActiveRooms      uint32   `json:"active_rooms"`
+	BufferedMessages uint64   `json:"buffered_messages"`
+	BufferedBytes    uint64   `json:"buffered_bytes"`
+	ActiveWaiters    uint32   `json:"active_waiters"`
+	ActivePeers      uint32   `json:"active_peers"`
+	EvictionsTotal   uint64   `json:"evictions_total"`
+	DedupHitsTotal   uint64   `json:"dedup_hits_total"`
+	UptimeMS         uint64   `json:"uptime_ms"`
+	HeapAllocBytes   uint64   `json:"heap_alloc_bytes"`
+}
+
+func validateWaitExitFlags(strictExit bool, timeoutExitSet bool, timeoutExitCode int) error {
+	if strictExit && timeoutExitSet {
+		return errors.New("conflicting flags: --strict-exit cannot be combined with --timeout-exit-code")
+	}
+	if timeoutExitSet && (timeoutExitCode < 0 || timeoutExitCode > 255) {
+		return fmt.Errorf("--timeout-exit-code must be in 0..255, got %d", timeoutExitCode)
+	}
+	return nil
+}
+
+func waitExitCode(st agentlivev1.ResponseStatus, strictExit bool, timeoutExitSet bool, timeoutExitCode int) int {
+	switch st {
+	case agentlivev1.ResponseStatus_RESPONSE_STATUS_OK:
+		return 0
+	case agentlivev1.ResponseStatus_RESPONSE_STATUS_TIMEOUT:
+		if timeoutExitSet {
+			return timeoutExitCode
+		}
+		if strictExit {
+			return 2
+		}
+		return 0
+	case agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET, agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN:
+		return 3
+	default:
+		return 1
+	}
+}
+
+func readExitCode(st agentlivev1.ResponseStatus) int {
+	switch st {
+	case agentlivev1.ResponseStatus_RESPONSE_STATUS_OK:
+		return 0
+	case agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET, agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN:
+		return 3
+	default:
+		return 1
+	}
+}
+
+func printHumanMessage(w io.Writer, m MessageJSON) {
+	target := ""
+	if m.To != "" {
+		target = " -> " + m.To
+	}
+	keyInfo := ""
+	if m.Origin != nil && m.Origin.KeyID != "" {
+		keyInfo = " (key=" + m.Origin.KeyID + ")"
+	}
+	replyInfo := ""
+	if m.ReplyTo > 0 {
+		replyInfo = fmt.Sprintf(" [reply:#%d]", m.ReplyTo)
+	}
+	fmt.Fprintf(w, "[%s #%d %s] %s%s%s%s: %s\n", m.Room, m.Seq, m.Kind, m.From, target, keyInfo, replyInfo, m.Text)
+}
+
+func printHumanWait(w io.Writer, out waitOutputJSON) {
+	if out.Posted != nil && out.Posted.Message != nil {
+		fmt.Fprintf(w, "posted %s #%d (delivered_to=%d)\n", out.Posted.Message.Room, out.Posted.Message.Seq, out.Posted.DeliveredTo)
+	}
+	for _, m := range out.Messages {
+		printHumanMessage(w, m)
+	}
+	if len(out.Messages) == 0 {
+		if out.Room != "" && out.NextSeq != nil {
+			fmt.Fprintf(w, "status=%s room=%s next_seq=%d epoch=%s\n", out.Status, out.Room, *out.NextSeq, out.EpochID)
+		} else {
+			roomKeys := make([]string, 0, len(out.Cursors))
+			for k := range out.Cursors {
+				roomKeys = append(roomKeys, k)
+			}
+			sort.Strings(roomKeys)
+			parts := make([]string, 0, len(roomKeys))
+			for _, k := range roomKeys {
+				parts = append(parts, fmt.Sprintf("%s:%d", k, out.Cursors[k].NextSeq))
+			}
+			fmt.Fprintf(w, "status=%s cursors=%s epoch=%s\n", out.Status, strings.Join(parts, ","), out.EpochID)
+		}
+	}
+}

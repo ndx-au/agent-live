@@ -36,6 +36,26 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runServe(args[1:], stdout, stderr)
 	case "key":
 		return cli.RunKey(args[1:], ioCfg)
+	case "say":
+		return cli.RunSay(args[1:], ioCfg)
+	case "wait":
+		return cli.RunWait(args[1:], ioCfg)
+	case "ask":
+		return cli.RunAsk(args[1:], ioCfg)
+	case "watch":
+		return cli.RunWatch(args[1:], ioCfg)
+	case "read":
+		return cli.RunRead(args[1:], ioCfg)
+	case "rooms":
+		return cli.RunRooms(args[1:], ioCfg)
+	case "who":
+		return cli.RunWho(args[1:], ioCfg)
+	case "leave":
+		return cli.RunLeave(args[1:], ioCfg)
+	case "clear":
+		return cli.RunClear(args[1:], ioCfg)
+	case "status":
+		return cli.RunStatus(args[1:], ioCfg)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "alchat %s\n", Version)
 		return 0
@@ -54,6 +74,16 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  alchat serve [flags]         Run the stateless AF_UNIX gRPC chat daemon")
 	fmt.Fprintln(w, "  alchat key <subcmd> [flags]  Manage encrypted Ed25519 harness keypairs")
+	fmt.Fprintln(w, "  alchat say [flags] [text]    Post a signed message (inline or stdin)")
+	fmt.Fprintln(w, "  alchat wait [flags]          Block for unread messages across one or more rooms")
+	fmt.Fprintln(w, "  alchat ask [flags] [text]    Atomically post and wait for replies (zero self-echo)")
+	fmt.Fprintln(w, "  alchat watch [flags]         Stream matching messages continuously as NDJSON")
+	fmt.Fprintln(w, "  alchat read [flags]          Non-blocking read (--since) or tail (--tail)")
+	fmt.Fprintln(w, "  alchat rooms [flags]         List active rooms and sequence ranges")
+	fmt.Fprintln(w, "  alchat who [flags]           List active peer presence in a room")
+	fmt.Fprintln(w, "  alchat leave [flags]         Clear caller presence lease in a room immediately")
+	fmt.Fprintln(w, "  alchat clear [flags]         Clear local room buffer (--room or --all)")
+	fmt.Fprintln(w, "  alchat status [flags]        Check daemon readiness, epoch, auth, and counters")
 	fmt.Fprintln(w, "  alchat version               Print version information")
 	fmt.Fprintln(w, "  alchat --help                Show this help message")
 }

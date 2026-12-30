@@ -1,0 +1,1616 @@
+//go:build unix
+
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
+	"github.com/ndx-au/agent-live/internal/grpcserver"
+	"github.com/ndx-au/agent-live/internal/hub"
+)
+
+const (
+	defaultWaitTimeout  = 30 * time.Second
+	defaultUnaryTimeout = 15 * time.Second
+	maxStdinTextBytes   = hub.HardMaxMsgBytes + 1024
+)
+
+type sinceSpec struct {
+	set        bool
+	since      uint64
+	fromLatest bool
+}
+
+func parseSinceSpec(raw string) (sinceSpec, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return sinceSpec{}, errors.New("--since must be 0, a positive sequence number, or 'latest'")
+	}
+	if strings.EqualFold(s, "latest") {
+		return sinceSpec{set: true, fromLatest: true}, nil
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return sinceSpec{}, fmt.Errorf("invalid --since %q (expected 0, <N>, or latest)", raw)
+	}
+	return sinceSpec{set: true, since: v}, nil
+}
+
+// parseWaitTimeout accepts plain non-negative seconds (e.g. "30", "120", "0.5")
+// per PRD FR-16 as well as Go duration strings (e.g. "500ms", "2m", "1m30s").
+func parseWaitTimeout(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("--timeout must be non-empty")
+	}
+	if secs, err := strconv.ParseFloat(s, 64); err == nil {
+		if math.IsNaN(secs) || math.IsInf(secs, 0) || secs < 0 {
+			return 0, fmt.Errorf("invalid --timeout %q: must be non-negative", raw)
+		}
+		if secs == 0 {
+			return 0, nil
+		}
+		maxSecs := float64(math.MaxUint32) / 1000.0
+		if secs > maxSecs {
+			return 0, fmt.Errorf("invalid --timeout %q: exceeds maximum supported duration", raw)
+		}
+		d := time.Duration(secs * float64(time.Second))
+		if d == 0 {
+			d = time.Millisecond
+		}
+		return d, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --timeout %q (expected seconds like 30 or duration like 500ms/2m)", raw)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("invalid --timeout %q: must be non-negative", raw)
+	}
+	if d > 0 && d < time.Millisecond {
+		d = time.Millisecond
+	}
+	if d.Milliseconds() > math.MaxUint32 {
+		return 0, fmt.Errorf("invalid --timeout %q: exceeds maximum supported duration", raw)
+	}
+	return d, nil
+}
+
+func resolveRoomsSelection(singleRoom string, singleSet bool, multiRooms string, multiSet bool) ([]string, error) {
+	if singleSet && multiSet {
+		return nil, errors.New("conflicting flags: specify either --room or --rooms, not both")
+	}
+	if !singleSet && !multiSet {
+		return nil, errors.New("either --room <room> or --rooms <r1,r2,...> is required")
+	}
+	if singleSet {
+		r := strings.TrimSpace(singleRoom)
+		if err := hub.ValidateRoom(r); err != nil {
+			return nil, fmt.Errorf("--room %q: %w", singleRoom, err)
+		}
+		return []string{r}, nil
+	}
+	parts := strings.Split(multiRooms, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		r := strings.TrimSpace(p)
+		if r == "" {
+			return nil, fmt.Errorf("empty room entry in --rooms %q", multiRooms)
+		}
+		if err := hub.ValidateRoom(r); err != nil {
+			return nil, fmt.Errorf("--rooms entry %q: %w", r, err)
+		}
+		if _, dup := seen[r]; dup {
+			return nil, fmt.Errorf("duplicate room %q in --rooms", r)
+		}
+		seen[r] = struct{}{}
+		out = append(out, r)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("--rooms must specify at least one room")
+	}
+	return out, nil
+}
+
+func readMessageText(positional []string, stdinFlag bool, ioCfg IO) (string, error) {
+	if stdinFlag && len(positional) > 0 {
+		return "", errors.New("conflicting inputs: cannot combine --stdin with positional message text")
+	}
+	if len(positional) > 0 {
+		text := strings.Join(positional, " ")
+		if strings.TrimSpace(text) == "" {
+			return "", errors.New("message text must be non-empty")
+		}
+		return text, nil
+	}
+	if !stdinFlag && ioCfg.IsStdinTTY() {
+		return "", errors.New("message text is required (pass inline text, --stdin, or pipe stdin)")
+	}
+	raw, err := io.ReadAll(io.LimitReader(ioCfg.Stdin, maxStdinTextBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read message text from stdin: %w", err)
+	}
+	if len(raw) > maxStdinTextBytes {
+		return "", fmt.Errorf("stdin message exceeds maximum supported size (%d bytes)", hub.HardMaxMsgBytes)
+	}
+	text := string(raw)
+	text = strings.TrimSuffix(text, "\n")
+	text = strings.TrimSuffix(text, "\r")
+	if strings.TrimSpace(text) == "" {
+		return "", errors.New("message text from stdin must be non-empty")
+	}
+	return text, nil
+}
+
+func signalContext() (context.Context, func(), func() os.Signal) {
+	ctx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	var (
+		mu      sync.Mutex
+		lastSig os.Signal
+		once    sync.Once
+	)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-sigCh:
+			mu.Lock()
+			lastSig = sig
+			mu.Unlock()
+			cancel()
+		case <-done:
+		}
+	}()
+
+	stop := func() {
+		once.Do(func() {
+			signal.Stop(sigCh)
+			close(done)
+			cancel()
+		})
+	}
+	gotSig := func() os.Signal {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastSig
+	}
+	return ctx, stop, gotSig
+}
+
+// closeConnOnCancel closes conn immediately if ctx is canceled (e.g. SIGINT),
+// ensuring the daemon observes immediate AF_UNIX disconnect for FR-20.
+func closeConnOnCancel(ctx context.Context, conn *chatConn) func() {
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	go func() {
+		select {
+		case <-ctx.Done():
+			closeOnce.Do(func() {
+				if conn != nil && conn.cc != nil {
+					_ = conn.cc.Close()
+				}
+			})
+		case <-done:
+		}
+	}()
+	return func() {
+		close(done)
+		closeOnce.Do(func() {
+			if conn != nil && conn.cc != nil {
+				_ = conn.cc.Close()
+			}
+		})
+		if conn != nil && conn.kp != nil {
+			ZeroBytes(conn.kp.PrivateKey)
+		}
+	}
+}
+
+func signalExitCode(sig os.Signal) int {
+	if s, ok := sig.(syscall.Signal); ok {
+		return 128 + int(s)
+	}
+	return 130
+}
+
+func buildRoomCursors(rooms []string, since sinceSpec, cf *CursorFile, cfExisted bool) []*agentlivev1.RoomCursor {
+	out := make([]*agentlivev1.RoomCursor, len(rooms))
+	for i, room := range rooms {
+		rc := &agentlivev1.RoomCursor{Room: room}
+		if since.set {
+			rc.Since = since.since
+			rc.FromLatest = since.fromLatest
+		} else if cfExisted && cf != nil {
+			if savedSeq, ok := cf.Cursors[room]; ok {
+				rc.Since = savedSeq
+			}
+		}
+		out[i] = rc
+	}
+	return out
+}
+
+func persistCursorProgress(cursorPath string, cf *CursorFile, epochID string, updates map[string]uint64) error {
+	if cursorPath == "" {
+		return nil
+	}
+	if cf == nil {
+		cf = NewCursorFile()
+	}
+	if cf.EpochID != "" && epochID != "" && cf.EpochID != epochID {
+		cf.Cursors = make(map[string]uint64, len(updates))
+	}
+	if epochID != "" {
+		cf.EpochID = epochID
+	}
+	if cf.Cursors == nil {
+		cf.Cursors = make(map[string]uint64, len(updates))
+	}
+	for room, seq := range updates {
+		cf.Cursors[room] = seq
+	}
+	return SaveCursorFile(cursorPath, cf)
+}
+
+func extractWaitCursorUpdates(resp *agentlivev1.WaitResponse) map[string]uint64 {
+	updates := make(map[string]uint64)
+	for room, cs := range resp.GetCursors() {
+		if cs != nil && room != "" {
+			updates[room] = cs.GetNextSeq()
+		}
+	}
+	if len(updates) == 0 && resp.GetRoom() != "" {
+		updates[resp.GetRoom()] = resp.GetNextSeq()
+	}
+	return updates
+}
+
+func buildWaitOutput(resp *agentlivev1.WaitResponse, singleRoom bool, posted *postedMetaJSON) waitOutputJSON {
+	out := waitOutputJSON{
+		Status:      protoStatusString(resp.GetStatus()),
+		EpochID:     resp.GetEpochId(),
+		Evicted:     resp.GetEvicted(),
+		CursorReset: resp.GetCursorReset(),
+		HasMore:     resp.GetHasMore(),
+		Posted:      posted,
+		Messages:    messagesToJSON(resp.GetMessages()),
+		Peers:       peersToJSON(resp.GetPeers()),
+		Cursors:     cursorsMapToJSON(resp.GetCursors()),
+	}
+	if singleRoom || resp.GetRoom() != "" {
+		out.Room = resp.GetRoom()
+		oldest := resp.GetOldestSeq()
+		latest := resp.GetLatestSeq()
+		next := resp.GetNextSeq()
+		out.OldestSeq = &oldest
+		out.LatestSeq = &latest
+		out.NextSeq = &next
+	}
+	return out
+}
+
+// RunSay implements `alchat say` (FR-16, FR-19).
+func RunSay(args []string, ioCfg IO) int {
+	ioCfg = ioCfg.normalize()
+	fs := flag.NewFlagSet("say", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.Stderr)
+
+	var (
+		common         clientFlagValues
+		room           string
+		from           string
+		to             string
+		kindStr        string
+		replyTo        uint64
+		opID           string
+		note           string
+		leave          bool
+		allowSensitive bool
+		stdinFlag      bool
+	)
+	registerClientFlags(fs, &common, true)
+	fs.StringVar(&room, "room", "", "Target room slug (required)")
+	fs.StringVar(&from, "from", "", "Sender handle (required, or set ALCHAT_FROM)")
+	fs.StringVar(&to, "to", "", "Optional target peer handle")
+	fs.StringVar(&kindStr, "kind", "chat", "Message kind: chat, question, decision, status, or handoff")
+	fs.Uint64Var(&replyTo, "reply-to", 0, "Optional sequence number being replied to")
+	fs.StringVar(&opID, "op-id", "", "Optional idempotency token")
+	fs.StringVar(&note, "note", "", "Optional short presence status note (<= 120 bytes)")
+	fs.BoolVar(&leave, "leave", false, "Clear caller presence immediately after posting")
+	fs.BoolVar(&allowSensitive, "allow-sensitive", false, "Override client-side secret-pattern guard for sanitized examples/tests")
+	fs.BoolVar(&stdinFlag, "stdin", false, "Read multiline message text from stdin")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: %v\n", err)
+		return 1
+	}
+	if err := rejectRemotePeerM1(cfg.peer); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: %v\n", err)
+		return 1
+	}
+	if err := hub.ValidateRoom(strings.TrimSpace(room)); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: --room: %v\n", err)
+		return 1
+	}
+	fromHandle, err := resolveFromHandle(setFlags["from"], from, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: %v\n", err)
+		return 1
+	}
+	kind, err := parseProtoKind(kindStr)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: %v\n", err)
+		return 1
+	}
+	text, err := readMessageText(fs.Args(), stdinFlag, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: %v\n", err)
+		return 1
+	}
+
+	// FR-19: Fail closed BEFORE unlocking/dialing if text matches a secret pattern.
+	if err := CheckSensitiveText(text, allowSensitive); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: %v\n", err)
+		return 1
+	}
+
+	conn, err := dialChat(cfg, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: %v\n", err)
+		return 1
+	}
+	sigCtx, stopSig, _ := signalContext()
+	defer stopSig()
+	defer closeConnOnCancel(sigCtx, conn)()
+
+	rpcCtx, cancel := context.WithTimeout(sigCtx, defaultUnaryTimeout)
+	defer cancel()
+
+	resp, err := conn.client.Post(rpcCtx, &agentlivev1.PostRequest{
+		Room:    strings.TrimSpace(room),
+		From:    fromHandle,
+		To:      strings.TrimSpace(to),
+		Text:    text,
+		Kind:    kind,
+		ReplyTo: replyTo,
+		OpId:    strings.TrimSpace(opID),
+		Note:    note,
+		Leave:   leave,
+		Peer:    cfg.peer,
+	})
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: %v\n", err)
+		return 1
+	}
+
+	out := sayOutputJSON{
+		Status:       "ok",
+		EpochID:      resp.GetEpochId(),
+		Deduplicated: resp.GetDeduplicated(),
+		DeliveredTo:  resp.GetDeliveredTo(),
+		Message:      messageToJSON(resp.GetMessage()),
+		Peers:        peersToJSON(resp.GetPeers()),
+	}
+	if cfg.format == FormatHuman {
+		if out.Message != nil {
+			printHumanMessage(ioCfg.Stdout, *out.Message)
+		}
+		fmt.Fprintf(ioCfg.Stdout, "delivered_to=%d deduplicated=%t epoch=%s\n", out.DeliveredTo, out.Deduplicated, out.EpochID)
+		return 0
+	}
+	if err := writeJSON(ioCfg.Stdout, out); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat say: write output: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// RunWait implements `alchat wait` (FR-16, FR-17, FR-18, FR-20).
+func RunWait(args []string, ioCfg IO) int {
+	ioCfg = ioCfg.normalize()
+	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.Stderr)
+
+	var (
+		common           clientFlagValues
+		room             string
+		roomsCSV         string
+		from             string
+		sinceStr         string
+		cursorFile       string
+		epoch            string
+		timeoutStr       string
+		limit            uint
+		excludeSelf      bool
+		onlyTo           string
+		includeBroadcast bool
+		note             string
+		strictExit       bool
+		timeoutExitCode  int
+	)
+	registerClientFlags(fs, &common, true)
+	fs.StringVar(&room, "room", "", "Single room slug to wait on")
+	fs.StringVar(&roomsCSV, "rooms", "", "Comma-separated room slugs for multi-room wait")
+	fs.StringVar(&from, "from", "", "Waiter handle (required, or set ALCHAT_FROM)")
+	fs.StringVar(&sinceStr, "since", "", "Starting sequence: 0, <N>, or latest")
+	fs.StringVar(&cursorFile, "cursor-file", "", "Workspace-owned atomic JSON cursor file (mode 0600)")
+	fs.StringVar(&epoch, "epoch", "", "Expected daemon epoch_id")
+	fs.StringVar(&timeoutStr, "timeout", "30s", "Wait timeout in seconds (e.g. 120) or duration (e.g. 2m, 500ms)")
+	fs.UintVar(&limit, "limit", 0, "Maximum messages to return (0 = daemon default)")
+	fs.BoolVar(&excludeSelf, "exclude-self", false, "Ignore messages whose from matches --from")
+	fs.StringVar(&onlyTo, "only-to", "", "Wake only on messages addressed to this handle")
+	fs.BoolVar(&includeBroadcast, "include-broadcast", false, "When --only-to is set, also wake on untargeted broadcasts")
+	fs.StringVar(&note, "note", "", "Optional short presence status note (<= 120 bytes)")
+	fs.BoolVar(&strictExit, "strict-exit", false, "Exit 2 on clean timeout instead of harness-safe 0")
+	fs.IntVar(&timeoutExitCode, "timeout-exit-code", -1, "Explicit exit code (0..255) on clean timeout")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(ioCfg.Stderr, "alchat wait: unexpected positional arguments: %v\n", fs.Args())
+		return 1
+	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
+		return 1
+	}
+	if err := rejectRemotePeerM1(cfg.peer); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
+		return 1
+	}
+	if err := validateWaitExitFlags(strictExit, setFlags["timeout-exit-code"], timeoutExitCode); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
+		return 1
+	}
+	rooms, err := resolveRoomsSelection(room, setFlags["room"], roomsCSV, setFlags["rooms"])
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
+		return 1
+	}
+	fromHandle, err := resolveFromHandle(setFlags["from"], from, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
+		return 1
+	}
+
+	var since sinceSpec
+	if setFlags["since"] {
+		since, err = parseSinceSpec(sinceStr)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
+			return 1
+		}
+	}
+
+	waitTimeout := defaultWaitTimeout
+	if setFlags["timeout"] {
+		waitTimeout, err = parseWaitTimeout(timeoutStr)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
+			return 1
+		}
+	}
+
+	var (
+		cf        *CursorFile
+		cfExisted bool
+	)
+	if setFlags["cursor-file"] {
+		cursorFile = strings.TrimSpace(cursorFile)
+		cf, cfExisted, err = LoadCursorFile(cursorFile)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
+			return 1
+		}
+	}
+
+	expectedEpoch := strings.TrimSpace(epoch)
+	if !setFlags["epoch"] && cfExisted && cf.EpochID != "" {
+		expectedEpoch = cf.EpochID
+	}
+
+	excludeFrom := ""
+	if excludeSelf {
+		excludeFrom = fromHandle
+	}
+
+	conn, err := dialChat(cfg, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
+		return 1
+	}
+	sigCtx, stopSig, gotSig := signalContext()
+	defer stopSig()
+	defer closeConnOnCancel(sigCtx, conn)()
+
+	rpcCtx, cancel := context.WithTimeout(sigCtx, waitTimeout+15*time.Second)
+	defer cancel()
+
+	resp, err := conn.client.Wait(rpcCtx, &agentlivev1.WaitRequest{
+		Rooms:            buildRoomCursors(rooms, since, cf, cfExisted),
+		From:             fromHandle,
+		ExpectedEpoch:    expectedEpoch,
+		TimeoutMs:        uint32(waitTimeout.Milliseconds()),
+		Limit:            uint32(limit),
+		ExcludeFrom:      excludeFrom,
+		OnlyTo:           strings.TrimSpace(onlyTo),
+		IncludeBroadcast: includeBroadcast,
+		Note:             note,
+		Peer:             cfg.peer,
+	})
+	if err != nil {
+		if sig := gotSig(); sig != nil {
+			return signalExitCode(sig)
+		}
+		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %v\n", err)
+		return 1
+	}
+
+	// Atomically advance cursor file ONLY on ok or clean timeout (which may have
+	// advanced next_seq past filtered chatter). Never overwrite on reset or shutting_down.
+	if cursorFile != "" && (resp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK || resp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_TIMEOUT) {
+		if err := persistCursorProgress(cursorFile, cf, resp.GetEpochId(), extractWaitCursorUpdates(resp)); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat wait: save cursor file: %v\n", err)
+			return 1
+		}
+	}
+
+	out := buildWaitOutput(resp, len(rooms) == 1, nil)
+	if cfg.format == FormatHuman {
+		printHumanWait(ioCfg.Stdout, out)
+	} else {
+		if err := writeJSON(ioCfg.Stdout, out); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat wait: write output: %v\n", err)
+			return 1
+		}
+	}
+	return waitExitCode(resp.GetStatus(), strictExit, setFlags["timeout-exit-code"], timeoutExitCode)
+}
+
+// RunAsk implements `alchat ask` — atomic Post + Wait starting at posted seq with
+// exclude_from = from (zero self-echo) (FR-16, FR-18, FR-19).
+func RunAsk(args []string, ioCfg IO) int {
+	ioCfg = ioCfg.normalize()
+	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.Stderr)
+
+	var (
+		common           clientFlagValues
+		room             string
+		from             string
+		to               string
+		kindStr          string
+		replyTo          uint64
+		opID             string
+		note             string
+		timeoutStr       string
+		limit            uint
+		cursorFile       string
+		onlyTo           string
+		includeBroadcast bool
+		allowSensitive   bool
+		stdinFlag        bool
+		strictExit       bool
+		timeoutExitCode  int
+	)
+	registerClientFlags(fs, &common, true)
+	fs.StringVar(&room, "room", "", "Target room slug (required)")
+	fs.StringVar(&from, "from", "", "Sender/waiter handle (required, or set ALCHAT_FROM)")
+	fs.StringVar(&to, "to", "", "Optional target peer handle")
+	fs.StringVar(&kindStr, "kind", "question", "Message kind: chat, question, decision, status, or handoff")
+	fs.Uint64Var(&replyTo, "reply-to", 0, "Optional sequence number being replied to")
+	fs.StringVar(&opID, "op-id", "", "Optional idempotency token")
+	fs.StringVar(&note, "note", "", "Optional short presence status note (<= 120 bytes)")
+	fs.StringVar(&timeoutStr, "timeout", "30s", "Wait timeout in seconds (e.g. 120) or duration (e.g. 2m, 500ms)")
+	fs.UintVar(&limit, "limit", 0, "Maximum reply messages to return (0 = daemon default)")
+	fs.StringVar(&cursorFile, "cursor-file", "", "Workspace-owned atomic JSON cursor file (mode 0600)")
+	fs.StringVar(&onlyTo, "only-to", "", "Wake only on replies addressed to this handle")
+	fs.BoolVar(&includeBroadcast, "include-broadcast", false, "When --only-to is set, also wake on untargeted broadcasts")
+	fs.BoolVar(&allowSensitive, "allow-sensitive", false, "Override client-side secret-pattern guard for sanitized examples/tests")
+	fs.BoolVar(&stdinFlag, "stdin", false, "Read multiline message text from stdin")
+	fs.BoolVar(&strictExit, "strict-exit", false, "Exit 2 on clean timeout instead of harness-safe 0")
+	fs.IntVar(&timeoutExitCode, "timeout-exit-code", -1, "Explicit exit code (0..255) on clean timeout")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
+		return 1
+	}
+	if err := rejectRemotePeerM1(cfg.peer); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
+		return 1
+	}
+	if err := validateWaitExitFlags(strictExit, setFlags["timeout-exit-code"], timeoutExitCode); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
+		return 1
+	}
+	cleanRoom := strings.TrimSpace(room)
+	if err := hub.ValidateRoom(cleanRoom); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: --room: %v\n", err)
+		return 1
+	}
+	fromHandle, err := resolveFromHandle(setFlags["from"], from, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
+		return 1
+	}
+	kind, err := parseProtoKind(kindStr)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
+		return 1
+	}
+	waitTimeout := defaultWaitTimeout
+	if setFlags["timeout"] {
+		waitTimeout, err = parseWaitTimeout(timeoutStr)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
+			return 1
+		}
+	}
+	text, err := readMessageText(fs.Args(), stdinFlag, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
+		return 1
+	}
+
+	// FR-19: Fail closed BEFORE unlocking/dialing/posting.
+	if err := CheckSensitiveText(text, allowSensitive); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
+		return 1
+	}
+
+	var cf *CursorFile
+	if setFlags["cursor-file"] {
+		cursorFile = strings.TrimSpace(cursorFile)
+		cf, _, err = LoadCursorFile(cursorFile)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
+			return 1
+		}
+	}
+
+	conn, err := dialChat(cfg, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %v\n", err)
+		return 1
+	}
+	sigCtx, stopSig, gotSig := signalContext()
+	defer stopSig()
+	defer closeConnOnCancel(sigCtx, conn)()
+
+	postCtx, postCancel := context.WithTimeout(sigCtx, defaultUnaryTimeout)
+	postResp, err := conn.client.Post(postCtx, &agentlivev1.PostRequest{
+		Room:    cleanRoom,
+		From:    fromHandle,
+		To:      strings.TrimSpace(to),
+		Text:    text,
+		Kind:    kind,
+		ReplyTo: replyTo,
+		OpId:    strings.TrimSpace(opID),
+		Note:    note,
+		Peer:    cfg.peer,
+	})
+	postCancel()
+	if err != nil {
+		if sig := gotSig(); sig != nil {
+			return signalExitCode(sig)
+		}
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: post failed: %v\n", err)
+		return 1
+	}
+
+	postedSeq := postResp.GetMessage().GetSeq()
+	postedEpoch := postResp.GetEpochId()
+
+	waitCtx, waitCancel := context.WithTimeout(sigCtx, waitTimeout+15*time.Second)
+	waitResp, err := conn.client.Wait(waitCtx, &agentlivev1.WaitRequest{
+		Rooms: []*agentlivev1.RoomCursor{{
+			Room:  cleanRoom,
+			Since: postedSeq,
+		}},
+		From:             fromHandle,
+		ExpectedEpoch:    postedEpoch,
+		TimeoutMs:        uint32(waitTimeout.Milliseconds()),
+		Limit:            uint32(limit),
+		ExcludeFrom:      fromHandle, // Guarantees zero self-echo (Known-Bad Control 3c).
+		OnlyTo:           strings.TrimSpace(onlyTo),
+		IncludeBroadcast: includeBroadcast,
+		Note:             note,
+		Peer:             cfg.peer,
+	})
+	waitCancel()
+	if err != nil {
+		if sig := gotSig(); sig != nil {
+			return signalExitCode(sig)
+		}
+		fmt.Fprintf(ioCfg.Stderr, "alchat ask: wait failed: %v\n", err)
+		return 1
+	}
+
+	if cursorFile != "" && (waitResp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK || waitResp.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_TIMEOUT) {
+		if err := persistCursorProgress(cursorFile, cf, waitResp.GetEpochId(), extractWaitCursorUpdates(waitResp)); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat ask: save cursor file: %v\n", err)
+			return 1
+		}
+	}
+
+	postedMeta := &postedMetaJSON{
+		Message:      messageToJSON(postResp.GetMessage()),
+		EpochID:      postedEpoch,
+		Deduplicated: postResp.GetDeduplicated(),
+		DeliveredTo:  postResp.GetDeliveredTo(),
+	}
+	out := buildWaitOutput(waitResp, true, postedMeta)
+	if cfg.format == FormatHuman {
+		printHumanWait(ioCfg.Stdout, out)
+	} else {
+		if err := writeJSON(ioCfg.Stdout, out); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat ask: write output: %v\n", err)
+			return 1
+		}
+	}
+	return waitExitCode(waitResp.GetStatus(), strictExit, setFlags["timeout-exit-code"], timeoutExitCode)
+}
+
+// RunWatch implements `alchat watch` — continuous signed NDJSON streaming (FR-16, FR-18, FR-20).
+func RunWatch(args []string, ioCfg IO) int {
+	ioCfg = ioCfg.normalize()
+	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.Stderr)
+
+	var (
+		common           clientFlagValues
+		room             string
+		roomsCSV         string
+		from             string
+		sinceStr         string
+		cursorFile       string
+		epoch            string
+		excludeSelf      bool
+		onlyTo           string
+		includeBroadcast bool
+		note             string
+	)
+	registerClientFlags(fs, &common, true)
+	fs.StringVar(&room, "room", "", "Single room slug to watch")
+	fs.StringVar(&roomsCSV, "rooms", "", "Comma-separated room slugs for multi-room watch")
+	fs.StringVar(&from, "from", "", "Watcher handle (required, or set ALCHAT_FROM)")
+	fs.StringVar(&sinceStr, "since", "", "Starting sequence: 0, <N>, or latest")
+	fs.StringVar(&cursorFile, "cursor-file", "", "Workspace-owned atomic JSON cursor file (mode 0600)")
+	fs.StringVar(&epoch, "epoch", "", "Expected daemon epoch_id")
+	fs.BoolVar(&excludeSelf, "exclude-self", false, "Ignore messages whose from matches --from")
+	fs.StringVar(&onlyTo, "only-to", "", "Stream only messages addressed to this handle")
+	fs.BoolVar(&includeBroadcast, "include-broadcast", false, "When --only-to is set, also stream untargeted broadcasts")
+	fs.StringVar(&note, "note", "", "Optional short presence status note (<= 120 bytes)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(ioCfg.Stderr, "alchat watch: unexpected positional arguments: %v\n", fs.Args())
+		return 1
+	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
+		return 1
+	}
+	if err := rejectRemotePeerM1(cfg.peer); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
+		return 1
+	}
+	rooms, err := resolveRoomsSelection(room, setFlags["room"], roomsCSV, setFlags["rooms"])
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
+		return 1
+	}
+	fromHandle, err := resolveFromHandle(setFlags["from"], from, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
+		return 1
+	}
+
+	var since sinceSpec
+	if setFlags["since"] {
+		since, err = parseSinceSpec(sinceStr)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
+			return 1
+		}
+	}
+
+	var (
+		cf        *CursorFile
+		cfExisted bool
+	)
+	if setFlags["cursor-file"] {
+		cursorFile = strings.TrimSpace(cursorFile)
+		cf, cfExisted, err = LoadCursorFile(cursorFile)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
+			return 1
+		}
+	}
+
+	expectedEpoch := strings.TrimSpace(epoch)
+	if !setFlags["epoch"] && cfExisted && cf.EpochID != "" {
+		expectedEpoch = cf.EpochID
+	}
+
+	excludeFrom := ""
+	if excludeSelf {
+		excludeFrom = fromHandle
+	}
+
+	conn, err := dialChat(cfg, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
+		return 1
+	}
+	sigCtx, stopSig, gotSig := signalContext()
+	defer stopSig()
+	defer closeConnOnCancel(sigCtx, conn)()
+
+	req := &agentlivev1.WatchRequest{
+		Rooms:            buildRoomCursors(rooms, since, cf, cfExisted),
+		From:             fromHandle,
+		ExpectedEpoch:    expectedEpoch,
+		ExcludeFrom:      excludeFrom,
+		OnlyTo:           strings.TrimSpace(onlyTo),
+		IncludeBroadcast: includeBroadcast,
+		Note:             note,
+		Peer:             cfg.peer,
+	}
+
+	var stream interface {
+		Recv() (*agentlivev1.WatchEvent, error)
+	}
+	if conn.kp != nil {
+		stream, err = grpcserver.WatchSigned(sigCtx, conn.client, conn.kp, req, nil)
+	} else {
+		stream, err = conn.client.Watch(sigCtx, req)
+	}
+	if err != nil {
+		if gotSig() != nil {
+			return 0
+		}
+		fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
+		return 1
+	}
+
+	for {
+		ev, err := stream.Recv()
+		if err != nil {
+			if errors.Is(err, io.EOF) || gotSig() != nil || sigCtx.Err() != nil {
+				return 0
+			}
+			fmt.Fprintf(ioCfg.Stderr, "alchat watch: %v\n", err)
+			return 1
+		}
+
+		if cursorFile != "" && ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK {
+			updates := make(map[string]uint64)
+			if cs := ev.GetCursor(); cs != nil && cs.GetRoom() != "" {
+				updates[cs.GetRoom()] = cs.GetNextSeq()
+			} else if msg := ev.GetMessage(); msg != nil && msg.GetRoom() != "" {
+				updates[msg.GetRoom()] = msg.GetSeq()
+			}
+			if len(updates) > 0 {
+				if err := persistCursorProgress(cursorFile, cf, ev.GetEpochId(), updates); err != nil {
+					fmt.Fprintf(ioCfg.Stderr, "alchat watch: save cursor file: %v\n", err)
+					return 1
+				}
+			}
+		}
+
+		out := watchEventJSON{
+			Status:      protoStatusString(ev.GetStatus()),
+			EpochID:     ev.GetEpochId(),
+			Message:     messageToJSON(ev.GetMessage()),
+			Cursor:      cursorStateToJSON(ev.GetCursor()),
+			Evicted:     ev.GetEvicted(),
+			CursorReset: ev.GetCursorReset(),
+		}
+		if cfg.format == FormatHuman {
+			if out.Message != nil {
+				printHumanMessage(ioCfg.Stdout, *out.Message)
+			} else {
+				fmt.Fprintf(ioCfg.Stdout, "status=%s epoch=%s cursor_reset=%t\n", out.Status, out.EpochID, out.CursorReset)
+			}
+		} else {
+			if err := writeJSON(ioCfg.Stdout, out); err != nil {
+				fmt.Fprintf(ioCfg.Stderr, "alchat watch: write output: %v\n", err)
+				return 1
+			}
+		}
+
+		if ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET ||
+			ev.GetStatus() == agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN {
+			return 3
+		}
+	}
+}
+
+// RunRead implements `alchat read` — strictly disambiguating Read (--since / --cursor-file)
+// vs Tail (--tail <N>) (FR-09, FR-16, Known-Bad Control 3e).
+func RunRead(args []string, ioCfg IO) int {
+	ioCfg = ioCfg.normalize()
+	fs := flag.NewFlagSet("read", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.Stderr)
+
+	var (
+		common     clientFlagValues
+		room       string
+		sinceStr   string
+		tailN      int
+		cursorFile string
+		epoch      string
+		limit      uint
+	)
+	registerClientFlags(fs, &common, true)
+	fs.StringVar(&room, "room", "", "Target room slug (required)")
+	fs.StringVar(&sinceStr, "since", "", "Read strictly after sequence: 0, <N>, or latest (mutually exclusive with --tail)")
+	fs.IntVar(&tailN, "tail", 0, "Return most recent N messages oldest-to-newest (mutually exclusive with --since)")
+	fs.StringVar(&cursorFile, "cursor-file", "", "Workspace-owned atomic JSON cursor file (mode 0600)")
+	fs.StringVar(&epoch, "epoch", "", "Expected daemon epoch_id (for --since / --cursor-file reads)")
+	fs.UintVar(&limit, "limit", 0, "Maximum messages to return for --since reads (0 = daemon default)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(ioCfg.Stderr, "alchat read: unexpected positional arguments: %v\n", fs.Args())
+		return 1
+	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+		return 1
+	}
+	if err := rejectRemotePeerM1(cfg.peer); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+		return 1
+	}
+	cleanRoom := strings.TrimSpace(room)
+	if err := hub.ValidateRoom(cleanRoom); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat read: --room: %v\n", err)
+		return 1
+	}
+
+	// Known-Bad Control 3e: strictly reject both --since and --tail, or neither.
+	if setFlags["since"] && setFlags["tail"] {
+		fmt.Fprintln(ioCfg.Stderr, "alchat read: conflicting flags: --since and --tail are mutually exclusive")
+		return 1
+	}
+	if !setFlags["since"] && !setFlags["tail"] && !setFlags["cursor-file"] {
+		fmt.Fprintln(ioCfg.Stderr, "alchat read: specify either --since 0|<N>|latest, --cursor-file <path>, or --tail <N>")
+		return 1
+	}
+	if setFlags["tail"] && tailN <= 0 {
+		fmt.Fprintf(ioCfg.Stderr, "alchat read: --tail must be > 0, got %d\n", tailN)
+		return 1
+	}
+	if setFlags["tail"] && setFlags["epoch"] {
+		fmt.Fprintln(ioCfg.Stderr, "alchat read: --epoch cannot be combined with --tail (use --since or --cursor-file for epoch-checked reads)")
+		return 1
+	}
+	if setFlags["tail"] && setFlags["limit"] {
+		fmt.Fprintln(ioCfg.Stderr, "alchat read: --limit cannot be combined with --tail (--tail <N> already specifies the count)")
+		return 1
+	}
+
+	var (
+		cf        *CursorFile
+		cfExisted bool
+	)
+	if setFlags["cursor-file"] {
+		cursorFile = strings.TrimSpace(cursorFile)
+		cf, cfExisted, err = LoadCursorFile(cursorFile)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+			return 1
+		}
+	}
+
+	conn, err := dialChat(cfg, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+		return 1
+	}
+	sigCtx, stopSig, _ := signalContext()
+	defer stopSig()
+	defer closeConnOnCancel(sigCtx, conn)()
+
+	rpcCtx, cancel := context.WithTimeout(sigCtx, defaultUnaryTimeout)
+	defer cancel()
+
+	var out readOutputJSON
+	var respStatus agentlivev1.ResponseStatus
+
+	if setFlags["tail"] {
+		resp, err := conn.client.Tail(rpcCtx, &agentlivev1.TailRequest{
+			Room:  cleanRoom,
+			Limit: uint32(tailN),
+			Peer:  cfg.peer,
+		})
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+			return 1
+		}
+		respStatus = resp.GetStatus()
+		out = readOutputJSON{
+			Status:      protoStatusString(respStatus),
+			EpochID:     resp.GetEpochId(),
+			Room:        resp.GetRoom(),
+			OldestSeq:   resp.GetOldestSeq(),
+			LatestSeq:   resp.GetLatestSeq(),
+			NextSeq:     resp.GetNextSeq(),
+			Evicted:     resp.GetEvicted(),
+			CursorReset: resp.GetCursorReset(),
+			HasMore:     resp.GetHasMore(),
+			Messages:    messagesToJSON(resp.GetMessages()),
+			Peers:       peersToJSON(resp.GetPeers()),
+		}
+	} else {
+		var since sinceSpec
+		if setFlags["since"] {
+			since, err = parseSinceSpec(sinceStr)
+			if err != nil {
+				fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+				return 1
+			}
+		} else if cfExisted {
+			if savedSeq, ok := cf.Cursors[cleanRoom]; ok {
+				since = sinceSpec{set: true, since: savedSeq}
+			}
+		}
+		expectedEpoch := strings.TrimSpace(epoch)
+		if !setFlags["epoch"] && cfExisted && cf.EpochID != "" {
+			expectedEpoch = cf.EpochID
+		}
+		resp, err := conn.client.Read(rpcCtx, &agentlivev1.ReadRequest{
+			Room:          cleanRoom,
+			Since:         since.since,
+			FromLatest:    since.fromLatest,
+			Limit:         uint32(limit),
+			ExpectedEpoch: expectedEpoch,
+			Peer:          cfg.peer,
+		})
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat read: %v\n", err)
+			return 1
+		}
+		respStatus = resp.GetStatus()
+		out = readOutputJSON{
+			Status:      protoStatusString(respStatus),
+			EpochID:     resp.GetEpochId(),
+			Room:        resp.GetRoom(),
+			OldestSeq:   resp.GetOldestSeq(),
+			LatestSeq:   resp.GetLatestSeq(),
+			NextSeq:     resp.GetNextSeq(),
+			Evicted:     resp.GetEvicted(),
+			CursorReset: resp.GetCursorReset(),
+			HasMore:     resp.GetHasMore(),
+			Messages:    messagesToJSON(resp.GetMessages()),
+			Peers:       peersToJSON(resp.GetPeers()),
+		}
+	}
+
+	if cursorFile != "" && respStatus == agentlivev1.ResponseStatus_RESPONSE_STATUS_OK {
+		if err := persistCursorProgress(cursorFile, cf, out.EpochID, map[string]uint64{cleanRoom: out.NextSeq}); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat read: save cursor file: %v\n", err)
+			return 1
+		}
+	}
+
+	if cfg.format == FormatHuman {
+		for _, m := range out.Messages {
+			printHumanMessage(ioCfg.Stdout, m)
+		}
+		if len(out.Messages) == 0 {
+			fmt.Fprintf(ioCfg.Stdout, "status=%s room=%s oldest=%d latest=%d next_seq=%d epoch=%s\n",
+				out.Status, out.Room, out.OldestSeq, out.LatestSeq, out.NextSeq, out.EpochID)
+		}
+	} else {
+		if err := writeJSON(ioCfg.Stdout, out); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat read: write output: %v\n", err)
+			return 1
+		}
+	}
+	return readExitCode(respStatus)
+}
+
+// RunRooms implements `alchat rooms` (FR-16).
+func RunRooms(args []string, ioCfg IO) int {
+	ioCfg = ioCfg.normalize()
+	fs := flag.NewFlagSet("rooms", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.Stderr)
+
+	var common clientFlagValues
+	registerClientFlags(fs, &common, true)
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: unexpected positional arguments: %v\n", fs.Args())
+		return 1
+	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: %v\n", err)
+		return 1
+	}
+	if err := rejectRemotePeerM1(cfg.peer); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: %v\n", err)
+		return 1
+	}
+
+	conn, err := dialChat(cfg, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: %v\n", err)
+		return 1
+	}
+	sigCtx, stopSig, _ := signalContext()
+	defer stopSig()
+	defer closeConnOnCancel(sigCtx, conn)()
+
+	rpcCtx, cancel := context.WithTimeout(sigCtx, defaultUnaryTimeout)
+	defer cancel()
+
+	resp, err := conn.client.ListRooms(rpcCtx, &agentlivev1.ListRoomsRequest{Peer: cfg.peer})
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: %v\n", err)
+		return 1
+	}
+
+	rooms := make([]roomSummaryJSON, 0, len(resp.GetRooms()))
+	for _, r := range resp.GetRooms() {
+		rooms = append(rooms, roomSummaryJSON{
+			Room:          r.GetRoom(),
+			Count:         r.GetCount(),
+			OldestSeq:     r.GetOldestSeq(),
+			LatestSeq:     r.GetLatestSeq(),
+			PeerCount:     r.GetPeerCount(),
+			IdleMS:        r.GetIdleMs(),
+			BufferedBytes: r.GetBufferedBytes(),
+		})
+	}
+	out := roomsOutputJSON{
+		Status:  "ok",
+		EpochID: resp.GetEpochId(),
+		Rooms:   rooms,
+	}
+	if cfg.format == FormatHuman {
+		if len(out.Rooms) == 0 {
+			fmt.Fprintln(ioCfg.Stdout, "No active rooms.")
+			return 0
+		}
+		for _, r := range out.Rooms {
+			fmt.Fprintf(ioCfg.Stdout, "%s\tmsgs=%d\tseq=%d..%d\tpeers=%d\tidle_ms=%d\tbytes=%d\n",
+				r.Room, r.Count, r.OldestSeq, r.LatestSeq, r.PeerCount, r.IdleMS, r.BufferedBytes)
+		}
+		return 0
+	}
+	if err := writeJSON(ioCfg.Stdout, out); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat rooms: write output: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// RunWho implements `alchat who` (FR-12, FR-16).
+func RunWho(args []string, ioCfg IO) int {
+	ioCfg = ioCfg.normalize()
+	fs := flag.NewFlagSet("who", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.Stderr)
+
+	var (
+		common clientFlagValues
+		room   string
+	)
+	registerClientFlags(fs, &common, true)
+	fs.StringVar(&room, "room", "", "Target room slug (required)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(ioCfg.Stderr, "alchat who: unexpected positional arguments: %v\n", fs.Args())
+		return 1
+	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat who: %v\n", err)
+		return 1
+	}
+	if err := rejectRemotePeerM1(cfg.peer); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat who: %v\n", err)
+		return 1
+	}
+	cleanRoom := strings.TrimSpace(room)
+	if err := hub.ValidateRoom(cleanRoom); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat who: --room: %v\n", err)
+		return 1
+	}
+
+	conn, err := dialChat(cfg, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat who: %v\n", err)
+		return 1
+	}
+	sigCtx, stopSig, _ := signalContext()
+	defer stopSig()
+	defer closeConnOnCancel(sigCtx, conn)()
+
+	rpcCtx, cancel := context.WithTimeout(sigCtx, defaultUnaryTimeout)
+	defer cancel()
+
+	resp, err := conn.client.Who(rpcCtx, &agentlivev1.WhoRequest{Room: cleanRoom, Peer: cfg.peer})
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat who: %v\n", err)
+		return 1
+	}
+
+	out := whoOutputJSON{
+		Status:  "ok",
+		EpochID: resp.GetEpochId(),
+		Room:    resp.GetRoom(),
+		Peers:   peersToJSON(resp.GetPeers()),
+	}
+	if cfg.format == FormatHuman {
+		if len(out.Peers) == 0 {
+			fmt.Fprintf(ioCfg.Stdout, "No active peers in %s.\n", out.Room)
+			return 0
+		}
+		for _, p := range out.Peers {
+			keyInfo := "-"
+			if p.Origin != nil && p.Origin.KeyID != "" {
+				keyInfo = p.Origin.KeyID
+			}
+			if p.Note != "" {
+				fmt.Fprintf(ioCfg.Stdout, "%s\tstate=%s\tkey=%s\tnote=%q\tupdated=%s\n", p.From, p.State, keyInfo, p.Note, p.UpdatedTS)
+			} else {
+				fmt.Fprintf(ioCfg.Stdout, "%s\tstate=%s\tkey=%s\tupdated=%s\n", p.From, p.State, keyInfo, p.UpdatedTS)
+			}
+		}
+		return 0
+	}
+	if err := writeJSON(ioCfg.Stdout, out); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat who: write output: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// RunLeave implements `alchat leave` (FR-13, FR-16).
+func RunLeave(args []string, ioCfg IO) int {
+	ioCfg = ioCfg.normalize()
+	fs := flag.NewFlagSet("leave", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.Stderr)
+
+	var (
+		common clientFlagValues
+		room   string
+		from   string
+	)
+	registerClientFlags(fs, &common, false)
+	fs.StringVar(&room, "room", "", "Target room slug (required)")
+	fs.StringVar(&from, "from", "", "Handle to clear presence for (required, or set ALCHAT_FROM)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(ioCfg.Stderr, "alchat leave: unexpected positional arguments: %v\n", fs.Args())
+		return 1
+	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat leave: %v\n", err)
+		return 1
+	}
+	cleanRoom := strings.TrimSpace(room)
+	if err := hub.ValidateRoom(cleanRoom); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat leave: --room: %v\n", err)
+		return 1
+	}
+	fromHandle, err := resolveFromHandle(setFlags["from"], from, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat leave: %v\n", err)
+		return 1
+	}
+
+	conn, err := dialChat(cfg, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat leave: %v\n", err)
+		return 1
+	}
+	sigCtx, stopSig, _ := signalContext()
+	defer stopSig()
+	defer closeConnOnCancel(sigCtx, conn)()
+
+	rpcCtx, cancel := context.WithTimeout(sigCtx, defaultUnaryTimeout)
+	defer cancel()
+
+	resp, err := conn.client.Leave(rpcCtx, &agentlivev1.LeaveRequest{
+		Room: cleanRoom,
+		From: fromHandle,
+	})
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat leave: %v\n", err)
+		return 1
+	}
+
+	out := leaveOutputJSON{
+		Status:  "ok",
+		EpochID: resp.GetEpochId(),
+		Room:    cleanRoom,
+		From:    fromHandle,
+		Removed: resp.GetRemoved(),
+	}
+	if cfg.format == FormatHuman {
+		fmt.Fprintf(ioCfg.Stdout, "leave room=%s from=%s removed=%t epoch=%s\n", out.Room, out.From, out.Removed, out.EpochID)
+		return 0
+	}
+	if err := writeJSON(ioCfg.Stdout, out); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat leave: write output: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// RunClear implements `alchat clear` (FR-16, Known-Bad Control 3e).
+func RunClear(args []string, ioCfg IO) int {
+	ioCfg = ioCfg.normalize()
+	fs := flag.NewFlagSet("clear", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.Stderr)
+
+	var (
+		common clientFlagValues
+		room   string
+		all    bool
+	)
+	registerClientFlags(fs, &common, true)
+	fs.StringVar(&room, "room", "", "Single room slug to clear locally (mutually exclusive with --all)")
+	fs.BoolVar(&all, "all", false, "Clear all rooms locally (mutually exclusive with --room)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(ioCfg.Stderr, "alchat clear: unexpected positional arguments: %v\n", fs.Args())
+		return 1
+	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat clear: %v\n", err)
+		return 1
+	}
+	// FR-16 / Known-Bad Control 3e: strictly reject --peer, missing target, or conflicting target.
+	if cfg.peer != "" {
+		fmt.Fprintln(ioCfg.Stderr, "alchat clear: --peer is not permitted (clear is strictly local-only)")
+		return 1
+	}
+	if setFlags["room"] && all {
+		fmt.Fprintln(ioCfg.Stderr, "alchat clear: conflicting flags: specify either --room <room> or --all, not both")
+		return 1
+	}
+	if setFlags["room"] && strings.TrimSpace(room) == "" {
+		fmt.Fprintln(ioCfg.Stderr, "alchat clear: --room must be non-empty")
+		return 1
+	}
+	hasRoom := setFlags["room"] && strings.TrimSpace(room) != ""
+	if !hasRoom && !all {
+		fmt.Fprintln(ioCfg.Stderr, "alchat clear: explicit target required: specify either --room <room> or --all")
+		return 1
+	}
+	cleanRoom := strings.TrimSpace(room)
+	if hasRoom {
+		if err := hub.ValidateRoom(cleanRoom); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat clear: --room: %v\n", err)
+			return 1
+		}
+	}
+
+	conn, err := dialChat(cfg, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat clear: %v\n", err)
+		return 1
+	}
+	sigCtx, stopSig, _ := signalContext()
+	defer stopSig()
+	defer closeConnOnCancel(sigCtx, conn)()
+
+	rpcCtx, cancel := context.WithTimeout(sigCtx, defaultUnaryTimeout)
+	defer cancel()
+
+	resp, err := conn.client.Clear(rpcCtx, &agentlivev1.ClearRequest{
+		Room: cleanRoom,
+		All:  all,
+	})
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat clear: %v\n", err)
+		return 1
+	}
+
+	out := clearOutputJSON{
+		Status:          "ok",
+		EpochID:         resp.GetEpochId(),
+		ClearedRooms:    resp.GetClearedRooms(),
+		ClearedMessages: resp.GetClearedMessages(),
+	}
+	if cfg.format == FormatHuman {
+		fmt.Fprintf(ioCfg.Stdout, "cleared rooms=%d messages=%d epoch=%s\n", out.ClearedRooms, out.ClearedMessages, out.EpochID)
+		return 0
+	}
+	if err := writeJSON(ioCfg.Stdout, out); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat clear: write output: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// RunStatus implements `alchat status` (FR-16, OPS-03).
+func RunStatus(args []string, ioCfg IO) int {
+	ioCfg = ioCfg.normalize()
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.Stderr)
+
+	var common clientFlagValues
+	registerClientFlags(fs, &common, true)
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(ioCfg.Stderr, "alchat status: unexpected positional arguments: %v\n", fs.Args())
+		return 1
+	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	cfg, err := resolveClientConfig(common, setFlags, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat status: %v\n", err)
+		return 1
+	}
+	if err := rejectRemotePeerM1(cfg.peer); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat status: %v\n", err)
+		return 1
+	}
+
+	conn, err := dialChat(cfg, ioCfg)
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat status: %v\n", err)
+		return 1
+	}
+	sigCtx, stopSig, _ := signalContext()
+	defer stopSig()
+	defer closeConnOnCancel(sigCtx, conn)()
+
+	rpcCtx, cancel := context.WithTimeout(sigCtx, defaultUnaryTimeout)
+	defer cancel()
+
+	resp, err := conn.client.Status(rpcCtx, &agentlivev1.StatusRequest{Peer: cfg.peer})
+	if err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat status: %v\n", err)
+		return 1
+	}
+
+	endpoints := append([]string{}, resp.GetEndpoints()...)
+	out := statusOutputJSON{
+		Status:           "ok",
+		Version:          resp.GetVersion(),
+		EpochID:          resp.GetEpochId(),
+		AuthRequired:     resp.GetAuthRequired(),
+		AuthMode:         resp.GetAuthMode(),
+		Endpoints:        endpoints,
+		ActiveRooms:      resp.GetActiveRooms(),
+		BufferedMessages: resp.GetBufferedMessages(),
+		BufferedBytes:    resp.GetBufferedBytes(),
+		ActiveWaiters:    resp.GetActiveWaiters(),
+		ActivePeers:      resp.GetActivePeers(),
+		EvictionsTotal:   resp.GetEvictionsTotal(),
+		DedupHitsTotal:   resp.GetDedupHitsTotal(),
+		UptimeMS:         resp.GetUptimeMs(),
+		HeapAllocBytes:   resp.GetHeapAllocBytes(),
+	}
+	if cfg.format == FormatHuman {
+		fmt.Fprintf(ioCfg.Stdout, "alchat %s status=ok epoch=%s auth=%s (required=%t)\n",
+			out.Version, out.EpochID, out.AuthMode, out.AuthRequired)
+		fmt.Fprintf(ioCfg.Stdout, "  endpoints: %s\n", strings.Join(out.Endpoints, ", "))
+		fmt.Fprintf(ioCfg.Stdout, "  rooms=%d messages=%d bytes=%d waiters=%d peers=%d\n",
+			out.ActiveRooms, out.BufferedMessages, out.BufferedBytes, out.ActiveWaiters, out.ActivePeers)
+		fmt.Fprintf(ioCfg.Stdout, "  evictions=%d dedup_hits=%d uptime_ms=%d heap_bytes=%d\n",
+			out.EvictionsTotal, out.DedupHitsTotal, out.UptimeMS, out.HeapAllocBytes)
+		return 0
+	}
+	if err := writeJSON(ioCfg.Stdout, out); err != nil {
+		fmt.Fprintf(ioCfg.Stderr, "alchat status: write output: %v\n", err)
+		return 1
+	}
+	return 0
+}
