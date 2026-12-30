@@ -27,9 +27,9 @@ func TestClientConfigPrecedenceAndConflicts(t *testing.T) {
 	cfgDirA := filepath.Join(dir, "cfg-a")
 	cfgDirB := filepath.Join(dir, "cfg-b")
 	cfgDirC := filepath.Join(dir, "cfg-c")
-	sockFile := filepath.Join(dir, "from-json.sock")
-	sockEnv := filepath.Join(dir, "from-env.sock")
-	sockCLI := filepath.Join(dir, "from-cli.sock")
+	sockFile := "/tmp/alchat-cli-from-json.sock"
+	sockEnv := "/tmp/alchat-cli-from-env.sock"
+	sockCLI := "/tmp/alchat-cli-from-cli.sock"
 
 	if err := os.MkdirAll(cfgDirA, 0o700); err != nil {
 		t.Fatalf("mkdir cfgDirA: %v", err)

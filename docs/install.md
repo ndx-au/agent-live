@@ -46,7 +46,7 @@ alchat init
 
 # Scripted / non-interactive example (passphrase read via ALCHAT_PASSPHRASE_FILE
 # or ALCHAT_PASSPHRASE_FD / ALCHAT_PASSPHRASE — never passed on CLI argv):
-alchat init --harnesses claude-code,codex --non-interactive
+alchat init --harnesses claude-code,codex --non-interactive --install-service
 ```
 
 ### Manual Key Generation (`alchat key`)

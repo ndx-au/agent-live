@@ -194,9 +194,22 @@ func adoptActivatedUnixFD(fd int, source, name string, isWSL2 func() bool) (*Act
 
 	acceptConn, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ACCEPTCONN)
 	if err != nil {
-		return nil, fmt.Errorf("%w: getsockopt SO_ACCEPTCONN on fd %d: %v", ErrInvalidActivation, fd, err)
-	}
-	if acceptConn == 0 {
+		if !errors.Is(err, unix.ENOPROTOOPT) {
+			return nil, fmt.Errorf("%w: getsockopt SO_ACCEPTCONN on fd %d: %v", ErrInvalidActivation, fd, err)
+		}
+		// macOS (XNU) does not support getsockopt(SOL_SOCKET, SO_ACCEPTCONN)
+		// and returns ENOPROTOOPT. Fall back to verifying the AF_UNIX stream
+		// socket is bound to a non-empty address and is NOT connected to a
+		// peer (getpeername must fail with ENOTCONN).
+		if unixSA.Name == "" {
+			return nil, fmt.Errorf("%w: fd %d is not a bound listening AF_UNIX socket", ErrInvalidActivation, fd)
+		}
+		if _, peerErr := unix.Getpeername(fd); peerErr == nil {
+			return nil, fmt.Errorf("%w: fd %d is a connected socket, not a listening socket", ErrInvalidActivation, fd)
+		} else if !errors.Is(peerErr, unix.ENOTCONN) {
+			return nil, fmt.Errorf("%w: getpeername on fd %d: %v", ErrInvalidActivation, fd, peerErr)
+		}
+	} else if acceptConn == 0 {
 		return nil, fmt.Errorf("%w: fd %d is not a listening socket", ErrInvalidActivation, fd)
 	}
 

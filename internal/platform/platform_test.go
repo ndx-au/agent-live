@@ -420,6 +420,19 @@ func TestActivateSystemdSocketValidAndKnownBadControls(t *testing.T) {
 			t.Fatalf("non-listening STREAM FD: expected ErrInvalidActivation, got %v", err)
 		}
 
+		// 3b. Connected AF_UNIX SOCK_STREAM socketpair FD (not listening).
+		spFDs, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+		if err != nil {
+			t.Fatalf("unix.Socketpair: %v", err)
+		}
+		unix.CloseOnExec(spFDs[0])
+		unix.CloseOnExec(spFDs[1])
+		defer unix.Close(spFDs[0])
+		defer unix.Close(spFDs[1])
+		if err := runWithFD(t, spFDs[0]); !errors.Is(err, ErrInvalidActivation) {
+			t.Fatalf("connected socketpair FD: expected ErrInvalidActivation, got %v", err)
+		}
+
 		// 4. AF_INET TCP listening socket FD (not AF_UNIX).
 		tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {

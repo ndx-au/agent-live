@@ -761,6 +761,11 @@ func TestServiceInstallerCrossPlatformAndCustomHook(t *testing.T) {
 		unit := string(raw)
 		for _, directive := range []string{
 			"Type=notify",
+			"RuntimeDirectory=alchat",
+			"RuntimeDirectoryMode=0700",
+			"UMask=0077",
+			"TimeoutStopSec=10s",
+			"--log-format json",
 			"NoNewPrivileges=yes",
 			"ProtectSystem=strict",
 			"PrivateTmp=yes",
@@ -772,6 +777,12 @@ func TestServiceInstallerCrossPlatformAndCustomHook(t *testing.T) {
 			if !strings.Contains(unit, directive) {
 				t.Fatalf("systemd unit missing required directive %q:\n%s", directive, unit)
 			}
+		}
+		if scope == ServiceScopeUser && !strings.Contains(unit, "--socket %t/alchat/live.sock") {
+			t.Fatalf("systemd user unit missing %%t/alchat/live.sock:\n%s", unit)
+		}
+		if scope == ServiceScopeSystem && !strings.Contains(unit, "--socket /run/alchat/live.sock") {
+			t.Fatalf("systemd system unit missing /run/alchat/live.sock:\n%s", unit)
 		}
 	}
 
@@ -799,8 +810,17 @@ func TestServiceInstallerCrossPlatformAndCustomHook(t *testing.T) {
 	if err := xml.Unmarshal(plistBytes, &doc); err != nil {
 		t.Fatalf("rendered plist is not valid XML: %v\n%s", err, string(plistBytes))
 	}
-	if !strings.Contains(string(plistBytes), "io.ndx.alchat") || !strings.Contains(string(plistBytes), "cfg&amp;test") {
-		t.Fatalf("unexpected plist contents:\n%s", string(plistBytes))
+	for _, wantToken := range []string{
+		"io.ndx.alchat",
+		"cfg&amp;test",
+		"<string>--log-format</string>",
+		"<key>ProcessType</key>",
+		"<string>Background</string>",
+		"<key>ThrottleInterval</key>",
+	} {
+		if !strings.Contains(string(plistBytes), wantToken) {
+			t.Fatalf("rendered plist missing %q:\n%s", wantToken, string(plistBytes))
+		}
 	}
 
 	// OpenBSD rc.d script.
@@ -822,7 +842,16 @@ func TestServiceInstallerCrossPlatformAndCustomHook(t *testing.T) {
 		t.Fatalf("openbsd rc.d mode = %v (err=%v), want 0755", fi, err)
 	}
 	rcBytes, _ := os.ReadFile(res.UnitPath)
-	for _, token := range []string{"#!/bin/ksh", ". /etc/rc.d/rc.subr", "rc_bg=YES", "rc_reload=YES", "rc_cmd $1"} {
+	for _, token := range []string{
+		"#!/bin/ksh",
+		". /etc/rc.d/rc.subr",
+		"rc_bg=YES",
+		"rc_reload=YES",
+		"/var/run/alchat/live.sock",
+		"--log-format json",
+		"rc_pre()",
+		"rc_cmd $1",
+	} {
 		if !strings.Contains(string(rcBytes), token) {
 			t.Fatalf("openbsd rc.d missing %q:\n%s", token, string(rcBytes))
 		}

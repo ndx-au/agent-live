@@ -49,27 +49,55 @@ func resolveExistingPrefix(path string) (string, bool) {
 			return "", false
 		}
 	}
-	abs = filepath.Clean(abs)
+	cur := filepath.Clean(abs)
 
-	var tail []string
-	cur := abs
+	// Walk up to the deepest existing prefix. When a symlink points to a target
+	// that does not exist yet (e.g., dangling symlink to /mnt/c/... on WSL2 or
+	// /mnt on non-Linux hosts), filepath.EvalSymlinks returns ENOENT; expand
+	// that symlink component explicitly via os.Readlink with a bounded hop
+	// counter so dangling symlinks cannot bypass WSL2 /mnt/* detection.
+	const maxSymlinkHops = 40
+	hops := 0
 	for {
-		if _, err := os.Lstat(cur); err == nil {
-			resolved, evalErr := filepath.EvalSymlinks(cur)
-			if evalErr != nil {
-				return "", false
+		var tail []string
+		probe := cur
+		found := false
+		for {
+			fi, err := os.Lstat(probe)
+			if err == nil {
+				found = true
+				if resolved, evalErr := filepath.EvalSymlinks(probe); evalErr == nil {
+					for i := len(tail) - 1; i >= 0; i-- {
+						resolved = filepath.Join(resolved, tail[i])
+					}
+					return filepath.Clean(resolved), true
+				}
+				if fi.Mode()&os.ModeSymlink != 0 {
+					hops++
+					if hops > maxSymlinkHops {
+						return "", false
+					}
+					target, readErr := os.Readlink(probe)
+					if readErr != nil {
+						return "", false
+					}
+					if !filepath.IsAbs(target) {
+						target = filepath.Join(filepath.Dir(probe), target)
+					}
+					for i := len(tail) - 1; i >= 0; i-- {
+						target = filepath.Join(target, tail[i])
+					}
+					cur = filepath.Clean(target)
+					break
+				}
 			}
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
+			parent := filepath.Dir(probe)
+			if parent == probe {
+				return filepath.Clean(cur), found
 			}
-			return filepath.Clean(resolved), true
+			tail = append(tail, filepath.Base(probe))
+			probe = parent
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", false
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
 	}
 }
 

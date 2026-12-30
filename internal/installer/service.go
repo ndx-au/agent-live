@@ -247,27 +247,50 @@ func renderSystemdUnit(scope ServiceScope, binPath, cfgDir, sockPath string) []b
 	execArgs = append(execArgs, systemdQuote(binPath), "serve", "--config-dir", systemdQuote(cfgDir))
 	if sockPath != "" {
 		execArgs = append(execArgs, "--socket", systemdQuote(sockPath))
+	} else if scope == ServiceScopeUser {
+		execArgs = append(execArgs, "--socket", "%t/alchat/live.sock")
+	} else {
+		execArgs = append(execArgs, "--socket", "/run/alchat/live.sock")
 	}
+	execArgs = append(execArgs, "--log-format", "json")
 
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
-	b.WriteString("Description=alchat stateless inter-agent realtime chat daemon\n")
-	b.WriteString("Documentation=https://github.com/ndx-au/agent-live\n")
-	b.WriteString("After=network.target\n\n")
+	if scope == ServiceScopeSystem {
+		b.WriteString("Description=agent-live (alchat) stateless inter-agent chat daemon\n")
+		b.WriteString("Documentation=https://github.com/ndx-au/agent-live\n")
+		b.WriteString("After=local-fs.target network.target\n\n")
+	} else {
+		b.WriteString("Description=agent-live (alchat) stateless inter-agent chat daemon (user)\n")
+		b.WriteString("Documentation=https://github.com/ndx-au/agent-live\n")
+		b.WriteString("After=default.target\n\n")
+	}
 
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=notify\n")
+	b.WriteString("RuntimeDirectory=alchat\n")
+	b.WriteString("RuntimeDirectoryMode=0700\n")
+	b.WriteString("UMask=0077\n")
 	b.WriteString("ExecStart=" + strings.Join(execArgs, " ") + "\n")
 	b.WriteString("ExecReload=/bin/kill -HUP $MAINPID\n")
 	b.WriteString("Restart=on-failure\n")
-	b.WriteString("RestartSec=2\n")
-	if scope == ServiceScopeSystem {
-		b.WriteString("RuntimeDirectory=alchat\n")
-		b.WriteString("RuntimeDirectoryMode=0700\n")
-	}
+	b.WriteString("RestartSec=2s\n")
+	b.WriteString("TimeoutStopSec=10s\n")
 	b.WriteString("NoNewPrivileges=yes\n")
 	b.WriteString("ProtectSystem=strict\n")
 	b.WriteString("PrivateTmp=yes\n")
+	if scope == ServiceScopeSystem {
+		b.WriteString("PrivateDevices=yes\n")
+		b.WriteString("ProtectKernelTunables=yes\n")
+		b.WriteString("ProtectKernelModules=yes\n")
+		b.WriteString("ProtectKernelLogs=yes\n")
+		b.WriteString("ProtectControlGroups=yes\n")
+		b.WriteString("RestrictNamespaces=yes\n")
+		b.WriteString("RestrictRealtime=yes\n")
+		b.WriteString("RestrictSUIDSGID=yes\n")
+		b.WriteString("LockPersonality=yes\n")
+		b.WriteString("MemoryDenyWriteExecute=yes\n")
+	}
 	b.WriteString("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n")
 	b.WriteString("CapabilityBoundingSet=\n")
 	b.WriteString("AmbientCapabilities=\n\n")
@@ -286,6 +309,7 @@ func renderLaunchdPlist(binPath, cfgDir, sockPath string) ([]byte, error) {
 	if sockPath != "" {
 		args = append(args, "--socket", sockPath)
 	}
+	args = append(args, "--log-format", "json")
 
 	var b bytes.Buffer
 	b.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
@@ -308,20 +332,29 @@ func renderLaunchdPlist(binPath, cfgDir, sockPath string) ([]byte, error) {
 	b.WriteString("\t<true/>\n")
 	b.WriteString("\t<key>KeepAlive</key>\n")
 	b.WriteString("\t<true/>\n")
+	b.WriteString("\t<key>ProcessType</key>\n")
+	b.WriteString("\t<string>Background</string>\n")
+	b.WriteString("\t<key>ThrottleInterval</key>\n")
+	b.WriteString("\t<integer>5</integer>\n")
 	b.WriteString("</dict>\n")
 	b.WriteString("</plist>\n")
 	return b.Bytes(), nil
 }
 
 func renderOpenBSDRCD(scope ServiceScope, binPath, cfgDir, sockPath string) []byte {
-	flags := []string{"serve", "--config-dir", rcFlagArg(cfgDir)}
-	if sockPath != "" {
-		flags = append(flags, "--socket", rcFlagArg(sockPath))
+	effectiveSock := sockPath
+	if effectiveSock == "" && scope == ServiceScopeSystem {
+		effectiveSock = "/var/run/alchat/live.sock"
 	}
+	flags := []string{"serve", "--config-dir", rcFlagArg(cfgDir)}
+	if effectiveSock != "" {
+		flags = append(flags, "--socket", rcFlagArg(effectiveSock))
+	}
+	flags = append(flags, "--log-format", "json")
 
 	var b strings.Builder
 	b.WriteString("#!/bin/ksh\n\n")
-	b.WriteString("# alchat stateless inter-agent realtime chat daemon\n")
+	b.WriteString("# OpenBSD rc.d(8) service script for agent-live (alchat).\n")
 	if scope == ServiceScopeUser {
 		b.WriteString("# Note: OpenBSD rc.d scripts are system-managed; adjust daemon_user as needed.\n")
 	}
@@ -333,6 +366,11 @@ func renderOpenBSDRCD(scope ServiceScope, binPath, cfgDir, sockPath string) []by
 	b.WriteString("\n. /etc/rc.d/rc.subr\n\n")
 	b.WriteString("rc_bg=YES\n")
 	b.WriteString("rc_reload=YES\n\n")
+	if scope == ServiceScopeSystem && effectiveSock == "/var/run/alchat/live.sock" {
+		b.WriteString("rc_pre() {\n")
+		b.WriteString("\tinstall -d -o \"${daemon_user}\" -g \"${daemon_user}\" -m 0700 /var/run/alchat\n")
+		b.WriteString("}\n\n")
+	}
 	b.WriteString("rc_cmd $1\n")
 	return []byte(b.String())
 }

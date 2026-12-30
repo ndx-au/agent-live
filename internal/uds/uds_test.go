@@ -175,12 +175,18 @@ func TestValidateSocketPathAndSunPathLimits(t *testing.T) {
 			}
 		}
 
-		// WSL2 symlink resolving under /mnt/* is refused fail-closed.
+		// WSL2 symlink (including dangling symlink) resolving under /mnt/* is refused fail-closed.
 		linkBase := shortTempDir(t)
 		mntLink := filepath.Join(linkBase, "to-mnt")
 		if err := os.Symlink("/mnt", mntLink); err == nil {
 			if _, err := ValidateSocketPath(filepath.Join(mntLink, "c", "live.sock"), yesWSL); !errors.Is(err, ErrWSLDrvFS) {
 				t.Fatalf("WSL2 symlink under /mnt/*: expected ErrWSLDrvFS, got %v", err)
+			}
+		}
+		danglingMntLink := filepath.Join(linkBase, "to-mnt-dangling")
+		if err := os.Symlink("/mnt/c/nonexistent-alchat-dir", danglingMntLink); err == nil {
+			if _, err := ValidateSocketPath(filepath.Join(danglingMntLink, "live.sock"), yesWSL); !errors.Is(err, ErrWSLDrvFS) {
+				t.Fatalf("WSL2 dangling symlink under /mnt/*: expected ErrWSLDrvFS, got %v", err)
 			}
 		}
 	})
