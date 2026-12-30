@@ -517,16 +517,42 @@ func TestResolveFromHandlePrecedenceAndFailClosed(t *testing.T) {
 	}
 
 	// 7. --insecure-no-auth and --direct-broker MUST require explicit --from / ALCHAT_FROM.
-	if _, _, err := resolveFromHandle(false, "", insecCfg, IO{LookupEnv: envLookup(nil)}); err == nil {
-		t.Fatal("expected --insecure-no-auth without --from to fail closed")
+	if _, _, err := resolveFromHandle(false, "", insecCfg, IO{LookupEnv: envLookup(nil)}); err == nil || !strings.Contains(err.Error(), "--from (or ALCHAT_FROM) is required") {
+		t.Fatalf("expected --insecure-no-auth without --from to require --from, got %v", err)
 	}
-	if _, _, err := resolveFromHandle(false, "", directCfg, IO{LookupEnv: envLookup(nil)}); err == nil {
-		t.Fatal("expected --direct-broker without --from (even with --key) to fail closed")
+	if _, _, err := resolveFromHandle(false, "", directCfg, IO{LookupEnv: envLookup(nil)}); err == nil || !strings.Contains(err.Error(), "--from (or ALCHAT_FROM) is required") {
+		t.Fatalf("expected --direct-broker without --from (even with --key) to require --from, got %v", err)
 	}
 
 	// 8. Ambiguous runtime identity surfaces ErrAmbiguousRuntimeIdentity when --from omitted.
 	if _, _, err := resolveFromHandle(false, "", ambigCfg, IO{LookupEnv: envLookup(nil)}); !errors.Is(err, ErrAmbiguousRuntimeIdentity) {
 		t.Fatalf("expected ErrAmbiguousRuntimeIdentity, got %v", err)
+	}
+
+	// 9. FR-42 Defect B: Authenticated local mode with NO key, NO runtime marker,
+	// and NO --from/ALCHAT_FROM surfaces ErrMissingAuthKey explaining --key /
+	// ALCHAT_KEY key selection (and noting default --from), NOT merely "--from is required"!
+	noKeyAuthCfg := resolvedClientConfig{keySource: KeySourceNone}
+	_, _, err = resolveFromHandle(false, "", noKeyAuthCfg, IO{LookupEnv: envLookup(nil)})
+	if !errors.Is(err, ErrMissingAuthKey) {
+		t.Fatalf("clean auth-required missing key+from got %v, want ErrMissingAuthKey", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{"--key", "ALCHAT_KEY", "default --from"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("missing key+from diagnostic missing %q: %q", want, msg)
+		}
+	}
+	if strings.Contains(msg, "--from (or ALCHAT_FROM) is required") {
+		t.Fatalf("clean auth-required missing key+from must not emit misleading --from-only error: %q", msg)
+	}
+
+	// Explicit empty --from "" and ALCHAT_FROM="" MUST still fail closed immediately even when key is absent!
+	if _, _, err := resolveFromHandle(true, "", noKeyAuthCfg, IO{LookupEnv: envLookup(nil)}); err == nil || !strings.Contains(err.Error(), "--from must be non-empty") {
+		t.Fatalf("explicit empty --from with no key expected '--from must be non-empty', got %v", err)
+	}
+	if _, _, err := resolveFromHandle(false, "", noKeyAuthCfg, IO{LookupEnv: envLookup(map[string]string{"ALCHAT_FROM": ""})}); err == nil || !strings.Contains(err.Error(), "ALCHAT_FROM must be non-empty") {
+		t.Fatalf("explicit empty ALCHAT_FROM with no key expected 'ALCHAT_FROM must be non-empty', got %v", err)
 	}
 }
 
@@ -883,6 +909,56 @@ func TestP09S02RuntimeIdentityLiveChatCommandsStatusAndControls(t *testing.T) {
 	if !strings.Contains(partial.ResumeHint, "--from codex") || !strings.Contains(partial.ResumeHint, "--key codex") {
 		t.Fatalf("partial ask resume_hint missing derived --from codex or --key codex: %q", partial.ResumeHint)
 	}
+
+	// 6. FR-42 Defect B: Clean env (no runtime marker, no --key/ALCHAT_KEY, no
+	// --from/ALCHAT_FROM) across say, ask, wait, watch, and leave fails closed
+	// pre-dial with actionable --key / ALCHAT_KEY + default --from guidance,
+	// while explicit empty --from "" and --insecure-no-auth preserve invariants.
+	dialChatFn = func(cfg resolvedClientConfig, ioCfg IO) (*chatConn, error) {
+		dialCalls.Add(1)
+		return origDial(cfg, ioCfg)
+	}
+	t.Cleanup(func() { dialChatFn = origDial })
+
+	beforeCleanDials := dialCalls.Load()
+	for _, tc := range []struct {
+		name string
+		fn   func([]string, IO) int
+		args []string
+	}{
+		{"say", RunSay, []string{"--config-dir", cfgDir, "--socket", sockPath, "--room", "boot", "hi"}},
+		{"ask", RunAsk, []string{"--config-dir", cfgDir, "--socket", sockPath, "--room", "boot", "--timeout", "100ms", "hi"}},
+		{"wait", RunWait, []string{"--config-dir", cfgDir, "--socket", sockPath, "--room", "boot", "--timeout", "100ms"}},
+		{"watch", RunWatch, []string{"--config-dir", cfgDir, "--socket", sockPath, "--room", "boot"}},
+		{"leave", RunLeave, []string{"--config-dir", cfgDir, "--socket", sockPath, "--room", "boot"}},
+	} {
+		code, _, errOut := runP09CLI(tc.fn, nil, tc.args...)
+		if code != 1 {
+			t.Fatalf("clean env %s expected exit 1, got %d (err=%q)", tc.name, code, errOut)
+		}
+		for _, want := range []string{"--key", "ALCHAT_KEY", "default --from"} {
+			if !strings.Contains(errOut, want) {
+				t.Fatalf("clean env %s stderr missing %q: %q", tc.name, want, errOut)
+			}
+		}
+		if strings.Contains(errOut, "--from (or ALCHAT_FROM) is required") {
+			t.Fatalf("clean env %s emitted misleading --from-only error: %q", tc.name, errOut)
+		}
+	}
+	if dialCalls.Load() != beforeCleanDials {
+		t.Fatalf("clean env auth commands without key+from must fail before dialChatFn")
+	}
+
+	// Explicit empty --from "" / ALCHAT_FROM="" still fails closed immediately even with clean env.
+	code, _, errOut = runP09CLI(RunSay, nil, "--config-dir", cfgDir, "--socket", sockPath, "--room", "boot", "--from", "", "hi")
+	if code != 1 || !strings.Contains(errOut, "--from must be non-empty") {
+		t.Fatalf("clean env explicit empty --from expected '--from must be non-empty', got code=%d err=%q", code, errOut)
+	}
+	code, _, errOut = runP09CLI(RunSay, map[string]string{"ALCHAT_FROM": ""}, "--config-dir", cfgDir, "--socket", sockPath, "--room", "boot", "hi")
+	if code != 1 || !strings.Contains(errOut, "ALCHAT_FROM must be non-empty") {
+		t.Fatalf("clean env explicit empty ALCHAT_FROM expected 'ALCHAT_FROM must be non-empty', got code=%d err=%q", code, errOut)
+	}
+
 	_ = h
 }
 

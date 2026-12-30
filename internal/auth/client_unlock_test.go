@@ -557,3 +557,143 @@ func TestVerifyPassphraseForKeysAndFR33FiveStepPrecedence(t *testing.T) {
 		t.Fatalf("step 5 non-tty got (%q, %v), want (none, ErrPassphraseRequired)", src, err)
 	}
 }
+
+func TestPassphraseAndWorkstationUnlockErrorsNeverDiscloseCredentialPaths(t *testing.T) {
+	credDir := makeIsolatedSecureDir(t, "sec07-cred-dir")
+	secretVal := "SYNTH_SEC07_NOPATH_PASS_445566"
+
+	goodCred := filepath.Join(credDir, "sentinel-valid-cred.pass")
+	writeModeFile(t, goodCred, secretVal+"\n", 0o600)
+
+	bad0644 := filepath.Join(credDir, "sentinel-0644-cred.pass")
+	writeModeFile(t, bad0644, secretVal+"\n", 0o644)
+
+	symCred := filepath.Join(credDir, "sentinel-symlink-cred.pass")
+	if err := os.Symlink(goodCred, symCred); err != nil {
+		t.Fatal(err)
+	}
+
+	fifoCred := filepath.Join(credDir, "sentinel-fifo-cred.pass")
+	if err := unix.Mkfifo(fifoCred, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	emptyCred := filepath.Join(credDir, "sentinel-empty-cred.pass")
+	writeModeFile(t, emptyCred, "\n", 0o600)
+
+	oversizedCred := filepath.Join(credDir, "sentinel-oversized-cred.pass")
+	writeModeFile(t, oversizedCred, strings.Repeat("z", maxPassphraseBytes+5), 0o600)
+
+	missingInExisting := filepath.Join(credDir, "sentinel-missing-leaf.pass")
+	missingWithParent := "/sentinel-missing-parent-dir/secret-cred-path.pass"
+
+	unreadableCred := filepath.Join(credDir, "sentinel-mode0000-cred.pass")
+	writeModeFile(t, unreadableCred, secretVal+"\n", 0o600)
+	if err := os.Chmod(unreadableCred, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadableCred, 0o600) })
+
+	unreadableDir := makeIsolatedSecureDir(t, "sec07-noaccess-dir")
+	inUnreadableDir := filepath.Join(unreadableDir, "sentinel-inside-0000.pass")
+	writeModeFile(t, inUnreadableDir, secretVal+"\n", 0o600)
+	if err := os.Chmod(unreadableDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(unreadableDir, 0o700)
+		_ = os.Chmod(inUnreadableDir, 0o600)
+	})
+
+	assertNoPathLeak := func(t *testing.T, channel, credPath string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s (%s): expected error, got nil", channel, credPath)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, channel) {
+			t.Fatalf("%s error missing channel label %q: %q", channel, channel, msg)
+		}
+		for _, forbidden := range []string{credPath, filepath.Base(credPath), filepath.Base(filepath.Dir(credPath)), secretVal} {
+			if forbidden == "" || forbidden == "." || forbidden == "/" {
+				continue
+			}
+			if strings.Contains(msg, forbidden) {
+				t.Fatalf("FR-42/SEC-07 VIOLATION (%s): error leaked %q: %q", channel, forbidden, msg)
+			}
+		}
+	}
+
+	type testCase struct {
+		name         string
+		path         string
+		wantSentinel error
+		skipRoot     bool
+	}
+	cases := []testCase{
+		{"missing_leaf", missingInExisting, os.ErrNotExist, false},
+		{"missing_parent", missingWithParent, os.ErrNotExist, false},
+		{"mode_0644", bad0644, ErrInsecurePermissions, false},
+		{"symlink", symCred, ErrSymlinkRejected, false},
+		{"fifo_nonblocking", fifoCred, ErrInsecurePermissions, false},
+		{"empty", emptyCred, ErrPassphraseRequired, false},
+		{"oversized", oversizedCred, ErrInvalidArgument, false},
+		{"mode_0000_unreadable", unreadableCred, os.ErrPermission, true},
+		{"parent_0000_unreadable", inUnreadableDir, os.ErrPermission, true},
+	}
+
+	for _, tc := range cases {
+		t.Run("ALCHAT_PASSPHRASE_FILE/"+tc.name, func(t *testing.T) {
+			if tc.skipRoot && os.Geteuid() == 0 {
+				t.Skip("permission denial checks require non-root eUID")
+			}
+			_, src, err := ResolvePassphraseWithSource(PassphraseOptions{
+				Getenv: func(k string) string {
+					if k == EnvPassphraseFile {
+						return tc.path
+					}
+					return ""
+				},
+				IsTTY: func() bool { return false },
+			})
+			if src != PassphraseSourceFile {
+				t.Fatalf("src = %q, want %q", src, PassphraseSourceFile)
+			}
+			if !errors.Is(err, tc.wantSentinel) {
+				t.Fatalf("got err %v, want errors.Is(_, %v)", err, tc.wantSentinel)
+			}
+			assertNoPathLeak(t, EnvPassphraseFile, tc.path, err)
+		})
+
+		t.Run("workstation_unlock_file/"+tc.name, func(t *testing.T) {
+			if tc.skipRoot && os.Geteuid() == 0 {
+				t.Skip("permission denial checks require non-root eUID")
+			}
+			_, err := ReadWorkstationUnlockFile(tc.path)
+			if !errors.Is(err, tc.wantSentinel) {
+				t.Fatalf("got err %v, want errors.Is(_, %v)", err, tc.wantSentinel)
+			}
+			assertNoPathLeak(t, "workstation_unlock_file", tc.path, err)
+		})
+	}
+
+	// Wrong eUID on ALCHAT_PASSPHRASE_FILE fails closed with zero path disclosure.
+	t.Run("ALCHAT_PASSPHRASE_FILE/wrong_euid", func(t *testing.T) {
+		origEUID := currentEUID
+		t.Cleanup(func() { currentEUID = origEUID })
+		currentEUID = func() int { return os.Geteuid() + 9999 }
+		_, src, err := ResolvePassphraseWithSource(PassphraseOptions{
+			Getenv: func(k string) string {
+				if k == EnvPassphraseFile {
+					return goodCred
+				}
+				return ""
+			},
+			IsTTY: func() bool { return false },
+		})
+		if src != PassphraseSourceFile || !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("wrong eUID got (src=%q, err=%v), want (file, ErrInsecurePermissions)", src, err)
+		}
+		assertNoPathLeak(t, EnvPassphraseFile, goodCred, err)
+	})
+}

@@ -75,6 +75,14 @@ func ValidateWorkstationUnlockPath(raw string) (string, error) {
 	return cleaned, nil
 }
 
+func unwrapPathError(err error) error {
+	var pe *os.PathError
+	if errors.As(err, &pe) && pe.Err != nil {
+		return pe.Err
+	}
+	return err
+}
+
 func isAllowedSystemRootSymlink(p string, st unix.Stat_t) bool {
 	if st.Uid != 0 {
 		return false
@@ -108,6 +116,9 @@ func checkDirAncestorsNoSymlinkEscape(targetDir, label string) error {
 			if errors.Is(err, unix.ENOENT) {
 				return nil
 			}
+			if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+				return fmt.Errorf("lstat ancestor of %s: %w", label, os.ErrPermission)
+			}
 			return fmt.Errorf("lstat ancestor of %s: %w", label, err)
 		}
 		switch st.Mode & unix.S_IFMT {
@@ -131,18 +142,30 @@ func openSecureDirFD(dir, label string) (int, error) {
 		return -1, fmt.Errorf("%w: invalid %s directory path", ErrInvalidArgument, label)
 	}
 	cleanDir := filepath.Clean(dir)
-	fi, err := os.Lstat(cleanDir)
-	if err != nil {
-		return -1, err
+	var preSt unix.Stat_t
+	if err := unix.Lstat(cleanDir, &preSt); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return -1, fmt.Errorf("stat %s directory: %w", label, os.ErrNotExist)
+		}
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return -1, fmt.Errorf("stat %s directory: %w", label, os.ErrPermission)
+		}
+		return -1, fmt.Errorf("stat %s directory: %w", label, err)
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
+	if preSt.Mode&unix.S_IFMT == unix.S_IFLNK {
 		return -1, fmt.Errorf("%w: %w: %s directory is a symlink", ErrInsecurePermissions, ErrSymlinkRejected, label)
 	}
-	if !fi.IsDir() {
+	if preSt.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return -1, fmt.Errorf("%w: %s path is not a directory", ErrInsecurePermissions, label)
 	}
 	fd, err := unix.Open(cleanDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return -1, fmt.Errorf("open %s directory: %w", label, os.ErrNotExist)
+		}
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return -1, fmt.Errorf("open %s directory: %w", label, os.ErrPermission)
+		}
 		if errors.Is(err, unix.ELOOP) {
 			return -1, fmt.Errorf("%w: %w: %s directory is a symlink", ErrInsecurePermissions, ErrSymlinkRejected, label)
 		}
@@ -183,13 +206,19 @@ func openSafeParentDirFD(parentDir, label string, requireOwnerOnly bool) (int, e
 	}
 	fd, err := unix.Open(parentDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return -1, fmt.Errorf("parent directory of %s is missing: %w", label, os.ErrNotExist)
+		}
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return -1, fmt.Errorf("open parent directory of %s: %w", label, os.ErrPermission)
+		}
 		if errors.Is(err, unix.ELOOP) {
 			return -1, fmt.Errorf("%w: %w: parent directory of %s is a symlink", ErrInsecurePermissions, ErrSymlinkRejected, label)
 		}
 		if errors.Is(err, unix.ENOTDIR) {
 			return -1, fmt.Errorf("%w: parent path of %s is not a directory", ErrInsecurePermissions, label)
 		}
-		return -1, err
+		return -1, fmt.Errorf("open parent directory of %s: %w", label, err)
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
@@ -284,6 +313,9 @@ func LoadClientConfig(configDir string) (*ClientConfig, error) {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, os.ErrNotExist
 		}
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return nil, fmt.Errorf("stat %s: %w", ClientConfigFile, os.ErrPermission)
+		}
 		return nil, fmt.Errorf("stat %s: %w", ClientConfigFile, err)
 	}
 	if err := validateRegularOwnerOnlyStat(preSt, ClientConfigFile); err != nil {
@@ -295,12 +327,15 @@ func LoadClientConfig(configDir string) (*ClientConfig, error) {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, os.ErrNotExist
 		}
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return nil, fmt.Errorf("open %s: %w", ClientConfigFile, os.ErrPermission)
+		}
 		if errors.Is(err, unix.ELOOP) {
 			return nil, fmt.Errorf("%w: %w: %s is a symlink", ErrInsecurePermissions, ErrSymlinkRejected, ClientConfigFile)
 		}
 		return nil, fmt.Errorf("open %s: %w", ClientConfigFile, err)
 	}
-	f := os.NewFile(uintptr(fileFD), ClientConfigPath(configDir))
+	f := os.NewFile(uintptr(fileFD), ClientConfigFile)
 	defer f.Close()
 
 	var st unix.Stat_t
@@ -313,7 +348,7 @@ func LoadClientConfig(configDir string) (*ClientConfig, error) {
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxClientConfigBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", ClientConfigFile, err)
+		return nil, fmt.Errorf("read %s: %w", ClientConfigFile, unwrapPathError(err))
 	}
 	if len(raw) > maxClientConfigBytes {
 		return nil, fmt.Errorf("%w: %s exceeds maximum size", ErrInvalidArgument, ClientConfigFile)
@@ -338,6 +373,66 @@ func LoadClientConfig(configDir string) (*ClientConfig, error) {
 	return &cfg, nil
 }
 
+// readPassphraseFile reads a credential file referenced by an explicit
+// passphrase channel (such as ALCHAT_PASSPHRASE_FILE), enforcing regular
+// non-symlink, owner-only (mode & 0077 == 0), and current-eUID checks via
+// O_NOFOLLOW + O_NONBLOCK + fstat. Error messages strictly name label and
+// NEVER disclose filePath or passphrase bytes (FR-33, FR-42, SEC-05, SEC-07).
+func readPassphraseFile(filePath, label string) ([]byte, error) {
+	if strings.TrimSpace(filePath) == "" || strings.ContainsRune(filePath, 0) {
+		return nil, fmt.Errorf("%w: invalid %s path", ErrInvalidArgument, label)
+	}
+	var preSt unix.Stat_t
+	if err := unix.Lstat(filePath, &preSt); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, fmt.Errorf("%s is missing: %w", label, os.ErrNotExist)
+		}
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return nil, fmt.Errorf("read %s: %w", label, os.ErrPermission)
+		}
+		if errors.Is(err, unix.ELOOP) {
+			return nil, fmt.Errorf("%w: %w: %s path contains a symlink loop", ErrInsecurePermissions, ErrSymlinkRejected, label)
+		}
+		if errors.Is(err, unix.ENOTDIR) {
+			return nil, fmt.Errorf("stat %s: parent path is not a directory (%w)", label, err)
+		}
+		return nil, fmt.Errorf("stat %s: %w", label, err)
+	}
+	if err := validateRegularOwnerOnlyStat(preSt, label); err != nil {
+		return nil, err
+	}
+
+	fd, err := unix.Open(filePath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, fmt.Errorf("%s is missing: %w", label, os.ErrNotExist)
+		}
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return nil, fmt.Errorf("read %s: %w", label, os.ErrPermission)
+		}
+		if errors.Is(err, unix.ELOOP) {
+			return nil, fmt.Errorf("%w: %w: %s is a symlink", ErrInsecurePermissions, ErrSymlinkRejected, label)
+		}
+		return nil, fmt.Errorf("open %s: %w", label, err)
+	}
+	f := os.NewFile(uintptr(fd), label)
+	defer f.Close()
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, fmt.Errorf("fstat %s: %w", label, err)
+	}
+	if err := validateRegularOwnerOnlyStat(st, label); err != nil {
+		return nil, err
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxPassphraseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", label, unwrapPathError(err))
+	}
+	return raw, nil
+}
+
 // ReadWorkstationUnlockFile validates credPath (absolute path, no symlink
 // parent escape, safe parent directory, regular non-symlink file via FD-based
 // O_NOFOLLOW + fstat, current eUID, mode 0600, non-empty trimmed passphrase)
@@ -360,7 +455,10 @@ func ReadWorkstationUnlockFile(credPath string) ([]byte, error) {
 	var preSt unix.Stat_t
 	if err := unix.Fstatat(parentFD, baseName, &preSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return nil, fmt.Errorf("read workstation_unlock_file: %w", os.ErrNotExist)
+			return nil, fmt.Errorf("workstation_unlock_file is missing: %w", os.ErrNotExist)
+		}
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return nil, fmt.Errorf("read workstation_unlock_file: %w", os.ErrPermission)
 		}
 		return nil, fmt.Errorf("stat workstation_unlock_file: %w", err)
 	}
@@ -371,7 +469,10 @@ func ReadWorkstationUnlockFile(credPath string) ([]byte, error) {
 	fileFD, err := unix.Openat(parentFD, baseName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return nil, fmt.Errorf("read workstation_unlock_file: %w", os.ErrNotExist)
+			return nil, fmt.Errorf("workstation_unlock_file is missing: %w", os.ErrNotExist)
+		}
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return nil, fmt.Errorf("read workstation_unlock_file: %w", os.ErrPermission)
 		}
 		if errors.Is(err, unix.ELOOP) {
 			return nil, fmt.Errorf("%w: %w: workstation_unlock_file is a symlink", ErrInsecurePermissions, ErrSymlinkRejected)
@@ -391,7 +492,7 @@ func ReadWorkstationUnlockFile(credPath string) ([]byte, error) {
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxPassphraseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read workstation_unlock_file: %w", err)
+		return nil, fmt.Errorf("read workstation_unlock_file: %w", unwrapPathError(err))
 	}
 	if len(raw) > maxPassphraseBytes {
 		zeroBytes(raw)

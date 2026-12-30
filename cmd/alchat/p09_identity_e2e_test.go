@@ -575,8 +575,78 @@ func TestP09S02RealBinaryRuntimeIdentityDefaultFromAndControl6a(t *testing.T) {
 		// --direct-broker without --from fails closed pre-dial (even with CODEX_THREAD_ID and --key codex).
 		code, _, errOut = runP09Binary(t, bin, validCodexEnv, nil,
 			"say", "--config-dir", cfgDir, "--peer", "remote", "--direct-broker", filepath.Join(dir, "unused-brk.sock"), "--key", "codex", "--room", "kbc6a", "must-require-from")
-		if code != 1 || !strings.Contains(errOut, "--from") {
-			t.Fatalf("6a.5 --direct-broker without --from expected exit 1, got %d (err=%q)", code, errOut)
+		if code != 1 || !strings.Contains(errOut, "--from (or ALCHAT_FROM) is required") {
+			t.Fatalf("6a.5 --direct-broker without --from expected exit 1 requiring --from, got %d (err=%q)", code, errOut)
+		}
+
+		// 6a.6: FR-42 Defect B — clean env (no runtime marker, no --key/ALCHAT_KEY,
+		// no --from/ALCHAT_FROM) across say, ask, wait, watch, and leave fails
+		// closed with actionable --key / ALCHAT_KEY + default --from guidance,
+		// NOT merely "--from (or ALCHAT_FROM) is required".
+		cleanEnv := scrubP09Env("ALCHAT_PASSPHRASE_FILE=" + passFileShared)
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"say", []string{"say", "--config-dir", cfgDir, "--socket", sock, "--room", "kbc6a", "must-not-post"}},
+			{"ask", []string{"ask", "--config-dir", cfgDir, "--socket", sock, "--room", "kbc6a", "--timeout", "100ms", "must-not-post"}},
+			{"wait", []string{"wait", "--config-dir", cfgDir, "--socket", sock, "--room", "kbc6a", "--timeout", "100ms"}},
+			{"watch", []string{"watch", "--config-dir", cfgDir, "--socket", sock, "--room", "kbc6a"}},
+			{"leave", []string{"leave", "--config-dir", cfgDir, "--socket", sock, "--room", "kbc6a"}},
+		} {
+			code, out, errOut := runP09Binary(t, bin, cleanEnv, nil, tc.args...)
+			if code != 1 {
+				t.Fatalf("6a.6 clean env %s expected exit 1, got %d (out=%q err=%q)", tc.name, code, out, errOut)
+			}
+			for _, want := range []string{"--key", "ALCHAT_KEY", "default --from"} {
+				if !strings.Contains(errOut, want) {
+					t.Fatalf("6a.6 clean env %s stderr missing %q: %q", tc.name, want, errOut)
+				}
+			}
+			if strings.Contains(errOut, "--from (or ALCHAT_FROM) is required") {
+				t.Fatalf("6a.6 clean env %s emitted misleading --from-only error: %q", tc.name, errOut)
+			}
+		}
+		// Explicit empty --from "" and ALCHAT_FROM="" still fail closed immediately in clean env.
+		code, _, errOut = runP09Binary(t, bin, cleanEnv, nil,
+			"say", "--config-dir", cfgDir, "--socket", sock, "--room", "kbc6a", "--from", "", "blocked")
+		if code != 1 || !strings.Contains(errOut, "--from must be non-empty") {
+			t.Fatalf("6a.6 clean env explicit empty --from expected '--from must be non-empty', got code=%d err=%q", code, errOut)
+		}
+		code, _, errOut = runP09Binary(t, bin, append(append([]string(nil), cleanEnv...), "ALCHAT_FROM="), nil,
+			"say", "--config-dir", cfgDir, "--socket", sock, "--room", "kbc6a", "blocked")
+		if code != 1 || !strings.Contains(errOut, "ALCHAT_FROM must be non-empty") {
+			t.Fatalf("6a.6 clean env explicit empty ALCHAT_FROM expected 'ALCHAT_FROM must be non-empty', got code=%d err=%q", code, errOut)
+		}
+
+		// 6a.7: FR-42 / SEC-07 Defect A — missing ALCHAT_PASSPHRASE_FILE emits
+		// ZERO bytes of the credential path on stdout or stderr for status (--json, --human) and say!
+		sentinelMissingPass := "/sentinel/secret-cred-path.pass"
+		missingPassEnv := scrubP09Env(
+			"CODEX_THREAD_ID=synth-codex-missing-pass",
+			"ALCHAT_PASSPHRASE_FILE="+sentinelMissingPass,
+		)
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"status_json", []string{"status", "--config-dir", cfgDir, "--socket", sock, "--json"}},
+			{"status_human", []string{"status", "--config-dir", cfgDir, "--socket", sock, "--human"}},
+			{"say", []string{"say", "--config-dir", cfgDir, "--socket", sock, "--room", "kbc6a", "must-not-post"}},
+		} {
+			code, out, errOut := runP09Binary(t, bin, missingPassEnv, nil, tc.args...)
+			if code != 1 {
+				t.Fatalf("6a.7 %s expected exit 1, got %d (out=%q err=%q)", tc.name, code, out, errOut)
+			}
+			if !strings.Contains(errOut, "ALCHAT_PASSPHRASE_FILE") {
+				t.Fatalf("6a.7 %s expected channel name ALCHAT_PASSPHRASE_FILE in stderr: %q", tc.name, errOut)
+			}
+			combined := out + "\n" + errOut
+			for _, forbidden := range []string{sentinelMissingPass, "secret-cred-path.pass", "/sentinel"} {
+				if strings.Contains(combined, forbidden) {
+					t.Fatalf("6a.7 %s FR-42/SEC-07 VIOLATION: leaked %q:\nout=%q\nerr=%q", tc.name, forbidden, out, errOut)
+				}
+			}
 		}
 
 		// Confirm zero rejected messages ever landed in room kbc6a.

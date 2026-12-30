@@ -317,26 +317,43 @@ func TestP09S04RealBinaryWorkstationUnlockLifecycleAndControl6c(t *testing.T) {
 	// =========================================================================
 	t.Run("control_6c_fail_closed_matrix", func(t *testing.T) {
 		// 6c.1: Invalid higher-priority ALCHAT_PASSPHRASE_FILE (0644 and missing)
-		// and wrong ALCHAT_PASSPHRASE MUST fail closed WITHOUT falling back to valid client.json!
+		// and wrong ALCHAT_PASSPHRASE MUST fail closed WITHOUT falling back to valid client.json,
+		// and NEVER disclose credential paths or secret bytes on stdout or stderr!
 		bad0644Pass := writePassFile(t, dir, "bad0644-hi.pass", "SYNTH_HI_0644_SECRET", 0o644)
+		missingSentinelPass := "/sentinel/secret-cred-path.pass"
 		for _, tc := range []struct {
-			name   string
-			extra  []string
-			secret string
+			name           string
+			extra          []string
+			secret         string
+			forbiddenPaths []string
 		}{
-			{"missing_passphrase_file", []string{"ALCHAT_PASSPHRASE_FILE=" + filepath.Join(dir, "nope.pass")}, ""},
-			{"0644_passphrase_file", []string{"ALCHAT_PASSPHRASE_FILE=" + bad0644Pass}, "SYNTH_HI_0644_SECRET"},
-			{"wrong_env_passphrase", []string{"ALCHAT_PASSPHRASE=SYNTH_WRONG_ENV_SECRET"}, "SYNTH_WRONG_ENV_SECRET"},
-			{"bad_fd_number", []string{"ALCHAT_PASSPHRASE_FD=notanint"}, ""},
+			{"missing_passphrase_file", []string{"ALCHAT_PASSPHRASE_FILE=" + missingSentinelPass}, "", []string{missingSentinelPass, "secret-cred-path.pass", "/sentinel"}},
+			{"0644_passphrase_file", []string{"ALCHAT_PASSPHRASE_FILE=" + bad0644Pass}, "SYNTH_HI_0644_SECRET", []string{bad0644Pass, "bad0644-hi.pass"}},
+			{"wrong_env_passphrase", []string{"ALCHAT_PASSPHRASE=SYNTH_WRONG_ENV_SECRET"}, "SYNTH_WRONG_ENV_SECRET", nil},
+			{"bad_fd_number", []string{"ALCHAT_PASSPHRASE_FD=notanint"}, "", nil},
 		} {
 			env := scrubP09UnlockEnv(fakeHome, fakeBin, append([]string{"CODEX_THREAD_ID=synth-6c-hi"}, tc.extra...)...)
-			code, out, errOut := runP09Binary(t, bin, env, nil,
-				"status", "--config-dir", freshCfg, "--socket", freshSock, "--json")
-			if code != 1 {
-				t.Fatalf("6c.1 %s: expected exit 1 without falling back to client.json, got %d (out=%q err=%q)", tc.name, code, out, errOut)
+			for _, cmd := range []struct {
+				label string
+				args  []string
+			}{
+				{"status_json", []string{"status", "--config-dir", freshCfg, "--socket", freshSock, "--json"}},
+				{"status_human", []string{"status", "--config-dir", freshCfg, "--socket", freshSock, "--human"}},
+				{"say", []string{"say", "--config-dir", freshCfg, "--socket", freshSock, "--room", "general", "must-not-post"}},
+			} {
+				code, out, errOut := runP09Binary(t, bin, env, nil, cmd.args...)
+				if code != 1 {
+					t.Fatalf("6c.1 %s/%s: expected exit 1 without falling back to client.json, got %d (out=%q err=%q)", tc.name, cmd.label, code, out, errOut)
+				}
+				combined := out + "\n" + errOut
+				assertNoSecretLeakInBytes(t, "6c.1/"+tc.name+"/"+cmd.label, []byte(combined), tc.secret, nil)
+				assertNoSecretLeakInBytes(t, "6c.1/"+tc.name+"/"+cmd.label, []byte(combined), freshSecret, nil)
+				for _, fp := range tc.forbiddenPaths {
+					if strings.Contains(combined, fp) {
+						t.Fatalf("6c.1 %s/%s FR-42/SEC-07 VIOLATION: leaked credential path %q:\nout=%q\nerr=%q", tc.name, cmd.label, fp, out, errOut)
+					}
+				}
 			}
-			assertNoSecretLeakInBytes(t, "6c.1/"+tc.name, []byte(out+errOut), tc.secret, nil)
-			assertNoSecretLeakInBytes(t, "6c.1/"+tc.name, []byte(out+errOut), freshSecret, nil)
 		}
 
 		// 6c.2: 0644 credential file, symlink credential file, symlink parent dir,
@@ -378,55 +395,75 @@ func TestP09S04RealBinaryWorkstationUnlockLifecycleAndControl6c(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		missingLeafCred := filepath.Join(dir, "missing-c6-secret.pass")
+		missingParentCred := "/sentinel/missing-workstation-secret.pass"
 		clientMutations := []struct {
-			name  string
-			setup func()
+			name           string
+			setup          func()
+			forbiddenPaths []string
 		}{
 			{"0644_cred_file", func() {
 				_, _ = auth.SaveClientConfig(c6Cfg, &auth.ClientConfig{WorkstationUnlockFile: badCred0644})
-			}},
+			}, []string{badCred0644, "c6-0644.pass"}},
 			{"symlink_cred_file", func() {
 				_, _ = auth.SaveClientConfig(c6Cfg, &auth.ClientConfig{WorkstationUnlockFile: symCred})
-			}},
+			}, []string{symCred, "c6-sym.pass", strictPassFile}},
 			{"symlink_parent_cred", func() {
 				_, _ = auth.SaveClientConfig(c6Cfg, &auth.ClientConfig{WorkstationUnlockFile: filepath.Join(symParentDir, "cred.pass")})
-			}},
+			}, []string{symParentDir, "c6-symparent", "cred.pass"}},
 			{"missing_cred_file", func() {
-				_, _ = auth.SaveClientConfig(c6Cfg, &auth.ClientConfig{WorkstationUnlockFile: filepath.Join(dir, "missing-c6.pass")})
-			}},
+				_, _ = auth.SaveClientConfig(c6Cfg, &auth.ClientConfig{WorkstationUnlockFile: missingLeafCred})
+			}, []string{missingLeafCred, "missing-c6-secret.pass"}},
+			{"missing_cred_parent_dir", func() {
+				_, _ = auth.SaveClientConfig(c6Cfg, &auth.ClientConfig{WorkstationUnlockFile: missingParentCred})
+			}, []string{missingParentCred, "missing-workstation-secret.pass", "/sentinel"}},
 			{"wrong_pass_cred_file", func() {
 				_, _ = auth.SaveClientConfig(c6Cfg, &auth.ClientConfig{WorkstationUnlockFile: wrongCred})
-			}},
+			}, []string{wrongCred, "wrong.pass"}},
 			{"relative_path_in_client_json", func() {
 				_ = os.WriteFile(auth.ClientConfigPath(c6Cfg), []byte(`{"workstation_unlock_file":"relative/cred.pass"}`+"\n"), 0o600)
 				_ = os.Chmod(auth.ClientConfigPath(c6Cfg), 0o600)
-			}},
+			}, []string{"relative/cred.pass"}},
 			{"unknown_field_in_client_json", func() {
 				_ = os.WriteFile(auth.ClientConfigPath(c6Cfg), []byte(`{"workstation_unlock_file":"`+strictPassFile+`","unknown_key":1}`+"\n"), 0o600)
 				_ = os.Chmod(auth.ClientConfigPath(c6Cfg), 0o600)
-			}},
+			}, []string{strictPassFile, filepath.Base(strictPassFile)}},
 			{"0644_client_json", func() {
 				_, _ = auth.SaveClientConfig(c6Cfg, &auth.ClientConfig{WorkstationUnlockFile: strictPassFile})
 				_ = os.Chmod(auth.ClientConfigPath(c6Cfg), 0o644)
-			}},
+			}, []string{strictPassFile, filepath.Base(strictPassFile)}},
 			{"symlink_client_json", func() {
 				otherClient := filepath.Join(dir, "other-client.json")
 				_ = os.WriteFile(otherClient, []byte(`{"workstation_unlock_file":"`+strictPassFile+`"}`+"\n"), 0o600)
 				_ = os.Chmod(otherClient, 0o600)
 				_ = os.Remove(auth.ClientConfigPath(c6Cfg))
 				_ = os.Symlink(otherClient, auth.ClientConfigPath(c6Cfg))
-			}},
+			}, []string{strictPassFile, filepath.Base(strictPassFile), "other-client.json"}},
 		}
 		for _, tc := range clientMutations {
 			t.Run(tc.name, func(t *testing.T) {
 				_ = os.Remove(auth.ClientConfigPath(c6Cfg))
 				tc.setup()
-				code, out, errOut := runP09Binary(t, bin, c6Env, nil,
-					"status", "--config-dir", c6Cfg, "--socket", c6Sock, "--json")
-				if code != 1 {
-					t.Fatalf("6c.2 %s: expected exit 1, got %d (out=%q err=%q)", tc.name, code, out, errOut)
+				for _, cmd := range []struct {
+					label string
+					args  []string
+				}{
+					{"status_json", []string{"status", "--config-dir", c6Cfg, "--socket", c6Sock, "--json"}},
+					{"status_human", []string{"status", "--config-dir", c6Cfg, "--socket", c6Sock, "--human"}},
+					{"say", []string{"say", "--config-dir", c6Cfg, "--socket", c6Sock, "--room", "c6", "must-not-post"}},
+				} {
+					code, out, errOut := runP09Binary(t, bin, c6Env, nil, cmd.args...)
+					if code != 1 {
+						t.Fatalf("6c.2 %s/%s: expected exit 1, got %d (out=%q err=%q)", tc.name, cmd.label, code, out, errOut)
+					}
+					combined := out + "\n" + errOut
+					assertNoSecretLeakInBytes(t, "6c.2/"+tc.name+"/"+cmd.label, []byte(combined), strictPass, nil)
+					for _, fp := range tc.forbiddenPaths {
+						if strings.Contains(combined, fp) {
+							t.Fatalf("6c.2 %s/%s FR-42/SEC-07 VIOLATION: leaked credential path %q:\nout=%q\nerr=%q", tc.name, cmd.label, fp, out, errOut)
+						}
+					}
 				}
-				assertNoSecretLeakInBytes(t, "6c.2/"+tc.name, []byte(out+errOut), strictPass, nil)
 			})
 		}
 

@@ -57,6 +57,11 @@ var (
 	// harness marker matched, but that canonical key_id is not provisioned in
 	// the selected keystore directory (FR-42).
 	ErrRuntimeIdentityNotProvisioned = errors.New("runtime harness identity not provisioned")
+
+	// ErrMissingAuthKey indicates that authenticated local mode is active, no
+	// explicit --key or ALCHAT_KEY was provided, and no qualified runtime
+	// harness marker matched in the process environment (FR-42).
+	ErrMissingAuthKey = errors.New("authentication required: no --key, ALCHAT_KEY, or qualified runtime harness identity found")
 )
 
 // RuntimeIdentityError reports a fail-closed runtime identity resolution error

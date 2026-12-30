@@ -487,9 +487,9 @@ func ResolvePassphraseWithSource(opts PassphraseOptions) ([]byte, PassphraseSour
 
 	// 2. ALCHAT_PASSPHRASE_FILE (strict 0600 non-symlink owner-only file)
 	if filePath := strings.TrimSpace(getenv(EnvPassphraseFile)); filePath != "" {
-		raw, err := readSecureFile(filePath)
+		raw, err := readPassphraseFile(filePath, EnvPassphraseFile)
 		if err != nil {
-			return nil, PassphraseSourceFile, fmt.Errorf("read %s: %w", EnvPassphraseFile, err)
+			return nil, PassphraseSourceFile, err
 		}
 		if len(raw) > maxPassphraseBytes {
 			zeroBytes(raw)
@@ -497,6 +497,7 @@ func ResolvePassphraseWithSource(opts PassphraseOptions) ([]byte, PassphraseSour
 		}
 		pass := trimSingleTrailingNewline(raw)
 		if len(pass) == 0 {
+			zeroBytes(raw)
 			return nil, PassphraseSourceFile, fmt.Errorf("%w: empty passphrase in %s", ErrPassphraseRequired, EnvPassphraseFile)
 		}
 		return pass, PassphraseSourceFile, nil

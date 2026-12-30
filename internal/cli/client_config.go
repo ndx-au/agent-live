@@ -85,8 +85,19 @@ type resolvedClientConfig struct {
 	format          OutputFormat
 }
 
+func (c resolvedClientConfig) requiresLocalAuthKey() bool {
+	return !c.insecureNoAuth && c.directBroker == ""
+}
+
 func (c resolvedClientConfig) hasAuthenticatedLocalKey() bool {
-	return !c.insecureNoAuth && c.directBroker == "" && c.keyID != ""
+	return c.requiresLocalAuthKey() && c.keyID != ""
+}
+
+func missingAuthKeyError(supplyDefaultFrom bool) error {
+	if supplyDefaultFrom {
+		return fmt.Errorf("%w; specify --key <harness> or set ALCHAT_KEY=<harness> (the resolved key_id also supplies the default --from handle, or pass --insecure-no-auth with --from <handle> for an unauthenticated local daemon)", ErrMissingAuthKey)
+	}
+	return fmt.Errorf("%w; specify --key <harness> or set ALCHAT_KEY=<harness> (or pass --insecure-no-auth for an unauthenticated local daemon)", ErrMissingAuthKey)
 }
 
 // jsonClientConfig reads only client-relevant fields from shared config.json,
@@ -473,8 +484,11 @@ func resolveFromHandle(flagSet bool, flagVal string, cfg resolvedClientConfig, i
 		}
 		return cfg.keyID, FromSourceKeyID, nil
 	}
-	if !cfg.insecureNoAuth && cfg.directBroker == "" && cfg.keyResolveErr != nil {
-		return "", FromSourceNone, cfg.keyResolveErr
+	if cfg.requiresLocalAuthKey() {
+		if cfg.keyResolveErr != nil {
+			return "", FromSourceNone, cfg.keyResolveErr
+		}
+		return "", FromSourceNone, missingAuthKeyError(true)
 	}
 	return "", FromSourceNone, errors.New("--from (or ALCHAT_FROM) is required")
 }
@@ -596,7 +610,7 @@ func dialChat(cfg resolvedClientConfig, ioCfg IO) (*chatConn, error) {
 			return nil, cfg.keyResolveErr
 		}
 		if cfg.keyID == "" {
-			return nil, errors.New("authentication required: no --key, ALCHAT_KEY, or qualified runtime harness identity found; specify --key <key_id> or ALCHAT_KEY (or pass --insecure-no-auth for an unauthenticated local daemon)")
+			return nil, missingAuthKeyError(false)
 		}
 		unlockDir := cfg.unlockConfigDir
 		if unlockDir == "" {

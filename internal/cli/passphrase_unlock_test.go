@@ -227,3 +227,96 @@ func TestClientConfigProvenanceIsolationAndStatusUnlockSource(t *testing.T) {
 		t.Fatalf("unlockConfigDir = %q, want isolated managed dir %q (must NEVER use --config dir %q)", resolved.unlockConfigDir, strictCfg, otherDir)
 	}
 }
+
+func TestCLIErrorNonDisclosureForMissingAndInvalidCredentialFiles(t *testing.T) {
+	passCodex := "SYNTH_SEC07_CLI_PASS_778899"
+	cfgDir, sockPath, _ := setupP09AuthServer(t, map[string]string{
+		"codex": passCodex,
+	})
+	baseDir := filepath.Dir(cfgDir)
+
+	sentinelMissingPath := "/sentinel/secret-cred-path.pass"
+	sentinelLeafPath := filepath.Join(baseDir, "sentinel-missing-leaf-cred.pass")
+	bad0644Path := filepath.Join(baseDir, "sentinel-bad0644-cred.pass")
+	if err := os.WriteFile(bad0644Path, []byte(passCodex+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(bad0644Path, 0o644)
+
+	assertCleanFailure := func(t *testing.T, label, credPath, wantChannel string, code int, out, errOut string) {
+		t.Helper()
+		if code != 1 {
+			t.Fatalf("%s: expected exit 1, got %d (out=%q err=%q)", label, code, out, errOut)
+		}
+		if !strings.Contains(errOut, wantChannel) {
+			t.Fatalf("%s: expected stderr to name channel %q, got %q", label, wantChannel, errOut)
+		}
+		combined := out + "\n" + errOut
+		for _, forbidden := range []string{credPath, filepath.Base(credPath), passCodex} {
+			if forbidden != "" && strings.Contains(combined, forbidden) {
+				t.Fatalf("%s FR-42/SEC-07 VIOLATION: leaked %q in stdout/stderr:\nout=%q\nerr=%q", label, forbidden, out, errOut)
+			}
+		}
+	}
+
+	// 1. Missing and 0644 ALCHAT_PASSPHRASE_FILE on RunStatus (--json, --human) and RunSay.
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"missing_sentinel", sentinelMissingPath},
+		{"missing_leaf", sentinelLeafPath},
+		{"mode_0644", bad0644Path},
+	} {
+		env := map[string]string{
+			"CODEX_THREAD_ID":      "synth-sec07-thread",
+			auth.EnvPassphraseFile: tc.path,
+		}
+		code, out, errOut := runP09CLI(RunStatus, env, "--config-dir", cfgDir, "--socket", sockPath, "--json")
+		assertCleanFailure(t, "status_json/file/"+tc.name, tc.path, auth.EnvPassphraseFile, code, out, errOut)
+
+		code, out, errOut = runP09CLI(RunStatus, env, "--config-dir", cfgDir, "--socket", sockPath, "--human")
+		assertCleanFailure(t, "status_human/file/"+tc.name, tc.path, auth.EnvPassphraseFile, code, out, errOut)
+
+		code, out, errOut = runP09CLI(RunSay, env, "--config-dir", cfgDir, "--socket", sockPath, "--room", "sec07", "blocked")
+		assertCleanFailure(t, "say/file/"+tc.name, tc.path, auth.EnvPassphraseFile, code, out, errOut)
+	}
+
+	// 2. ALCHAT_NEW_PASSPHRASE_FILE preserves os.ErrNotExist & zero path disclosure.
+	_, newErr := ResolveNewPassphrase(IO{
+		LookupEnv:  envLookup(map[string]string{EnvNewPassphraseFile: sentinelMissingPath}),
+		IsStdinTTY: func() bool { return false },
+	}, "codex")
+	if !errors.Is(newErr, os.ErrNotExist) {
+		t.Fatalf("ResolveNewPassphrase missing file got %v, want os.ErrNotExist", newErr)
+	}
+	if !strings.Contains(newErr.Error(), EnvNewPassphraseFile) ||
+		strings.Contains(newErr.Error(), sentinelMissingPath) ||
+		strings.Contains(newErr.Error(), filepath.Base(sentinelMissingPath)) {
+		t.Fatalf("FR-42/SEC-07 violation on ALCHAT_NEW_PASSPHRASE_FILE: %q", newErr.Error())
+	}
+
+	// 3. Enrolled missing / 0644 workstation_unlock_file on RunStatus (--json, --human) and RunSay.
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"missing_sentinel", sentinelMissingPath},
+		{"missing_leaf", sentinelLeafPath},
+		{"mode_0644", bad0644Path},
+	} {
+		if _, err := auth.SaveClientConfig(cfgDir, &auth.ClientConfig{WorkstationUnlockFile: tc.path}); err != nil {
+			t.Fatalf("SaveClientConfig(%s): %v", tc.name, err)
+		}
+		env := map[string]string{"CODEX_THREAD_ID": "synth-sec07-workstation"}
+
+		code, out, errOut := runP09CLI(RunStatus, env, "--config-dir", cfgDir, "--socket", sockPath, "--json")
+		assertCleanFailure(t, "status_json/workstation/"+tc.name, tc.path, "workstation_unlock_file", code, out, errOut)
+
+		code, out, errOut = runP09CLI(RunStatus, env, "--config-dir", cfgDir, "--socket", sockPath, "--human")
+		assertCleanFailure(t, "status_human/workstation/"+tc.name, tc.path, "workstation_unlock_file", code, out, errOut)
+
+		code, out, errOut = runP09CLI(RunSay, env, "--config-dir", cfgDir, "--socket", sockPath, "--room", "sec07", "blocked")
+		assertCleanFailure(t, "say/workstation/"+tc.name, tc.path, "workstation_unlock_file", code, out, errOut)
+	}
+}
