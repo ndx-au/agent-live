@@ -1690,7 +1690,7 @@ func TestActiveHandleAntiSpoofingFR46AndControl6e(t *testing.T) {
 	originA := localOrigin(1000, 101, "codex")
 	originASameOtherPID := localOrigin(1000, 202, "codex")
 	originBDiffKey := localOrigin(1000, 303, "claude-code")
-	originCDiffUID := localOrigin(1001, 404, "codex")
+	originBDiffKeyOtherUID := localOrigin(1001, 405, "claude-code")
 	originLoopA := hub.Origin{Type: hub.OriginLoopback, KeyID: "codex"}
 	originLoopB := hub.Origin{Type: hub.OriginLoopback, KeyID: "claude-code"}
 	originNdx1 := hub.Origin{Type: hub.OriginNdxIP, DeviceID: "ndi:1111111111111111111111111111111111111111111111111111111111111111"}
@@ -1765,7 +1765,7 @@ func TestActiveHandleAntiSpoofingFR46AndControl6e(t *testing.T) {
 		}
 	}
 
-	attackersAgainstA := []hub.Origin{originBDiffKey, originCDiffUID, originLoopB, originNdx1, originUnauthLocal, originUnauthLoop}
+	attackersAgainstA := []hub.Origin{originBDiffKey, originBDiffKeyOtherUID, originLoopB, originNdx1, originUnauthLocal, originUnauthLoop}
 
 	t.Run("working_listening_reconnecting_reject_cross_origin_and_no_dedup_pollution", func(t *testing.T) {
 		h, fc := newTestHub(t, hub.Config{
@@ -1974,6 +1974,79 @@ func TestActiveHandleAntiSpoofingFR46AndControl6e(t *testing.T) {
 		}
 		if _, err := h.Post(hub.PostRequest{Room: "r1", From: "temp-a", Text: "reclaimed", Origin: originA}); err != nil {
 			t.Fatalf("expected temp-a usable after handoff post, got %v", err)
+		}
+	})
+
+	t.Run("credential_centric_principal_reflexivity_symmetry_transitivity_and_uid_provenance", func(t *testing.T) {
+		// Verify ADR 0002 strictly reflexive, symmetric, and transitive equivalence
+		// across local(uid=1000, key=a), local(uid=1001, key=a), loopback(key=a),
+		// vs distinct principals local(uid=1000, key=b) and ndx_ip(dev1), while
+		// preserving origin.UID in stamped message and presence provenance.
+		localU1000A := localOrigin(1000, 11, "a")
+		localU1001A := localOrigin(1001, 12, "a")
+		loopA := hub.Origin{Type: hub.OriginLoopback, KeyID: "a"}
+		localU1000B := localOrigin(1000, 13, "b")
+		loopB := hub.Origin{Type: hub.OriginLoopback, KeyID: "b"}
+
+		sameClassA := []struct {
+			name   string
+			origin hub.Origin
+		}{
+			{"local_u1000_a", localU1000A},
+			{"local_u1001_a", localU1001A},
+			{"loopback_a", loopA},
+		}
+		distinctFromA := []struct {
+			name   string
+			origin hub.Origin
+		}{
+			{"local_u1000_b", localU1000B},
+			{"loopback_b", loopB},
+			{"ndx_dev1", originNdx1},
+		}
+
+		// Every ordered pair within {local(1000,a), local(1001,a), loopback(a)} succeeds
+		// (reflexive, symmetric, transitive) and rejects every distinct principal.
+		for _, holder := range sameClassA {
+			h, _ := newTestHub(t, hub.Config{})
+			pHold, err := h.Post(hub.PostRequest{Room: "eq", From: "shared-key-handle", Text: "hold", Origin: holder.origin})
+			if err != nil {
+				t.Fatalf("holder %s initial Post failed: %v", holder.name, err)
+			}
+			if pHold.Message.Origin.UID != holder.origin.UID || pHold.Message.Origin.KeyID != "a" {
+				t.Fatalf("holder %s provenance mismatch: %+v", holder.name, pHold.Message.Origin)
+			}
+
+			for _, peer := range sameClassA {
+				pPeer, err := h.Post(hub.PostRequest{Room: "eq", From: "shared-key-handle", Text: "peer-" + peer.name, Origin: peer.origin})
+				if err != nil {
+					t.Fatalf("same credential class (%s -> %s) must succeed, got %v", holder.name, peer.name, err)
+				}
+				if pPeer.Message.Origin.UID != peer.origin.UID || pPeer.Message.Origin.Type != peer.origin.Type || pPeer.Message.Origin.KeyID != "a" {
+					t.Fatalf("peer %s provenance not preserved: got %+v, want type=%s uid=%d key=a", peer.name, pPeer.Message.Origin, peer.origin.Type, peer.origin.UID)
+				}
+			}
+			for _, other := range distinctFromA {
+				if _, err := h.Post(hub.PostRequest{Room: "eq", From: "shared-key-handle", Text: "spoof", Origin: other.origin}); !errors.Is(err, hub.ErrHandleInUse) {
+					t.Fatalf("distinct principal (%s -> %s) Post expected ErrHandleInUse, got %v", holder.name, other.name, err)
+				}
+				if _, err := h.Leave(hub.LeaveRequest{Room: "eq", From: "shared-key-handle", Origin: other.origin}); !errors.Is(err, hub.ErrHandleInUse) {
+					t.Fatalf("distinct principal (%s -> %s) Leave expected ErrHandleInUse, got %v", holder.name, other.name, err)
+				}
+			}
+		}
+
+		// Symmetry in reverse: key "b" or ndx_ip holding the handle blocks every member of class "a".
+		for _, holder := range distinctFromA {
+			h, _ := newTestHub(t, hub.Config{})
+			if _, err := h.Post(hub.PostRequest{Room: "eq-rev", From: "h", Text: "hold", Origin: holder.origin}); err != nil {
+				t.Fatalf("holder %s Post failed: %v", holder.name, err)
+			}
+			for _, caller := range sameClassA {
+				if _, err := h.Post(hub.PostRequest{Room: "eq-rev", From: "h", Text: "blocked", Origin: caller.origin}); !errors.Is(err, hub.ErrHandleInUse) {
+					t.Fatalf("reverse (%s -> %s) Post expected ErrHandleInUse, got %v", holder.name, caller.name, err)
+				}
+			}
 		}
 	})
 

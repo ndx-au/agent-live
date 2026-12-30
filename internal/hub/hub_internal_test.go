@@ -469,3 +469,69 @@ func TestWaitTimerExpiryConcurrentOverflowRotationReturnsReset(t *testing.T) {
 		t.Fatal("Wait did not return")
 	}
 }
+
+// TestAuthenticatedHandleOwnerEquivalenceRelation verifies that
+// authenticatedPrincipalKey and sameAuthenticatedHandleOwner form a strict
+// equivalence relation (reflexive, symmetric, and transitive) across all
+// authenticated origins while preserving unauthenticated best-effort behavior.
+func TestAuthenticatedHandleOwnerEquivalenceRelation(t *testing.T) {
+	p1, p2 := uint32(101), uint32(202)
+	authOrigins := []struct {
+		name    string
+		origin  Origin
+		wantKey string
+	}{
+		{"local_u1000_a", Origin{Type: OriginLocal, UID: 1000, PID: &p1, KeyID: "a"}, "key:a"},
+		{"local_u1001_a", Origin{Type: OriginLocal, UID: 1001, PID: &p2, KeyID: "a"}, "key:a"},
+		{"loopback_a", Origin{Type: OriginLoopback, KeyID: "a"}, "key:a"},
+		{"local_u1000_b", Origin{Type: OriginLocal, UID: 1000, PID: &p1, KeyID: "b"}, "key:b"},
+		{"loopback_b", Origin{Type: OriginLoopback, KeyID: "b"}, "key:b"},
+		{"ndx_dev1", Origin{Type: OriginNdxIP, DeviceID: "ndi:1111111111111111111111111111111111111111111111111111111111111111"}, "ndx_ip:ndi:1111111111111111111111111111111111111111111111111111111111111111"},
+		{"ndx_dev2", Origin{Type: OriginNdxIP, DeviceID: "ndi:2222222222222222222222222222222222222222222222222222222222222222"}, "ndx_ip:ndi:2222222222222222222222222222222222222222222222222222222222222222"},
+	}
+	unauthOrigins := []Origin{
+		{Type: OriginLocal, UID: 1000, PID: &p1},
+		{Type: OriginLoopback},
+	}
+
+	// Verify canonical keys and reflexivity.
+	for _, x := range authOrigins {
+		k, ok := x.origin.authenticatedPrincipalKey()
+		if !ok || k != x.wantKey {
+			t.Fatalf("%s authenticatedPrincipalKey() = (%q, %v), want (%q, true)", x.name, k, ok, x.wantKey)
+		}
+		if !sameAuthenticatedHandleOwner(x.origin, x.origin) {
+			t.Fatalf("reflexivity violated for %s", x.name)
+		}
+		for _, u := range unauthOrigins {
+			if sameAuthenticatedHandleOwner(x.origin, u) {
+				t.Fatalf("unauthenticated caller %+v must not match authenticated holder %s", u, x.name)
+			}
+			if !sameAuthenticatedHandleOwner(u, x.origin) {
+				t.Fatalf("unauthenticated holder %+v must preserve best-effort semantics for %s", u, x.name)
+			}
+		}
+	}
+
+	// Exhaustive symmetry & transitivity across all pairs and triples of authenticated origins.
+	for _, x := range authOrigins {
+		for _, y := range authOrigins {
+			xy := sameAuthenticatedHandleOwner(x.origin, y.origin)
+			yx := sameAuthenticatedHandleOwner(y.origin, x.origin)
+			if xy != yx {
+				t.Fatalf("symmetry violated for (%s, %s): xy=%v yx=%v", x.name, y.name, xy, yx)
+			}
+			wantXY := x.wantKey == y.wantKey
+			if xy != wantXY {
+				t.Fatalf("sameAuthenticatedHandleOwner(%s, %s) = %v, want %v", x.name, y.name, xy, wantXY)
+			}
+			for _, z := range authOrigins {
+				yz := sameAuthenticatedHandleOwner(y.origin, z.origin)
+				xz := sameAuthenticatedHandleOwner(x.origin, z.origin)
+				if xy && yz && !xz {
+					t.Fatalf("transitivity violated for (%s, %s, %s): xy=%v yz=%v xz=%v", x.name, y.name, z.name, xy, yz, xz)
+				}
+			}
+		}
+	}
+}

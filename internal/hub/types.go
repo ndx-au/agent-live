@@ -149,59 +149,56 @@ func (o Origin) presencePrincipal() string {
 	}
 }
 
+// authenticatedPrincipalKey returns the canonical credential-centric
+// equivalence-class key for active-handle anti-spoofing reservation (FR-46,
+// ADR 0002):
+//   - Authenticated local UDS and authenticated loopback TCP (KeyID != ""):
+//     ("key:" + KeyID, true) — preserving UID in message/presence provenance and
+//     SO_PEERCRED transport admission while guaranteeing reflexivity, symmetry,
+//     and transitivity across UDS and loopback transports.
+//   - Verified ndx_ip (OriginNdxIP with DeviceID != ""):
+//     ("ndx_ip:" + DeviceID, true).
+//   - Unauthenticated (--insecure-no-auth, empty KeyID / DeviceID): ("", false).
+func (o Origin) authenticatedPrincipalKey() (string, bool) {
+	switch o.Type {
+	case OriginLocal, OriginLoopback:
+		if o.KeyID == "" {
+			return "", false
+		}
+		return "key:" + o.KeyID, true
+	case OriginNdxIP:
+		if o.DeviceID == "" {
+			return "", false
+		}
+		return "ndx_ip:" + o.DeviceID, true
+	default:
+		return "", false
+	}
+}
+
 // isAuthenticated reports whether o carries a verified cryptographic or remote
 // overlay identity (local with key_id, loopback with key_id, or ndx_ip with
 // device_id). Unauthenticated --insecure-no-auth origins return false.
 func (o Origin) isAuthenticated() bool {
-	switch o.Type {
-	case OriginLocal, OriginLoopback:
-		return o.KeyID != ""
-	case OriginNdxIP:
-		return o.DeviceID != ""
-	default:
-		return false
-	}
+	_, ok := o.authenticatedPrincipalKey()
+	return ok
 }
 
 // sameAuthenticatedHandleOwner reports whether caller represents the same
-// authenticated origin principal as holder for active-handle anti-spoofing
-// reservation (FR-46).
-//   - Local (uid, key_id) vs Local (uid, key_id): equal iff UID and KeyID match.
-//   - Loopback (key_id) vs Loopback (key_id): equal iff KeyID matches.
-//   - Local (uid, key_id) vs Loopback (key_id): equal iff both local transports
-//     are authenticated by the exact same Ed25519 KeyID.
-//   - NdxIP (device_id) vs NdxIP (device_id): equal iff DeviceID matches.
-//   - Cross-domain (local/loopback vs ndx_ip) or an unauthenticated caller
-//     against an authenticated holder: never equal.
+// authenticated principal as holder for active-handle anti-spoofing reservation
+// (FR-46, ADR 0002).
+//   - If holder is unauthenticated (--insecure-no-auth), returns true to
+//     preserve existing best-effort local semantics.
+//   - If holder is authenticated, returns true iff caller resolves to the exact
+//     same canonical authenticatedPrincipalKey (reflexive, symmetric, and
+//     transitive by construction).
 func sameAuthenticatedHandleOwner(holder, caller Origin) bool {
-	if !holder.isAuthenticated() {
+	holderKey, holderAuth := holder.authenticatedPrincipalKey()
+	if !holderAuth {
 		return true
 	}
-	if !caller.isAuthenticated() {
-		return false
-	}
-	switch holder.Type {
-	case OriginLocal:
-		switch caller.Type {
-		case OriginLocal:
-			return holder.UID == caller.UID && holder.KeyID == caller.KeyID
-		case OriginLoopback:
-			return holder.KeyID == caller.KeyID
-		default:
-			return false
-		}
-	case OriginLoopback:
-		switch caller.Type {
-		case OriginLoopback, OriginLocal:
-			return holder.KeyID == caller.KeyID
-		default:
-			return false
-		}
-	case OriginNdxIP:
-		return caller.Type == OriginNdxIP && holder.DeviceID == caller.DeviceID
-	default:
-		return false
-	}
+	callerKey, callerAuth := caller.authenticatedPrincipalKey()
+	return callerAuth && holderKey == callerKey
 }
 
 // Message is the fixed lean v1 chat envelope (FR-07). Freeform meta maps are
