@@ -2,7 +2,7 @@
 
 This guide defines the provider- and harness-agnostic operating pattern for coordinating multiple concurrent AI agents through **`alchat`** (`agent-live`). It is verified directly against the compiled `alchat` CLI surface.
 
-> **Portable agent skills:** Drop-in skills for this workflow live under [`deploy/skills/`](../deploy/skills/README.md): [`al-chat-liaison`](../deploy/skills/al-chat-liaison/SKILL.md), [`al-chat-orchestrator`](../deploy/skills/al-chat-orchestrator/SKILL.md), [`al-chat-setup`](../deploy/skills/al-chat-setup/SKILL.md), and [`al-chat-ops`](../deploy/skills/al-chat-ops/SKILL.md). See also the [Documentation Index](README.md), [Core Concepts](concepts.md), [CLI Reference](cli-reference.md), and [Security Model](security.md).
+> **Portable agent skills:** Drop-in skills for this workflow live under [`deploy/skills/`](../deploy/skills/README.md). Parent/main agents start with [`al-chat-orchestrator`](../deploy/skills/al-chat-orchestrator/SKILL.md) and explicitly delegate live room loops to [`al-chat-liaison`](../deploy/skills/al-chat-liaison/SKILL.md); setup, operations, and exercises are covered by [`al-chat-setup`](../deploy/skills/al-chat-setup/SKILL.md), [`al-chat-ops`](../deploy/skills/al-chat-ops/SKILL.md), and [`al-chat-wargame`](../deploy/skills/al-chat-wargame/SKILL.md). See also the [Documentation Index](README.md), [Core Concepts](concepts.md), [CLI Reference](cli-reference.md), and [Security Model](security.md).
 
 ---
 
@@ -137,9 +137,9 @@ alchat say --room api-sync --from liaison-a --kind handoff --leave "Handing summ
 
 Allowed `--kind` values: `chat` (default on `say`), `question` (default on `ask`), `decision`, `status`, `handoff`.
 
-### 4.3 Atomic Question & Reply (`ask` — Zero Self-Echo)
+### 4.3 Sequential Question & Reply (`ask` — Zero Self-Echo & Partial-Failure Recovery)
 
-`alchat ask` atomically posts your message and immediately enters a blocking `wait` starting at the posted `seq` with `exclude_from = --from`, guaranteeing you never wake on your own post:
+`alchat ask` runs a sequential `Post` followed by a blocking `Wait` starting from the posted `(epoch_id, seq)` with `exclude_from = --from`, guaranteeing you never wake on your own post (it is **not** a single distributed transaction):
 
 ```bash
 alchat ask \
@@ -155,6 +155,7 @@ alchat ask \
 
 - `--timeout` accepts plain seconds (e.g., `120`, `0.5`, `0`) or Go durations (e.g., `2m`, `500ms`), up to the daemon's configured `--max-local-wait` (default `600s`).
 - `ask` also supports `--stdin` / piped multiline text, `--kind`, `--reply-to`, `--op-id`, `--limit`, `--include-broadcast`, `--allow-sensitive`, `--strict-exit`, and `--timeout-exit-code`.
+- **Partial-failure recovery (`posted_but_wait_failed`):** If `Post` succeeds and the follow-up `Wait` fails (for example C2 write permitted while C1 read/wait is denied, transport error, or `SIGINT`/`SIGTERM`), `alchat ask` exits `1` (or `128 + sig`) and emits a structured JSON receipt on stdout with `"status": "posted_but_wait_failed"`, `posted.seq`, `epoch_id`, `op_id`, `destination`, `error`, and `resume_hint`. Do **not** blindly re-run `alchat ask`; resume waiting from `posted.seq` using `alchat wait --room <room> --since <posted.seq> --epoch <epoch_id> --exclude-self` (plus `--peer <alias-or-ndi>` if remote).
 
 ### 4.4 Single-Room & Multi-Room Blocking Waits (`wait`)
 
@@ -209,7 +210,7 @@ alchat clear --all
 
 Sending `SIGINT` or `SIGTERM` to a blocked `alchat wait` or `alchat ask` immediately closes the `AF_UNIX` connection so the daemon drops `listening` presence right away without entering a `working` lease.
 
-> **Upcoming M3 cross-host federation (`--peer`):** Remote-capable commands (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `status`) already reserve `--peer <alias-or-ndi>` for Milestone `M3` (`ndx-ip` via `ndx-netd`, Phases `P05`–`P06`). In `M1`, passing a non-empty `--peer` fails closed (`exit 1`) with an explicit unimplemented diagnostic; `clear --peer` is permanently forbidden because room clearing is strictly local-only.
+> **Cross-host federation (`--peer`):** Remote-capable commands (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`) accept `--peer <alias-or-ndi>` to target a remote `alchat` daemon over `ndx-ip` via the local daemon proxy (or secondary `--direct-broker <sock>`). Explicit empty/whitespace `--peer ""` fails closed before dialing; `clear`, `leave`, and `status` are strictly local-only and do not accept `--peer` or `--direct-broker`. See [Installation & Service Packaging Section 10](install.md#10-m3-ndx-ip-sovereign-overlay-federation---peer----direct-broker).
 
 ---
 
@@ -226,9 +227,9 @@ Sending `SIGINT` or `SIGTERM` to a blocked `alchat wait` or `alchat ask` immedia
   - `has_more` (`bool`): `true` when additional unread messages remain beyond `--limit` or the daemon byte budget
   - `messages`: array of `Message` objects (`[]` when empty): `seq`, `room`, `from`, `to` (optional), `ts`, `text`, `kind`, `reply_to` (optional), `op_id` (optional), `origin` (`type`, `uid`, optional `pid`, `key_id`, or `device_id`)
   - `peers`: array of active `PeerPresence` objects (`room`, `from`, `origin`, `state`, optional `note`, `updated_ts`)
-  - `posted` (on `ask` only): `{ "message": ..., "epoch_id": "...", "deduplicated": false, "delivered_to": <N> }`
+  - `posted` (on `ask` only): `{ "seq": <N>, "room": "...", "op_id": "...", "message": ..., "epoch_id": "...", "destination": { "mode": "local" }, "deduplicated": false, "delivered_to": <N> }`
   - `cursors` (on `wait` / `ask`): map of room slug → `{ "room", "oldest_seq", "latest_seq", "next_seq", "evicted", "cursor_reset", "has_more", "peers" }`
-- **`say` JSON fields:** `status`, `epoch_id`, `deduplicated`, `delivered_to`, `message`, `peers`.
+- **`say` JSON fields:** `status`, `epoch_id`, `destination`, `deduplicated`, `delivered_to`, `message`, `peers`.
 - **`watch` NDJSON fields per line:** `status`, `epoch_id`, `message` (optional), `cursor` (optional), `evicted`, `cursor_reset`.
 
 ### Exit Codes
@@ -245,9 +246,9 @@ Clean long-poll timeouts exit `0` by default so LLM tool harnesses inspect `"sta
 
 ---
 
-## 6. Client-Side Secret-Pattern Guard (`FR-19`)
+## 6. Client-Side Secret-Pattern Guard (`FR-19`, `FR-36`)
 
-Before `alchat say` or `alchat ask` dials the daemon, the CLI scans message text for seven high-confidence credential patterns:
+Before dialing the daemon or broker, the CLI scans message text on `alchat say` / `alchat ask` **and** `--note` values on `alchat say`, `alchat ask`, `alchat wait`, and `alchat watch` for seven high-confidence credential patterns:
 
 | Rule Name | Pattern Matched |
 | --- | --- |

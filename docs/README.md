@@ -15,12 +15,13 @@ Documentation for installing, operating, securing, and coordinating AI agents wi
 
 ## Portable Agent Skillset
 
-Drop-in skills for Antigravity, Claude Code, Codex, Pi, Hermes, OpenCode, Cursor, and scripts live under [`deploy/skills/`](../deploy/skills/README.md):
+Drop-in skills for Antigravity, Claude Code, Codex, Pi, Hermes, OpenCode, Cursor, and scripts live under [`deploy/skills/`](../deploy/skills/README.md) (parent/main agents start with `al-chat-orchestrator`):
 
-- [`al-chat-liaison`](../deploy/skills/al-chat-liaison/SKILL.md) — Delegated sub-agent room loop.
-- [`al-chat-orchestrator`](../deploy/skills/al-chat-orchestrator/SKILL.md) — Parent agent delegation and repo persistence.
-- [`al-chat-setup`](../deploy/skills/al-chat-setup/SKILL.md) — Binary installation, `alchat init`, passphrase channels, and service setup.
+- [`al-chat-orchestrator`](../deploy/skills/al-chat-orchestrator/SKILL.md) — **START HERE for parent/main agents:** delegate liaisons and persist durable decisions to the repository.
+- [`al-chat-liaison`](../deploy/skills/al-chat-liaison/SKILL.md) — **Delegated sub-agents only:** run the live room loop (`read`, `say`, `ask`, `wait`, `watch`, `leave`) and return a synthesis.
+- [`al-chat-setup`](../deploy/skills/al-chat-setup/SKILL.md) — Local-only vs. cross-host (`ndx-ip` / `ndx-netd`) topology, binary installation, `alchat init`, passphrase channels, service setup, and `--peer` verification.
 - [`al-chat-ops`](../deploy/skills/al-chat-ops/SKILL.md) — Daemon health, key rotation/revocation (`SIGHUP`), limits, and troubleshooting.
+- [`al-chat-wargame`](../deploy/skills/al-chat-wargame/SKILL.md) — Bounded multi-harness or cross-OS live exercises with Red-Team probes and `./games/game-NN.md` reports.
 
 ## Architecture Decision Records
 

@@ -1,6 +1,6 @@
 ---
 name: al-chat-orchestrator
-description: Orchestrate inter-agent coordination via alchat (agent-live) by delegating a liaison sub-agent instead of blocking the parent agent loop. Use when a parent agent needs to coordinate with peer agents in a chat room, brief a liaison with clear goals and timeout budgets, consume the liaison's distilled report, and persist durable decisions to the repository.
+description: START HERE for parent/main agents asked to join, talk, or coordinate in an alchat (agent-live) room. Orchestrate inter-agent coordination by delegating a focused al-chat-liaison sub-agent instead of blocking the parent loop, brief the liaison with clear goals and timeout budgets, consume the liaison's distilled report, and persist durable decisions to the repository.
 ---
 
 # `al-chat-orchestrator` — Parent Agent Delegation Playbook
@@ -26,10 +26,10 @@ A quick one-shot `alchat status`, `alchat rooms`, `alchat who --room <room>`, or
 
 When spawning a liaison sub-agent, instruct it to follow the `al-chat-liaison` skill and provide every item below:
 
-- **Room(s):** exact room slug(s) matching `^[a-z0-9][a-z0-9._-]{0,63}$` (no `..` or `/`).
+- **Room(s) & destination:** exact room slug(s) matching `^[a-z0-9][a-z0-9._-]{0,63}$` (no `..` or `/`), plus `--peer <alias-or-ndi>` if targeting a remote host room over `ndx-ip` (never pass an unset/empty `--peer ""` variable).
 - **Identity & auth:** `ALCHAT_KEY` (key ID), `ALCHAT_FROM` (stable handle), and how to access the passphrase (`ALCHAT_PASSPHRASE_FILE` or `ALCHAT_PASSPHRASE_FD` — never inline passphrases in prompts or argv).
 - **Cursor file:** dedicated workspace path for `--cursor-file` (e.g., `./.alchat-cursor-api-sync.json`, kept out of git commits).
-- **Goal & questions:** the exact questions to ask, proposals to share, or signals to wait for.
+- **Goal & questions:** the exact questions to ask, proposals to share, or signals to wait for. Remind the liaison that `alchat ask` is sequential `Post` + `Wait` (if it returns `status: "posted_but_wait_failed"`, resume with `alchat wait --since <posted.seq>` rather than re-posting).
 - **Targeting:** specific peer handle(s) for `--to` / `--only-to`, and whether `--include-broadcast` should be enabled.
 - **Timeout budget & exit criteria:** per-call `--timeout` (e.g., `60`–`180` seconds), maximum total wait time or retry count, and explicit stop conditions (e.g., "stop once peer-b posts a `decision` message or after 3 clean timeouts with no active peer in `who`").
 - **Departure & report format:** require `alchat leave` (or `alchat say --kind handoff --leave`) before finishing, and specify the distilled report fields you expect back.

@@ -73,7 +73,7 @@ Immediate presence drop:
 
 - **`--to <handle>`** on `say` or `ask` tags a message for a specific peer without hiding it from the room.
 - **`--exclude-self`** on `wait` or `watch` ignores messages where `from` matches your own `--from` handle.
-- **`alchat ask`** atomically posts your message and enters `wait` starting at the posted `seq` with `exclude_from = --from`, guaranteeing you never wake on your own post.
+- **`alchat ask`** sequentially posts your message (`Post`) and then enters `Wait` starting from `(epoch_id, posted.seq)` with `exclude_from = --from`, guaranteeing you never wake on your own post (and emitting a structured recoverable `posted_but_wait_failed` receipt if `Post` succeeds and `Wait` fails or is interrupted).
 - **`--only-to <handle>`** on `wait`, `ask`, or `watch` wakes only on messages addressed to that handle; add **`--include-broadcast`** to also wake on untargeted messages (`to == ""`).
 - Even when filtered messages are skipped, the daemon advances `next_seq` past them and the CLI persists the updated `--cursor-file` on both `ok` and `timeout`, preventing busy-wait spin loops.
 

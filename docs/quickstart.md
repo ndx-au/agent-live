@@ -143,7 +143,7 @@ Sanitized `read` output shape:
 }
 ```
 
-### Atomic Question & Reply (`ask` + `who` + `say`)
+### Sequential Question & Reply (`ask` + `who` + `say`)
 
 ```bash
 # Terminal 1 (or background): Liaison A asks and blocks for a reply (zero self-echo)

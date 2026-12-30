@@ -80,7 +80,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  alchat key <subcmd> [flags]  Manage encrypted Ed25519 harness keypairs")
 	fmt.Fprintln(w, "  alchat say [flags] [text]    Post a signed message (inline or stdin)")
 	fmt.Fprintln(w, "  alchat wait [flags]          Block for unread messages across one or more rooms")
-	fmt.Fprintln(w, "  alchat ask [flags] [text]    Atomically post and wait for replies (zero self-echo)")
+	fmt.Fprintln(w, "  alchat ask [flags] [text]    Post then wait sequentially for replies (zero self-echo)")
 	fmt.Fprintln(w, "  alchat watch [flags]         Stream matching messages continuously as NDJSON")
 	fmt.Fprintln(w, "  alchat read [flags]          Non-blocking read (--since) or tail (--tail)")
 	fmt.Fprintln(w, "  alchat rooms [flags]         List active rooms and sequence ranges")

@@ -51,6 +51,7 @@ type mockNDXNetd struct {
 	waitCount  atomic.Int64
 	staleMode  atomic.Bool
 	c1OnlyMode atomic.Bool
+	c2OnlyMode atomic.Bool
 }
 
 func startMockNDXNetd(t *testing.T, sockPath, targetPNX1Sock string) *mockNDXNetd {
@@ -201,6 +202,10 @@ func (m *mockNDXNetd) handleCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if m.c1OnlyMode.Load() && op.Consequence == brokerclient.ConsequenceWrite {
+		writeBrokerCode(w, http.StatusForbidden, brokerclient.CodeDenied)
+		return
+	}
+	if m.c2OnlyMode.Load() && op.Consequence == brokerclient.ConsequenceRead {
 		writeBrokerCode(w, http.StatusForbidden, brokerclient.CodeDenied)
 		return
 	}

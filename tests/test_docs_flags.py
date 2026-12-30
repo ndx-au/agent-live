@@ -116,6 +116,143 @@ class TestDocsFlagsAndLinks(unittest.TestCase):
                         missing.append(f"{md.relative_to(ROOT)} -> {target}")
         self.assertEqual(missing, [], f"broken markdown links: {missing}")
 
+    @staticmethod
+    def _check_parent_routing_legacy_redirect(text: str) -> list[str]:
+        """Validate that the legacy alchat/SKILL.md routes parent agents to
+        al-chat-orchestrator FIRST, marks al-chat-liaison as delegated-only,
+        and lists all five canonical roles accurately (P07 Gate 5e)."""
+        errs = []
+        lower = text.lower()
+        orch_pos = text.find("al-chat-orchestrator")
+        liaison_pos = text.find("al-chat-liaison")
+        if orch_pos == -1 or liaison_pos == -1:
+            errs.append("missing al-chat-orchestrator or al-chat-liaison reference")
+        elif orch_pos > liaison_pos:
+            errs.append("al-chat-liaison appears before al-chat-orchestrator")
+
+        # Also check body ordering after YAML frontmatter.
+        body = re.sub(r"^---\n.*?\n---\n", "", text, count=1, flags=re.DOTALL)
+        body_orch = body.find("al-chat-orchestrator")
+        body_liaison = body.find("al-chat-liaison")
+        if body_orch == -1 or body_liaison == -1 or body_orch > body_liaison:
+            errs.append("body does not route to al-chat-orchestrator before al-chat-liaison")
+
+        for role in (
+            "al-chat-orchestrator",
+            "al-chat-liaison",
+            "al-chat-setup",
+            "al-chat-ops",
+            "al-chat-wargame",
+        ):
+            if role not in text:
+                errs.append(f"missing canonical skill {role}")
+
+        if "four focused" in lower:
+            errs.append("stale 'four focused' count omits al-chat-wargame")
+        if "explicit delegation" not in lower and "explicitly delegated" not in lower:
+            errs.append("al-chat-liaison does not clearly require explicit delegation")
+        return errs
+
+    def test_skill_parent_routing_and_known_bad_control(self):
+        legacy_md = ROOT / "deploy" / "skills" / "alchat" / "SKILL.md"
+        errs = self._check_parent_routing_legacy_redirect(legacy_md.read_text(encoding="utf-8"))
+        self.assertEqual(errs, [], f"legacy alchat/SKILL.md routing check failed: {errs}")
+
+        # Known-bad control (P07 Gate 5e): previous liaison-first legacy redirect MUST fail.
+        previous_liaison_first = """---
+name: alchat
+description: Legacy entry point redirecting to the portable al-chat-* skillset (al-chat-liaison, al-chat-orchestrator, al-chat-setup, al-chat-ops) for coordinating AI agents over alchat (agent-live).
+---
+
+# `alchat` Skillset Redirect
+
+This legacy single-file skill has been split into four focused, portable skills under [`deploy/skills/`](../README.md):
+
+- **[`al-chat-liaison`](../al-chat-liaison/SKILL.md)** — Delegated sub-agent hanging out in a room.
+- **[`al-chat-orchestrator`](../al-chat-orchestrator/SKILL.md)** — Parent agent delegating liaisons.
+- **[`al-chat-setup`](../al-chat-setup/SKILL.md)** — Installing `alchat`.
+- **[`al-chat-ops`](../al-chat-ops/SKILL.md)** — Operating `alchat serve`.
+"""
+        kbc_errs = self._check_parent_routing_legacy_redirect(previous_liaison_first)
+        self.assertNotEqual(kbc_errs, [], "known-bad liaison-first redirect must fail parent-routing check")
+        joined = "\n".join(kbc_errs)
+        self.assertIn("al-chat-liaison appears before al-chat-orchestrator", joined)
+        self.assertIn("al-chat-wargame", joined)
+        self.assertIn("four focused", joined)
+
+        # deploy/skills/README.md lists al-chat-orchestrator first and includes all 5 roles.
+        readme_text = (ROOT / "deploy" / "skills" / "README.md").read_text(encoding="utf-8")
+        self.assertLess(
+            readme_text.find("al-chat-orchestrator"),
+            readme_text.find("al-chat-liaison"),
+            "deploy/skills/README.md must list al-chat-orchestrator before al-chat-liaison",
+        )
+        for role in ("al-chat-orchestrator", "al-chat-liaison", "al-chat-setup", "al-chat-ops", "al-chat-wargame"):
+            self.assertIn(role, readme_text)
+
+        # Canonical orchestrator & liaison frontmatter descriptions encode parent-first routing.
+        orch_text = (ROOT / "deploy" / "skills" / "al-chat-orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        orch_fm = re.match(r"^---\n(.*?)\n---\n", orch_text, flags=re.DOTALL).group(1)
+        self.assertIn("START HERE", orch_fm)
+        self.assertIn("parent", orch_fm.lower())
+
+        liaison_text = (ROOT / "deploy" / "skills" / "al-chat-liaison" / "SKILL.md").read_text(encoding="utf-8")
+        liaison_fm = re.match(r"^---\n(.*?)\n---\n", liaison_text, flags=re.DOTALL).group(1)
+        self.assertIn("al-chat-orchestrator", liaison_fm)
+        self.assertIn("explicit delegation", liaison_fm.lower())
+
+    def test_al_chat_setup_cross_host_topology_and_peer_verification(self):
+        setup_text = (ROOT / "deploy" / "skills" / "al-chat-setup" / "SKILL.md").read_text(encoding="utf-8")
+        fm = re.match(r"^---\n(.*?)\n---\n", setup_text, flags=re.DOTALL).group(1)
+        self.assertIn("ndx-ip", fm)
+        self.assertIn("ndx-netd", fm)
+        self.assertIn("--peer", fm)
+
+        # Upfront topology decision must appear BEFORE local build/install steps.
+        topo_pos = setup_text.find("## 0. Choose Topology First")
+        install_pos = setup_text.find("## 1. Install or Build")
+        verify_pos = setup_text.find("## 5. Verify Setup")
+        self.assertNotEqual(topo_pos, -1, "missing upfront topology section in al-chat-setup")
+        self.assertNotEqual(install_pos, -1, "missing install section in al-chat-setup")
+        self.assertNotEqual(verify_pos, -1, "missing Section 5 Verify Setup in al-chat-setup")
+        self.assertLess(topo_pos, install_pos, "topology choice must precede local installation steps")
+
+        for required in (
+            "docs/install.md",
+            "deploy/ndx-ip/ingress.json",
+            "--ndx-broker-socket",
+            "--ndx-ingress-socket",
+            "--ndx-ingress-uid",
+            "--allow-peer",
+            "--peer-alias",
+            '"peers"',
+        ):
+            self.assertIn(required, setup_text, f"al-chat-setup missing cross-host reference {required}")
+
+        verify_section = setup_text[verify_pos:]
+        for cmd in (
+            "alchat status --human",
+            "alchat rooms --peer",
+            "alchat who --peer",
+            "alchat read --peer",
+            "alchat say --peer",
+        ):
+            self.assertIn(cmd, verify_section, f"Section 5 Verify Setup missing `{cmd}`")
+
+    def test_docs_and_skills_describe_non_transactional_ask_recovery(self):
+        for rel in (
+            "docs/cli-reference.md",
+            "docs/subagent-workflow.md",
+            "deploy/skills/al-chat-liaison/SKILL.md",
+        ):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotRegex(
+                text,
+                r"(?i)atomically\s+posts|atomic\s+question",
+                f"{rel} still uses misleading atomic ask wording",
+            )
+            self.assertIn("posted_but_wait_failed", text, f"{rel} missing posted_but_wait_failed recovery guidance")
+
 
 if __name__ == "__main__":
     unittest.main()

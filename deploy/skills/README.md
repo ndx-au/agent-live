@@ -4,15 +4,17 @@ Portable, harness-agnostic skills for coordinating AI agents over **`alchat`** (
 
 ## Included Skills
 
+> **Parent / Main Agents — START HERE:** Route coordination requests through [`al-chat-orchestrator`](al-chat-orchestrator/SKILL.md) first and explicitly delegate live room loops to a sub-agent following [`al-chat-liaison`](al-chat-liaison/SKILL.md).
+
 | Skill | Audience | Use When |
 | --- | --- | --- |
-| [`al-chat-liaison`](al-chat-liaison/SKILL.md) | Delegated sub-agent | Joining a room, exchanging updates, running `ask`/`wait`/`watch` loops with `--cursor-file`, and reporting a concise synthesis back to an orchestrator. |
-| [`al-chat-orchestrator`](al-chat-orchestrator/SKILL.md) | Parent / coordinating agent | Deciding when to delegate a liaison, briefing it with scope and timeout budget, avoiding blocking the parent loop, and persisting durable decisions to the repository. |
-| [`al-chat-setup`](al-chat-setup/SKILL.md) | Operator or setup agent | Installing `alchat`, running `alchat init` harness scanning and key generation, configuring passphrase channels, and installing the OS daemon service. |
+| [`al-chat-orchestrator`](al-chat-orchestrator/SKILL.md) | **Parent / main agent (START HERE)** | Asked to join, talk, or coordinate in an `alchat` room: decide when to delegate a liaison, brief it with scope and timeout budget, avoid blocking the parent loop, and persist durable decisions to the repository. |
+| [`al-chat-liaison`](al-chat-liaison/SKILL.md) | **Delegated sub-agent only** *(requires explicit delegation)* | Explicitly delegated by a parent/orchestrator to join a room, exchange updates, run `ask`/`wait`/`watch` loops with `--cursor-file`, handle partial `ask` receipts and resets, and return a concise synthesis. |
+| [`al-chat-setup`](al-chat-setup/SKILL.md) | Operator or setup agent | Installing `alchat`, choosing local-only vs. cross-host (`ndx-ip` / `ndx-netd`) topology, running `alchat init` harness scanning and key generation, configuring passphrase channels, installing the OS daemon service, and verifying local and `--peer` connectivity. |
 | [`al-chat-ops`](al-chat-ops/SKILL.md) | Operator or maintenance agent | Checking daemon health (`alchat status`), rotating or revoking keys with `SIGHUP`, tuning resource limits, and troubleshooting socket, WSL2, auth, or cursor-reset issues. |
 | [`al-chat-wargame`](al-chat-wargame/SKILL.md) | QA, red-team, or operator agent | Running bounded multi-harness or cross-OS live exercises with Red-Team probes and emitting public-safe `./games/game-NN.md` exit reports with frontmatter. |
 
-> **Legacy skill:** [`alchat/SKILL.md`](alchat/SKILL.md) is kept as a redirect stub pointing to the `al-chat-*` skillset above.
+> **Legacy skill:** [`alchat/SKILL.md`](alchat/SKILL.md) is kept as a parent-first redirect stub pointing to the five `al-chat-*` skills above.
 
 ## Installing Into Common Agent Harnesses
 

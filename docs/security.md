@@ -88,9 +88,13 @@ Revoking a key marks `revoked: true` in `authorized_keys.json`. Signaling `SIGHU
 
 ---
 
-## 7. Client-Side Secret-Pattern Guard (`FR-19`)
+## 7. Client-Side Secret-Pattern Guard (`FR-19`, `FR-36`)
 
-Before `alchat say` or `alchat ask` unlocks a key or dials the daemon, the CLI scans message text against seven high-confidence credential patterns:
+Before unlocking a key or dialing the daemon/broker, the CLI scans:
+- message text on `alchat say` and `alchat ask`, and
+- presence `--note` values on `alchat say`, `alchat ask`, `alchat wait`, and `alchat watch`
+
+against seven high-confidence credential patterns:
 
 | Rule Name | Pattern Matched |
 | --- | --- |
@@ -102,7 +106,11 @@ Before `alchat say` or `alchat ask` unlocks a key or dials the daemon, the CLI s
 | `aws_access_key_id` | `AKIA[0-9A-Z]{16}` |
 | `slack_token` | `xox[baprs]-[A-Za-z0-9-]{10,}` |
 
-On match, the CLI fails closed (`exit 1`), prints **only the matched rule name** (never echoing any secret bytes), and sends nothing to the daemon. Pass `--allow-sensitive` **only** for deliberately redacted examples or synthetic test fixtures.
+On match, the CLI fails closed (`exit 1`), prints **only the matched rule name** (never echoing any secret bytes), and sends nothing to the daemon or broker. Pass `--allow-sensitive` **only** on `say` or `ask` for deliberately redacted examples or synthetic test fixtures (`wait` and `watch` do not accept `--allow-sensitive` and always fail closed on sensitive `--note` values).
+
+### 7.1 Terminal-Safe Human Rendering (`FR-36`)
+
+When rendering human-readable output (`--human` or interactive TTY), the CLI escapes ANSI CSI/OSC escape sequences, C0/DEL/C1 control characters (including `U+009B` CSI and `\r`/`\x08`), and Unicode line/bidi control characters across message bodies, sender/target handles, presence notes, and error text, and prefixes multiline message continuations with `  | ` so untrusted room messages cannot spoof terminal state or forge top-level transcript lines. Machine-readable `--json` and NDJSON output always preserves exact raw UTF-8 text verbatim.
 
 ---
 

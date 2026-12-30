@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
 )
@@ -247,10 +249,11 @@ func (d *DestinationJSON) humanLabel() string {
 	if d == nil || d.Mode == "" || d.Mode == "local" {
 		return "local"
 	}
+	peer := sanitizeTerminalInline(d.Peer)
 	if d.Via != "" {
-		return fmt.Sprintf("peer:%s(%s)", d.Peer, d.Via)
+		return fmt.Sprintf("peer:%s(%s)", peer, sanitizeTerminalInline(d.Via))
 	}
-	return fmt.Sprintf("peer:%s", d.Peer)
+	return fmt.Sprintf("peer:%s", peer)
 }
 
 type sayOutputJSON struct {
@@ -278,11 +281,46 @@ type readOutputJSON struct {
 }
 
 type postedMetaJSON struct {
+	Seq          uint64           `json:"seq,omitempty"`
+	Room         string           `json:"room,omitempty"`
+	OpID         string           `json:"op_id,omitempty"`
 	Message      *MessageJSON     `json:"message"`
 	EpochID      string           `json:"epoch_id"`
 	Destination  *DestinationJSON `json:"destination,omitempty"`
 	Deduplicated bool             `json:"deduplicated"`
 	DeliveredTo  uint32           `json:"delivered_to"`
+}
+
+// askWaitFailedJSON is emitted when `alchat ask` succeeds on Post and fails
+// during the subsequent Wait (FR-37), preserving the posted receipt so callers
+// can resume waiting without re-posting duplicates.
+type askWaitFailedJSON struct {
+	Status      string           `json:"status"`
+	Error       string           `json:"error"`
+	Interrupted bool             `json:"interrupted,omitempty"`
+	EpochID     string           `json:"epoch_id"`
+	Room        string           `json:"room"`
+	OpID        string           `json:"op_id,omitempty"`
+	Destination *DestinationJSON `json:"destination,omitempty"`
+	Posted      *postedMetaJSON  `json:"posted"`
+	ResumeHint  string           `json:"resume_hint,omitempty"`
+}
+
+func buildAskResumeHint(room, from string, seq uint64, epochID, peer string) string {
+	parts := []string{
+		"alchat", "wait",
+		"--room", sanitizeTerminalInline(room),
+		"--from", sanitizeTerminalInline(from),
+		"--since", strconv.FormatUint(seq, 10),
+	}
+	if epochID != "" {
+		parts = append(parts, "--epoch", sanitizeTerminalInline(epochID))
+	}
+	parts = append(parts, "--exclude-self")
+	if peer != "" {
+		parts = append(parts, "--peer", sanitizeTerminalInline(peer))
+	}
+	return strings.Join(parts, " ")
 }
 
 type waitOutputJSON struct {
@@ -407,26 +445,146 @@ func readExitCode(st agentlivev1.ResponseStatus) int {
 	}
 }
 
+func isUnsafeTerminalRune(r rune) bool {
+	if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return true
+	}
+	switch r {
+	case '\u061c', '\u200e', '\u200f', '\u2028', '\u2029':
+		return true
+	}
+	if (r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') {
+		return true
+	}
+	return false
+}
+
+func appendEscapedTerminalRune(b *strings.Builder, r rune) {
+	switch r {
+	case '\t':
+		b.WriteString(`\t`)
+	case '\n':
+		b.WriteString(`\n`)
+	case '\r':
+		b.WriteString(`\r`)
+	default:
+		if r < 0x80 {
+			fmt.Fprintf(b, `\x%02x`, r)
+		} else {
+			fmt.Fprintf(b, `\u%04x`, r)
+		}
+	}
+}
+
+// sanitizeTerminalInline escapes ANSI escape sequences, C0/DEL/C1 control
+// characters, Unicode line/paragraph separators, and bidi controls for
+// single-line human-readable terminal fields (FR-36).
+func sanitizeTerminalInline(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+			i++
+			continue
+		}
+		if isUnsafeTerminalRune(r) {
+			appendEscapedTerminalRune(&b, r)
+		} else {
+			b.WriteRune(r)
+		}
+		i += size
+	}
+	return b.String()
+}
+
+// sanitizeTerminalQuoted sanitizes s for double-quoted single-line human fields
+// (e.g. note="...") while preventing quote breakout or raw terminal controls.
+func sanitizeTerminalQuoted(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+			i++
+			continue
+		}
+		switch {
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == '"':
+			b.WriteString(`\"`)
+		case isUnsafeTerminalRune(r):
+			appendEscapedTerminalRune(&b, r)
+		default:
+			b.WriteRune(r)
+		}
+		i += size
+	}
+	return b.String()
+}
+
+// sanitizeTerminalMultiline renders multiline human-readable message bodies
+// safely: CRLF is normalized to LF, every line is terminal-sanitized, and
+// continuation lines are prefixed with "  | " so embedded newlines cannot
+// forge top-level transcript lines (FR-36).
+func sanitizeTerminalMultiline(s string) string {
+	normalized := strings.ReplaceAll(s, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	if len(lines) == 1 {
+		return sanitizeTerminalInline(lines[0])
+	}
+	var b strings.Builder
+	b.Grow(len(s) + len(lines)*4)
+	b.WriteString(sanitizeTerminalInline(lines[0]))
+	for _, line := range lines[1:] {
+		sanitized := sanitizeTerminalInline(line)
+		if sanitized == "" {
+			b.WriteString("\n  |")
+		} else {
+			b.WriteString("\n  | ")
+			b.WriteString(sanitized)
+		}
+	}
+	return b.String()
+}
+
 func printHumanMessage(w io.Writer, m MessageJSON) error {
 	target := ""
 	if m.To != "" {
-		target = " -> " + m.To
+		target = " -> " + sanitizeTerminalInline(m.To)
 	}
 	keyInfo := ""
 	if m.Origin != nil && m.Origin.KeyID != "" {
-		keyInfo = " (key=" + m.Origin.KeyID + ")"
+		keyInfo = " (key=" + sanitizeTerminalInline(m.Origin.KeyID) + ")"
 	}
 	replyInfo := ""
 	if m.ReplyTo > 0 {
 		replyInfo = fmt.Sprintf(" [reply:#%d]", m.ReplyTo)
 	}
-	_, err := fmt.Fprintf(w, "[%s #%d %s] %s%s%s%s: %s\n", m.Room, m.Seq, m.Kind, m.From, target, keyInfo, replyInfo, m.Text)
+	_, err := fmt.Fprintf(w, "[%s #%d %s] %s%s%s%s: %s\n",
+		sanitizeTerminalInline(m.Room),
+		m.Seq,
+		sanitizeTerminalInline(m.Kind),
+		sanitizeTerminalInline(m.From),
+		target,
+		keyInfo,
+		replyInfo,
+		sanitizeTerminalMultiline(m.Text),
+	)
 	return err
 }
 
 func printHumanWait(w io.Writer, out waitOutputJSON) error {
 	if out.Posted != nil && out.Posted.Message != nil {
-		if _, err := fmt.Fprintf(w, "posted %s #%d (destination=%s delivered_to=%d)\n", out.Posted.Message.Room, out.Posted.Message.Seq, out.Posted.Destination.humanLabel(), out.Posted.DeliveredTo); err != nil {
+		if _, err := fmt.Fprintf(w, "posted %s #%d (destination=%s delivered_to=%d)\n",
+			sanitizeTerminalInline(out.Posted.Message.Room),
+			out.Posted.Message.Seq,
+			out.Posted.Destination.humanLabel(),
+			out.Posted.DeliveredTo,
+		); err != nil {
 			return err
 		}
 	}
@@ -437,7 +595,12 @@ func printHumanWait(w io.Writer, out waitOutputJSON) error {
 	}
 	if len(out.Messages) == 0 {
 		if out.Room != "" && out.NextSeq != nil {
-			if _, err := fmt.Fprintf(w, "status=%s room=%s next_seq=%d epoch=%s\n", out.Status, out.Room, *out.NextSeq, out.EpochID); err != nil {
+			if _, err := fmt.Fprintf(w, "status=%s room=%s next_seq=%d epoch=%s\n",
+				sanitizeTerminalInline(out.Status),
+				sanitizeTerminalInline(out.Room),
+				*out.NextSeq,
+				sanitizeTerminalInline(out.EpochID),
+			); err != nil {
 				return err
 			}
 		} else {
@@ -448,11 +611,49 @@ func printHumanWait(w io.Writer, out waitOutputJSON) error {
 			sort.Strings(roomKeys)
 			parts := make([]string, 0, len(roomKeys))
 			for _, k := range roomKeys {
-				parts = append(parts, fmt.Sprintf("%s:%d", k, out.Cursors[k].NextSeq))
+				parts = append(parts, fmt.Sprintf("%s:%d", sanitizeTerminalInline(k), out.Cursors[k].NextSeq))
 			}
-			if _, err := fmt.Fprintf(w, "status=%s cursors=%s epoch=%s\n", out.Status, strings.Join(parts, ","), out.EpochID); err != nil {
+			if _, err := fmt.Fprintf(w, "status=%s cursors=%s epoch=%s\n",
+				sanitizeTerminalInline(out.Status),
+				strings.Join(parts, ","),
+				sanitizeTerminalInline(out.EpochID),
+			); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func printHumanAskWaitFailed(w io.Writer, out askWaitFailedJSON) error {
+	var seq uint64
+	var deliveredTo uint32
+	if out.Posted != nil {
+		seq = out.Posted.Seq
+		if seq == 0 && out.Posted.Message != nil {
+			seq = out.Posted.Message.Seq
+		}
+		deliveredTo = out.Posted.DeliveredTo
+	}
+	if _, err := fmt.Fprintf(w, "posted %s #%d (destination=%s epoch=%s op_id=%s delivered_to=%d)\n",
+		sanitizeTerminalInline(out.Room),
+		seq,
+		out.Destination.humanLabel(),
+		sanitizeTerminalInline(out.EpochID),
+		sanitizeTerminalInline(out.OpID),
+		deliveredTo,
+	); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "status=%s error=%s\n",
+		sanitizeTerminalInline(out.Status),
+		sanitizeTerminalInline(out.Error),
+	); err != nil {
+		return err
+	}
+	if out.ResumeHint != "" {
+		if _, err := fmt.Fprintf(w, "resume: %s\n", sanitizeTerminalInline(out.ResumeHint)); err != nil {
+			return err
 		}
 	}
 	return nil

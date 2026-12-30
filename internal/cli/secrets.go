@@ -16,11 +16,20 @@ var ErrSecretDetected = errors.New("secret pattern detected")
 // SecretDetectedError identifies ONLY the matched rule name without ever
 // including, quoting, or echoing any portion of the matched secret substring.
 type SecretDetectedError struct {
-	Rule string
+	Rule          string
+	Field         string
+	NoOverrideTip bool
 }
 
 func (e *SecretDetectedError) Error() string {
-	return fmt.Sprintf("refusing to post message: matched client-side secret-pattern guard rule %q (pass --allow-sensitive to override for sanitized examples/tests)", e.Rule)
+	action := "post message"
+	if e.Field != "" {
+		action = "send " + e.Field
+	}
+	if e.NoOverrideTip {
+		return fmt.Sprintf("refusing to %s: matched client-side secret-pattern guard rule %q", action, e.Rule)
+	}
+	return fmt.Sprintf("refusing to %s: matched client-side secret-pattern guard rule %q (pass --allow-sensitive to override for sanitized examples/tests)", action, e.Rule)
 }
 
 func (e *SecretDetectedError) Unwrap() error {
@@ -86,6 +95,28 @@ func CheckSensitiveText(text string, allowSensitive bool) error {
 	}
 	if rule := ScanSensitiveText(text); rule != "" {
 		return &SecretDetectedError{Rule: rule}
+	}
+	return nil
+}
+
+// CheckSensitiveNote enforces the FR-36 client-side secret-pattern guard on
+// presence --note values across say, ask, wait, and watch before dialing.
+// When supportsOverride is false (wait/watch), the guard always fails closed
+// without suggesting an unsupported --allow-sensitive flag.
+func CheckSensitiveNote(note string, allowSensitive bool, supportsOverride bool) error {
+	if note == "" {
+		return nil
+	}
+	if err := CheckSensitiveText(note, supportsOverride && allowSensitive); err != nil {
+		var se *SecretDetectedError
+		if errors.As(err, &se) {
+			return &SecretDetectedError{
+				Rule:          se.Rule,
+				Field:         "--note",
+				NoOverrideTip: !supportsOverride,
+			}
+		}
+		return err
 	}
 	return nil
 }

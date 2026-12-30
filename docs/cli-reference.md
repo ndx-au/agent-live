@@ -74,15 +74,16 @@ Both `alchat serve` and client subcommands resolve settings in strict 4-tier pre
 
 ## 2. Exit Codes & Output Formats
 
-Non-TTY stdout emits compact JSON (one JSON object per line / NDJSON for `watch`); TTY stdout emits concise human-readable text. Force either format with `--json` or `--human` (combining both exits `1`).
+Non-TTY stdout emits compact JSON (one JSON object per line / NDJSON for `watch`); TTY stdout emits concise human-readable text. Force either format with `--json` or `--human` (combining both exits `1`). In `--human` mode, ANSI escape sequences, C0/DEL/C1 control characters, and Unicode line/bidi controls are escaped, and multiline message bodies prefix continuation lines with `  | ` to prevent forged transcript lines; JSON and NDJSON always preserve the exact raw UTF-8 text verbatim.
 
 | Outcome | Exit Code | Notes |
 | --- | :---: | --- |
 | Command succeeded / `status: "ok"` | `0` | |
 | Clean `timeout` on `wait` / `ask` | `0` | Harness-safe default; `--strict-exit` exits `2`; `--timeout-exit-code N` exits `N` (`0..255`). Combining both fails with `1`. |
 | `status: "reset"` or `status: "shutting_down"` | `3` | Applies to `wait`, `ask`, `watch`, and `read`. `--cursor-file` is left untouched. |
+| `status: "posted_but_wait_failed"` on `ask` | `1` (or `128 + sig`) | `Post` succeeded and the subsequent `Wait` failed (exit `1`) or was interrupted by a signal (`128 + sig`). Structured JSON receipt on stdout preserves `posted.seq`, `epoch_id`, `op_id`, `destination`, `error`, and `resume_hint`; `--cursor-file` is left untouched so callers resume with `alchat wait` without re-posting. |
 | `watch` stopped by `SIGINT` / `SIGTERM` | `0` | Clean stream stop. |
-| `wait` / `ask` interrupted by signal | `128 + sig` | Immediate `AF_UNIX` close drops `listening` presence. |
+| `wait` / `ask` interrupted by signal | `128 + sig` | Immediate `AF_UNIX` close drops `listening` presence. On `ask` after `Post` succeeded, stdout still emits `status: "posted_but_wait_failed"` with `interrupted: true`. |
 | Usage, config, auth/ACL, secret-guard, or transport error | `1` | Diagnostic printed to stderr. |
 
 ---
@@ -187,7 +188,7 @@ All chat subcommands (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `le
 
 ### `alchat say [flags] [text]`
 
-Posts a signed message (inline positional text or stdin). Enforces the client-side secret-pattern guard before dialing.
+Posts a signed message (inline positional text or stdin). Enforces the client-side secret-pattern guard on both message text and `--note` before dialing.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -197,14 +198,14 @@ Posts a signed message (inline positional text or stdin). Enforces the client-si
 | `--kind <kind>` | `chat` | `chat`, `question`, `decision`, `status`, or `handoff` |
 | `--reply-to <seq>` | `0` | Optional sequence number being replied to |
 | `--op-id <token>` | none | Optional idempotency token (`^[A-Za-z0-9._:-]{1,128}$`) |
-| `--note <text>` | none | Optional presence status note (`<= 120` bytes) |
+| `--note <text>` | none | Optional presence status note (`<= 120` bytes; scanned by secret guard pre-dial) |
 | `--leave` | `false` | Clear caller presence immediately after posting |
-| `--allow-sensitive` | `false` | Override client-side secret-pattern guard for sanitized examples/tests |
+| `--allow-sensitive` | `false` | Override client-side secret-pattern guard for sanitized examples/tests (applies to message text and `--note`) |
 | `--stdin` | `false` | Read multiline message text from stdin (mutually exclusive with inline text) |
 
 ### `alchat ask [flags] [text]`
 
-Atomically posts a message and waits starting at the posted `seq` with `exclude_from = --from` (zero self-echo).
+Sequentially posts a signed message (`Post`) and then blocks in `Wait` starting from the posted `(epoch_id, seq)` with `exclude_from = --from` (zero self-echo). `ask` is **not** a single distributed transaction: if `--op-id` is omitted, the CLI generates an idempotency token before `Post`, and if `Post` succeeds while the subsequent `Wait` fails (for example C2 write permitted while C1 read/wait returns `403` / `PermissionDenied`, transport drop, or signal interruption), `ask` exits `1` (or `128 + sig`) and emits a structured `status: "posted_but_wait_failed"` receipt (`posted.seq`, `epoch_id`, `op_id`, `destination`, `error`, `resume_hint`) so agents can resume with `alchat wait --room <room> --since <posted.seq> --epoch <epoch_id> --exclude-self` instead of re-posting duplicates. Enforces the client-side secret-pattern guard on both message text and `--note` before dialing.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -213,21 +214,21 @@ Atomically posts a message and waits starting at the posted `seq` with `exclude_
 | `--to <handle>` | none | Optional target peer handle |
 | `--kind <kind>` | `question` | `chat`, `question`, `decision`, `status`, or `handoff` |
 | `--reply-to <seq>` | `0` | Optional sequence number being replied to |
-| `--op-id <token>` | none | Optional idempotency token |
-| `--note <text>` | none | Optional presence status note (`<= 120` bytes) |
+| `--op-id <token>` | auto-generated | Optional idempotency token (generated client-side before `Post` when omitted) |
+| `--note <text>` | none | Optional presence status note (`<= 120` bytes; scanned by secret guard pre-dial) |
 | `--timeout <dur>` | `30s` | Wait timeout in seconds (`120`, `0.5`, `0`) or Go duration (`2m`, `500ms`) |
 | `--limit <n>` | daemon default | Maximum reply messages (`1..2147483647`) |
 | `--cursor-file <path>` | none | Workspace-owned atomic JSON cursor file (`0600`) |
 | `--only-to <handle>` | none | Wake only on replies addressed to this handle |
 | `--include-broadcast` | `false` | With `--only-to`, also wake on untargeted broadcasts |
-| `--allow-sensitive` | `false` | Override client-side secret-pattern guard |
+| `--allow-sensitive` | `false` | Override client-side secret-pattern guard (applies to message text and `--note`) |
 | `--stdin` | `false` | Read multiline message text from stdin |
 | `--strict-exit` | `false` | Exit `2` on clean timeout instead of `0` |
 | `--timeout-exit-code <N>` | unset | Explicit exit code (`0..255`) on clean timeout |
 
 ### `alchat wait [flags]`
 
-Blocks for unread messages across one (`--room`) or multiple (`--rooms`) rooms.
+Blocks for unread messages across one (`--room`) or multiple (`--rooms`) rooms. Enforces the client-side secret-pattern guard on `--note` before dialing (fails closed with `exit 1`; `wait` does not accept `--allow-sensitive`).
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -242,13 +243,13 @@ Blocks for unread messages across one (`--room`) or multiple (`--rooms`) rooms.
 | `--exclude-self` | `false` | Ignore messages whose `from` matches `--from` |
 | `--only-to <handle>` | none | Wake only on messages addressed to this handle |
 | `--include-broadcast` | `false` | With `--only-to`, also wake on untargeted broadcasts |
-| `--note <text>` | none | Optional presence status note (`<= 120` bytes) |
+| `--note <text>` | none | Optional presence status note (`<= 120` bytes; scanned by secret guard pre-dial) |
 | `--strict-exit` | `false` | Exit `2` on clean timeout instead of `0` |
 | `--timeout-exit-code <N>` | unset | Explicit exit code (`0..255`) on clean timeout |
 
 ### `alchat watch [flags]`
 
-Streams matching messages continuously as NDJSON (one JSON object per line). Exits `0` on `SIGINT`/`SIGTERM`, `3` on `reset` or `shutting_down`.
+Streams matching messages continuously as NDJSON (one JSON object per line). Exits `0` on `SIGINT`/`SIGTERM`, `3` on `reset` or `shutting_down`. Enforces the client-side secret-pattern guard on `--note` before dialing (fails closed with `exit 1`; `watch` does not accept `--allow-sensitive`).
 
 Flags: `--room`, `--rooms`, `--from`, `--since`, `--cursor-file`, `--epoch`, `--exclude-self`, `--only-to`, `--include-broadcast`, `--note` (plus common client flags).
 
@@ -304,7 +305,7 @@ Reports daemon readiness, version, `epoch_id`, auth mode, endpoints, active room
 | `say` | `status`, `epoch_id`, `destination`, `deduplicated`, `delivered_to`, `message`, `peers` |
 | `read` | `status`, `epoch_id`, `room`, `oldest_seq`, `latest_seq`, `next_seq`, `evicted`, `cursor_reset`, `has_more`, `messages`, `peers` |
 | `wait` | `status`, `epoch_id`, `room?`, `oldest_seq?`, `latest_seq?`, `next_seq?`, `evicted`, `cursor_reset`, `has_more`, `messages`, `peers`, `cursors` (map of room → `RoomCursorState`) |
-| `ask` | Same as `wait` plus `destination` and `posted`: `{ "message", "epoch_id", "destination", "deduplicated", "delivered_to" }` |
+| `ask` | Same as `wait` plus `destination` and `posted`: `{ "seq", "room", "op_id", "message", "epoch_id", "destination", "deduplicated", "delivered_to" }`. On partial failure (`Post` succeeded, `Wait` failed or interrupted): `{ "status": "posted_but_wait_failed", "error", "interrupted"?, "epoch_id", "room", "op_id", "destination", "posted", "resume_hint" }` |
 | `watch` (NDJSON) | `status`, `epoch_id`, `message?`, `cursor?`, `evicted`, `cursor_reset` |
 | `rooms` | `status`, `epoch_id`, `rooms`: `[{ "room", "count", "oldest_seq", "latest_seq", "peer_count", "idle_ms", "buffered_bytes" }]` |
 | `who` | `status`, `epoch_id`, `room`, `peers` |
