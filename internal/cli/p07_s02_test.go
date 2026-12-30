@@ -651,6 +651,76 @@ func TestP07S02MisplacedNoteZeroSecretEchoF02(t *testing.T) {
 			}
 		})
 	}
+
+	// Defense-in-depth F02: omitting the value of a preceding flag causes stdlib
+	// flag parsing or config/room validation to consume "--note=<secret>" or
+	// "-note=<secret>" as its argument. Diagnostics MUST redact all FR-19 secret
+	// patterns before printing to stderr.
+	allSecrets := []struct {
+		name string
+		val  string
+	}{
+		{"pem", "-----BEGIN " + "PRIVATE KEY-----"},
+		{"bearer", "Bearer " + strings.Repeat("A", 22)},
+		{"ghp", "ghp_" + strings.Repeat("A", 22)},
+		{"github_pat", "github_pat_" + strings.Repeat("A", 22)},
+		{"sk", "sk-" + strings.Repeat("A", 22)},
+		{"aws", secret},
+		{"slack", "xoxb-" + strings.Repeat("A", 21)},
+	}
+	missingValCases := []struct {
+		name string
+		fn   func([]string, IO) int
+		base []string
+		flag string
+		tail []string
+	}{
+		{"say_reply_to", RunSay, []string{"--room", "x", "--from", "bot"}, "--reply-to", []string{"msg"}},
+		{"ask_limit", RunAsk, []string{"--room", "x", "--from", "bot"}, "--limit", []string{"msg"}},
+		{"wait_limit", RunWait, []string{"--room", "x", "--from", "bot"}, "--limit", nil},
+		{"watch_since", RunWatch, []string{"--room", "x", "--from", "bot"}, "--since", nil},
+		{"say_config", RunSay, []string{"--room", "x", "--from", "bot"}, "--config", []string{"msg"}},
+		{"wait_room", RunWait, []string{"--from", "bot"}, "--room", nil},
+		{"watch_room", RunWatch, []string{"--from", "bot"}, "--room", nil},
+	}
+	for _, mc := range missingValCases {
+		for _, dash := range []string{"--", "-"} {
+			dashLabel := "d1"
+			if dash == "--" {
+				dashLabel = "d2"
+			}
+			for _, sec := range allSecrets {
+				subName := "missing_val_" + mc.name + "_" + dashLabel + "_" + sec.name
+				t.Run(subName, func(t *testing.T) {
+					before := dialCalls.Load()
+					args := append(append([]string(nil), mc.base...), mc.flag, dash+"note="+sec.val)
+					args = append(args, mc.tail...)
+					var stdout, stderr bytes.Buffer
+					nonTTY := false
+					code := mc.fn(args, IO{
+						Stdin:      strings.NewReader(""),
+						Stdout:     &stdout,
+						Stderr:     &stderr,
+						LookupEnv:  func(string) (string, bool) { return "", false },
+						IsStdinTTY: func() bool { return false },
+						StdoutTTY:  &nonTTY,
+					})
+					if code != 1 {
+						t.Fatalf("%s: expected exit 1, got %d (out=%q err=%q)", subName, code, stdout.String(), stderr.String())
+					}
+					if dialCalls.Load() != before {
+						t.Fatalf("%s: dialed despite invalid flag", subName)
+					}
+					if strings.Contains(stdout.String(), sec.val) || strings.Contains(stderr.String(), sec.val) {
+						t.Fatalf("%s: F02 missing-value secret leak in stdout=%q stderr=%q", subName, stdout.String(), stderr.String())
+					}
+					if !strings.Contains(stderr.String(), "[REDACTED]") {
+						t.Fatalf("%s: expected [REDACTED] marker in stderr=%q", subName, stderr.String())
+					}
+				})
+			}
+		}
+	}
 }
 
 func TestP07S02ParserAndDiagnosticControlByteSanitizationF03(t *testing.T) {

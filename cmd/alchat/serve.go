@@ -37,7 +37,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		fmt.Fprintf(stderr, "alchat serve: invalid configuration: %s\n", cli.SanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(stderr, "alchat serve: invalid configuration: %s\n", cli.SanitizeError(err))
 		return 1
 	}
 

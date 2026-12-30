@@ -106,7 +106,7 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 			fs.Usage()
 			return 0
 		}
-		fmt.Fprintf(ioCfg.Stderr, "alchat %s: %s\n", cmdName, cli.SanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat %s: %s\n", cmdName, cli.SanitizeError(err))
 		return 1
 	}
 	if fs.NArg() > 0 {
@@ -191,7 +191,7 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		PromptTTY:      promptTTY,
 	})
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat %s: %s\n", cmdName, cli.SanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat %s: %s\n", cmdName, cli.SanitizeError(err))
 		return 1
 	}
 

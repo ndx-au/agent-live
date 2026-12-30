@@ -124,7 +124,7 @@ func runKeyGen(args []string, ioCfg IO) int {
 	}
 	format, err := resolveOutputFormat(jsonFlag, humanFlag, ioCfg.stdoutIsTTY())
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key gen: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key gen: %s\n", SanitizeError(err))
 		return 1
 	}
 
@@ -132,12 +132,12 @@ func runKeyGen(args []string, ioCfg IO) int {
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
 	if err := auth.ValidateKeyID(name); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key gen: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key gen: %s\n", SanitizeError(err))
 		return 1
 	}
 	resolvedDir, err := resolveKeyConfigDir(setFlags["config-dir"], configDir, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key gen: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key gen: %s\n", SanitizeError(err))
 		return 1
 	}
 
@@ -267,7 +267,7 @@ func runKeyList(args []string, ioCfg IO) int {
 	}
 	format, err := resolveOutputFormat(jsonFlag, humanFlag, ioCfg.stdoutIsTTY())
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key list: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key list: %s\n", SanitizeError(err))
 		return 1
 	}
 	setFlags := map[string]bool{}
@@ -275,7 +275,7 @@ func runKeyList(args []string, ioCfg IO) int {
 
 	resolvedDir, err := resolveKeyConfigDir(setFlags["config-dir"], configDir, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key list: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key list: %s\n", SanitizeError(err))
 		return 1
 	}
 
@@ -353,14 +353,14 @@ func runKeyRevoke(args []string, ioCfg IO) int {
 	}
 	format, err := resolveOutputFormat(jsonFlag, humanFlag, ioCfg.stdoutIsTTY())
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", SanitizeError(err))
 		return 1
 	}
 	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
 	if err := auth.ValidateKeyID(name); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", SanitizeError(err))
 		return 1
 	}
 	if setFlags["reload-pid"] && reloadPID <= 0 {
@@ -369,7 +369,7 @@ func runKeyRevoke(args []string, ioCfg IO) int {
 	}
 	resolvedDir, err := resolveKeyConfigDir(setFlags["config-dir"], configDir, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", SanitizeError(err))
 		return 1
 	}
 
@@ -454,19 +454,19 @@ func runKeyExportPub(args []string, ioCfg IO) int {
 	}
 	format, err := resolveOutputFormat(jsonFlag, humanFlag, ioCfg.stdoutIsTTY())
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key export-pub: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key export-pub: %s\n", SanitizeError(err))
 		return 1
 	}
 	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
 	if err := auth.ValidateKeyID(name); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key export-pub: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key export-pub: %s\n", SanitizeError(err))
 		return 1
 	}
 	resolvedDir, err := resolveKeyConfigDir(setFlags["config-dir"], configDir, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key export-pub: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key export-pub: %s\n", SanitizeError(err))
 		return 1
 	}
 
@@ -545,19 +545,19 @@ func runKeyPasswd(args []string, ioCfg IO) int {
 	}
 	format, err := resolveOutputFormat(jsonFlag, humanFlag, ioCfg.stdoutIsTTY())
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key passwd: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key passwd: %s\n", SanitizeError(err))
 		return 1
 	}
 	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
 	if err := auth.ValidateKeyID(name); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key passwd: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key passwd: %s\n", SanitizeError(err))
 		return 1
 	}
 	resolvedDir, err := resolveKeyConfigDir(setFlags["config-dir"], configDir, ioCfg)
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key passwd: %s\n", sanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(ioCfg.Stderr, "alchat key passwd: %s\n", SanitizeError(err))
 		return 1
 	}
 

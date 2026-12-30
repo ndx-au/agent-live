@@ -114,7 +114,7 @@ func runVersion(cmd string, args []string, stdout, stderr io.Writer) int {
 			printVersionUsage(stdout)
 			return 0
 		}
-		fmt.Fprintf(stderr, "alchat version: %s\n", cli.SanitizeTerminalInline(err.Error()))
+		fmt.Fprintf(stderr, "alchat version: %s\n", cli.SanitizeError(err))
 		printVersionUsage(stderr)
 		return 1
 	}

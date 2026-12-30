@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // ErrSecretDetected is returned when client-side secret-pattern scanning
@@ -119,4 +120,34 @@ func CheckSensitiveNote(note string, allowSensitive bool, supportsOverride bool)
 		return err
 	}
 	return nil
+}
+
+// RedactSensitiveText replaces any substring matching an FR-19 secret-pattern
+// guard rule with "[REDACTED]" (preserving any leading delimiter character on
+// prefix-anchored rules) so CLI error diagnostics never echo accidental
+// credentials from malformed flag invocations (SEC-05, F02).
+func RedactSensitiveText(s string) string {
+	out := s
+	for _, r := range secretRules {
+		if r.name == "sk_api_key" {
+			out = r.re.ReplaceAllStringFunc(out, func(m string) string {
+				if strings.HasPrefix(m, "sk-") {
+					return "[REDACTED]"
+				}
+				return m[:1] + "[REDACTED]"
+			})
+			continue
+		}
+		out = r.re.ReplaceAllString(out, "[REDACTED]")
+	}
+	return out
+}
+
+// SanitizeError formats an error string for safe CLI diagnostic output by
+// redacting FR-19 secret patterns and escaping terminal control characters.
+func SanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return sanitizeTerminalInline(RedactSensitiveText(err.Error()))
 }
