@@ -4,8 +4,10 @@ package uds
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -107,7 +109,12 @@ func TestValidateSocketPathAndSunPathLimits(t *testing.T) {
 
 	t.Run("DefaultSocketPath", func(t *testing.T) {
 		p, err := DefaultSocketPath(DefaultPathOptions{
-			Getenv:  func(k string) string { if k == "XDG_RUNTIME_DIR" { return "/run/user/1000" }; return "" },
+			Getenv: func(k string) string {
+				if k == "XDG_RUNTIME_DIR" {
+					return "/run/user/1000"
+				}
+				return ""
+			},
 			Geteuid: func() int { return 1000 },
 			IsWSL2:  noWSL,
 		})
@@ -117,7 +124,12 @@ func TestValidateSocketPathAndSunPathLimits(t *testing.T) {
 
 		// WSL2 with /mnt/c XDG_RUNTIME_DIR falls back cleanly to Linux /tmp path < 104 bytes.
 		p, err = DefaultSocketPath(DefaultPathOptions{
-			Getenv:  func(k string) string { if k == "XDG_RUNTIME_DIR" { return "/mnt/c/run" }; return "" },
+			Getenv: func(k string) string {
+				if k == "XDG_RUNTIME_DIR" {
+					return "/mnt/c/run"
+				}
+				return ""
+			},
 			Geteuid: func() int { return 1000 },
 			IsWSL2:  yesWSL,
 		})
@@ -130,7 +142,12 @@ func TestValidateSocketPathAndSunPathLimits(t *testing.T) {
 
 		// Overlong XDG_RUNTIME_DIR falls back cleanly to short /tmp path.
 		p, err = DefaultSocketPath(DefaultPathOptions{
-			Getenv:  func(k string) string { if k == "XDG_RUNTIME_DIR" { return "/" + strings.Repeat("x", 95) }; return "" },
+			Getenv: func(k string) string {
+				if k == "XDG_RUNTIME_DIR" {
+					return "/" + strings.Repeat("x", 95)
+				}
+				return ""
+			},
 			Geteuid: func() int { return 42 },
 			IsWSL2:  noWSL,
 		})
@@ -698,4 +715,201 @@ func TestPeerPolicyUnitMatrix(t *testing.T) {
 		t.Fatal("combined UID/GID policy should allow matching GID")
 	}
 	_ = fmt.Sprintf("verified %d", cred.UID)
+}
+
+func TestParentDirTOCTOUAndNoPathMutation(t *testing.T) {
+	noWSL := func() bool { return false }
+	uid := uint32(os.Geteuid())
+
+	t.Run("pre-existing 0777 dir fails closed without mutating permissions", func(t *testing.T) {
+		base := shortTempDir(t)
+		dir := filepath.Join(base, "pre777")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.Chmod(dir, 0o777); err != nil {
+			t.Fatalf("chmod 0777: %v", err)
+		}
+
+		if _, err := Listen(ListenOptions{
+			SocketPath:  filepath.Join(dir, "a.sock"),
+			WSLDetector: noWSL,
+		}); !errors.Is(err, ErrInsecureParentDir) {
+			t.Fatalf("expected ErrInsecureParentDir, got %v", err)
+		}
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatalf("lstat: %v", err)
+		}
+		if fi.Mode().Perm() != 0o777 {
+			t.Fatalf("pre-existing insecure dir was mutated from 0777 to %04o", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("pre-existing symlink to 0777 target fails closed without mutating target", func(t *testing.T) {
+		base := shortTempDir(t)
+		target := filepath.Join(base, "victim")
+		if err := os.Mkdir(target, 0o700); err != nil {
+			t.Fatalf("mkdir target: %v", err)
+		}
+		if err := os.Chmod(target, 0o777); err != nil {
+			t.Fatalf("chmod target 0777: %v", err)
+		}
+		link := filepath.Join(base, "linkdir")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+
+		if _, err := Listen(ListenOptions{
+			SocketPath:  filepath.Join(link, "a.sock"),
+			WSLDetector: noWSL,
+		}); !errors.Is(err, ErrInsecureParentDir) {
+			t.Fatalf("expected ErrInsecureParentDir for symlink, got %v", err)
+		}
+		fi, err := os.Lstat(target)
+		if err != nil {
+			t.Fatalf("lstat target: %v", err)
+		}
+		if fi.Mode().Perm() != 0o777 {
+			t.Fatalf("symlink target was mutated from 0777 to %04o", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("F03 TOCTOU race: external 0777 dir created before Mkdir fails closed without chmod", func(t *testing.T) {
+		base := shortTempDir(t)
+		parent := filepath.Join(base, "race777")
+
+		fd, err := ensureAndOpenSecureParentDirWithHook(parent, false, nil, uid, func() {
+			if mkErr := os.Mkdir(parent, 0o700); mkErr != nil {
+				t.Errorf("hook mkdir: %v", mkErr)
+				return
+			}
+			if chErr := os.Chmod(parent, 0o777); chErr != nil {
+				t.Errorf("hook chmod: %v", chErr)
+			}
+		})
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
+		if !errors.Is(err, ErrInsecureParentDir) {
+			t.Fatalf("TOCTOU 0777 dir race: expected ErrInsecureParentDir, got fd=%d err=%v", fd, err)
+		}
+		fi, statErr := os.Lstat(parent)
+		if statErr != nil {
+			t.Fatalf("lstat raced dir: %v", statErr)
+		}
+		if fi.Mode().Perm() != 0o777 {
+			t.Fatalf("TOCTOU raced dir mode was mutated from 0777 to %04o", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("F03 TOCTOU race: external symlink to 0777 victim created before Mkdir fails closed without following", func(t *testing.T) {
+		base := shortTempDir(t)
+		victim := filepath.Join(base, "victim777")
+		if err := os.Mkdir(victim, 0o700); err != nil {
+			t.Fatalf("mkdir victim: %v", err)
+		}
+		if err := os.Chmod(victim, 0o777); err != nil {
+			t.Fatalf("chmod victim: %v", err)
+		}
+		parent := filepath.Join(base, "racesym")
+
+		fd, err := ensureAndOpenSecureParentDirWithHook(parent, false, nil, uid, func() {
+			if symErr := os.Symlink(victim, parent); symErr != nil {
+				t.Errorf("hook symlink: %v", symErr)
+			}
+		})
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
+		if !errors.Is(err, ErrInsecureParentDir) {
+			t.Fatalf("TOCTOU symlink race: expected ErrInsecureParentDir, got fd=%d err=%v", fd, err)
+		}
+		fi, statErr := os.Lstat(victim)
+		if statErr != nil {
+			t.Fatalf("lstat victim: %v", statErr)
+		}
+		if fi.Mode().Perm() != 0o777 {
+			t.Fatalf("TOCTOU symlink race mutated victim dir from 0777 to %04o", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("F03 TOCTOU race: external 0700 dir in shared-group mode is NOT Fchmodded to 0750", func(t *testing.T) {
+		base := shortTempDir(t)
+		parent := filepath.Join(base, "race700")
+
+		fd, err := ensureAndOpenSecureParentDirWithHook(parent, true, nil, uid, func() {
+			if mkErr := os.Mkdir(parent, 0o700); mkErr != nil {
+				t.Errorf("hook mkdir: %v", mkErr)
+				return
+			}
+			if chErr := os.Chmod(parent, 0o700); chErr != nil {
+				t.Errorf("hook chmod: %v", chErr)
+			}
+		})
+		if err != nil {
+			t.Fatalf("pre-existing 0700 dir should be accepted in shared-group mode: %v", err)
+		}
+		_ = unix.Close(fd)
+		fi, statErr := os.Lstat(parent)
+		if statErr != nil {
+			t.Fatalf("lstat: %v", statErr)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Fatalf("os.ErrExist race mutated existing 0700 dir to %04o", fi.Mode().Perm())
+		}
+	})
+}
+
+func encodeOpenBSDPeerCred(uid, gid uint32, pid int32) []byte {
+	buf := make([]byte, openBSDSockPeerCredSize)
+	binary.NativeEndian.PutUint32(buf[0:4], uid)
+	binary.NativeEndian.PutUint32(buf[4:8], gid)
+	binary.NativeEndian.PutUint32(buf[8:12], uint32(pid))
+	return buf
+}
+
+func TestDecodeOpenBSDSockPeerCred(t *testing.T) {
+	t.Run("valid non-root peer", func(t *testing.T) {
+		cred, err := decodeOpenBSDSockPeerCred(encodeOpenBSDPeerCred(1000, 2000, 4321))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cred.UID != 1000 || cred.GID != 2000 || cred.PID == nil || *cred.PID != 4321 {
+			t.Fatalf("got %+v (pid=%v), want uid=1000 gid=2000 pid=4321", cred, cred.PID)
+		}
+	})
+
+	t.Run("valid root peer with positive pid", func(t *testing.T) {
+		cred, err := decodeOpenBSDSockPeerCred(encodeOpenBSDPeerCred(0, 0, 1))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cred.UID != 0 || cred.GID != 0 || cred.PID == nil || *cred.PID != 1 {
+			t.Fatalf("got %+v (pid=%v), want uid=0 gid=0 pid=1", cred, cred.PID)
+		}
+	})
+
+	badCases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "nil_buffer", raw: nil},
+		{name: "empty_buffer", raw: []byte{}},
+		{name: "truncated_11_bytes", raw: make([]byte, 11)},
+		{name: "zero_filled_must_not_decode_as_root", raw: make([]byte, 12)},
+		{name: "zero_pid_with_nonzero_uid", raw: encodeOpenBSDPeerCred(1000, 1000, 0)},
+		{name: "negative_pid_minus_one", raw: encodeOpenBSDPeerCred(1000, 1000, -1)},
+		{name: "negative_pid_min_int32", raw: encodeOpenBSDPeerCred(1000, 1000, math.MinInt32)},
+		{name: "sentinel_uid_max_uint32", raw: encodeOpenBSDPeerCred(math.MaxUint32, 1000, 42)},
+		{name: "sentinel_gid_max_uint32", raw: encodeOpenBSDPeerCred(1000, math.MaxUint32, 42)},
+		{name: "sentinel_uid_and_gid", raw: encodeOpenBSDPeerCred(math.MaxUint32, math.MaxUint32, 42)},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if cred, err := decodeOpenBSDSockPeerCred(tc.raw); err == nil {
+				t.Fatalf("%s: expected fail-closed error, got cred=%+v", tc.name, cred)
+			}
+		})
+	}
 }

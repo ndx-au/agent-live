@@ -3,7 +3,6 @@
 package uds
 
 import (
-	"encoding/binary"
 	"fmt"
 
 	"golang.org/x/sys/unix"
@@ -20,17 +19,8 @@ func extractPeerCredFD(fd int) (PeerCred, error) {
 	if err != nil {
 		return PeerCred{}, fmt.Errorf("getsockopt SO_PEERCRED: %w", err)
 	}
-	uid := binary.NativeEndian.Uint32(mreq.Multiaddr[0:4])
-	gid := binary.NativeEndian.Uint32(mreq.Multiaddr[4:8])
-	rawPID := int32(binary.NativeEndian.Uint32(mreq.Multiaddr[8:12]))
-
-	cred := PeerCred{
-		UID: uid,
-		GID: gid,
+	if mreq == nil {
+		return PeerCred{}, fmt.Errorf("SO_PEERCRED returned nil sockpeercred buffer")
 	}
-	if rawPID > 0 {
-		p := uint32(rawPID)
-		cred.PID = &p
-	}
-	return cred, nil
+	return decodeOpenBSDSockPeerCred(mreq.Multiaddr[:openBSDSockPeerCredSize])
 }

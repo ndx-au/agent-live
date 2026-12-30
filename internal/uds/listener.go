@@ -179,11 +179,16 @@ func validateParentDirStat(dir string, st unix.Stat_t, wantUID uint32, sharedGro
 }
 
 func ensureAndOpenSecureParentDir(parentDir string, sharedGroup bool, groupID *uint32, wantUID uint32) (int, error) {
+	return ensureAndOpenSecureParentDirWithHook(parentDir, sharedGroup, groupID, wantUID, nil)
+}
+
+func ensureAndOpenSecureParentDirWithHook(parentDir string, sharedGroup bool, groupID *uint32, wantUID uint32, beforeMkdir func()) (int, error) {
 	desiredMode := os.FileMode(0o700)
 	if sharedGroup {
 		desiredMode = 0o750
 	}
 
+	created := false
 	fi, err := os.Lstat(parentDir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -195,19 +200,14 @@ func ensureAndOpenSecureParentDir(parentDir string, sharedGroup bool, groupID *u
 				return -1, fmt.Errorf("create ancestor directory %q: %w", ancestor, mkErr)
 			}
 		}
-		if mkErr := os.Mkdir(parentDir, desiredMode); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+		if beforeMkdir != nil {
+			beforeMkdir()
+		}
+		mkErr := os.Mkdir(parentDir, desiredMode)
+		if mkErr == nil {
+			created = true
+		} else if !errors.Is(mkErr, os.ErrExist) {
 			return -1, fmt.Errorf("create parent directory %q: %w", parentDir, mkErr)
-		}
-		if chErr := os.Chmod(parentDir, desiredMode); chErr != nil {
-			return -1, fmt.Errorf("chmod parent directory %q to %04o: %w", parentDir, desiredMode, chErr)
-		}
-		if sharedGroup && groupID != nil {
-			if ownErr := os.Chown(parentDir, -1, int(*groupID)); ownErr != nil {
-				return -1, fmt.Errorf("chown parent directory %q to gid %d: %w", parentDir, *groupID, ownErr)
-			}
-			if chErr := os.Chmod(parentDir, desiredMode); chErr != nil {
-				return -1, fmt.Errorf("re-chmod parent directory %q to %04o: %w", parentDir, desiredMode, chErr)
-			}
 		}
 	} else if fi.Mode()&os.ModeSymlink != 0 {
 		return -1, fmt.Errorf("%w: parent directory %q is a symlink", ErrInsecureParentDir, parentDir)
@@ -229,6 +229,38 @@ func ensureAndOpenSecureParentDir(parentDir string, sharedGroup bool, groupID *u
 		_ = unix.Close(fd)
 		return -1, fmt.Errorf("fstat parent directory %q: %w", parentDir, err)
 	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("%w: %q is not a directory", ErrInsecureParentDir, parentDir)
+	}
+	if uint32(st.Uid) != wantUID {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("%w: parent directory %q owned by uid %d, want %d", ErrInsecureParentDir, parentDir, st.Uid, wantUID)
+	}
+
+	// Only apply FD-based Fchown/Fchmod when we created parentDir ourselves
+	// (never on pre-existing dirs or os.ErrExist races) and never weaken or
+	// silently sanitize an unexpectedly permissive directory.
+	if created {
+		perm := uint32(st.Mode) & 0o7777
+		if perm&^(uint32(desiredMode)|unix.S_ISGID) == 0 {
+			if sharedGroup && groupID != nil {
+				if ownErr := unix.Fchown(fd, -1, int(*groupID)); ownErr != nil {
+					_ = unix.Close(fd)
+					return -1, fmt.Errorf("fchown parent directory %q to gid %d: %w", parentDir, *groupID, ownErr)
+				}
+			}
+			if chErr := unix.Fchmod(fd, uint32(desiredMode)); chErr != nil {
+				_ = unix.Close(fd)
+				return -1, fmt.Errorf("fchmod parent directory %q to %04o: %w", parentDir, desiredMode, chErr)
+			}
+			if err := unix.Fstat(fd, &st); err != nil {
+				_ = unix.Close(fd)
+				return -1, fmt.Errorf("fstat parent directory %q after fchmod: %w", parentDir, err)
+			}
+		}
+	}
+
 	if err := validateParentDirStat(parentDir, st, wantUID, sharedGroup); err != nil {
 		_ = unix.Close(fd)
 		return -1, err
