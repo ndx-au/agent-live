@@ -1,11 +1,11 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T01:38:11Z",
+  "reconciled_at": "2026-12-30T01:49:15Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "9709cb515f10fbf07203a4a84eeb1d56cf712591c5c845a793376f6ce583482e",
   "fetch_complete": true,
-  "earliest_eligible_slice": "P01-S04",
+  "earliest_eligible_slice": null,
   "anomalies": [],
   "phases": {
     "P00": {
@@ -95,10 +95,10 @@
     "P01": {
       "milestone": "M1",
       "title": "Hardened AF_UNIX gRPC Server, Default-ON Ed25519 Auth, Peer Credentials & Graceful Drain",
-      "status": "in_progress",
-      "complete": false,
+      "status": "complete",
+      "complete": true,
       "mapped": true,
-      "integrated_acceptance_passed": false,
+      "integrated_acceptance_passed": true,
       "anomalies": [],
       "required_slices": [
         {
@@ -167,13 +167,14 @@
             "P01-S03"
           ],
           "independent_verification": true,
-          "state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-30T01:38:10Z",
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T01:49:03Z",
           "evidence_links": [
             "https://github.com/ndx-au/agent-live/issues/9#issuecomment-8205750236",
             "https://github.com/ndx-au/agent-live/issues/9#issuecomment-8206077452",
-            "https://github.com/ndx-au/agent-live/issues/9#issuecomment-8206323706"
+            "https://github.com/ndx-au/agent-live/issues/9#issuecomment-8206323706",
+            "https://github.com/ndx-au/agent-live/issues/9#issuecomment-8206550222"
           ],
           "blocking_links": [],
           "anomalies": []
