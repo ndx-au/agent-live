@@ -1,0 +1,306 @@
+package grpcserver
+
+import (
+	"context"
+	"runtime"
+	"strings"
+	"time"
+
+	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
+	"github.com/ndx-au/agent-live/internal/hub"
+	"github.com/ndx-au/agent-live/internal/uds"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type chatService struct {
+	agentlivev1.UnimplementedChatServiceServer
+	server *Server
+}
+
+func checkLocalPeerOnly(peer string) error {
+	if strings.TrimSpace(peer) != "" {
+		return status.Error(codes.Unimplemented, "remote --peer federation is not enabled in M1")
+	}
+	return nil
+}
+
+func originFromContext(ctx context.Context) (hub.Origin, error) {
+	cred, ok := uds.PeerCredFromContext(ctx)
+	if !ok {
+		return hub.Origin{}, status.Error(codes.Unauthenticated, "missing kernel peer credentials")
+	}
+	var keyID string
+	if p, ok := principalFromContext(ctx); ok {
+		keyID = p.KeyID
+	}
+	return hub.Origin{
+		Type:  hub.OriginLocal,
+		UID:   cred.UID,
+		PID:   cred.PID,
+		KeyID: keyID,
+	}, nil
+}
+
+func (c *chatService) Post(ctx context.Context, req *agentlivev1.PostRequest) (*agentlivev1.PostResponse, error) {
+	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
+		return nil, err
+	}
+	origin, err := originFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	kind, err := protoKindToHub(req.GetKind())
+	if err != nil {
+		return nil, hubErrToStatus(err)
+	}
+	resp, err := c.server.hub.Post(hub.PostRequest{
+		Room:    req.GetRoom(),
+		From:    req.GetFrom(),
+		To:      req.GetTo(),
+		Text:    req.GetText(),
+		Kind:    kind,
+		ReplyTo: req.GetReplyTo(),
+		OpID:    req.GetOpId(),
+		Note:    req.GetNote(),
+		Leave:   req.GetLeave(),
+		Origin:  origin,
+	})
+	if err != nil {
+		return nil, hubErrToStatus(err)
+	}
+	return &agentlivev1.PostResponse{
+		Message:      hubMessageToProto(resp.Message),
+		EpochId:      resp.EpochID,
+		Deduplicated: resp.Deduplicated,
+		DeliveredTo:  uint32(resp.DeliveredTo),
+		Peers:        hubPeersToProto(resp.Peers),
+	}, nil
+}
+
+func (c *chatService) Read(ctx context.Context, req *agentlivev1.ReadRequest) (*agentlivev1.ReadResponse, error) {
+	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
+		return nil, err
+	}
+	resp, err := c.server.hub.Read(hub.ReadRequest{
+		Room:          req.GetRoom(),
+		Since:         req.GetSince(),
+		FromLatest:    req.GetFromLatest(),
+		Limit:         int(req.GetLimit()),
+		ExpectedEpoch: req.GetExpectedEpoch(),
+	})
+	if err != nil {
+		return nil, hubErrToStatus(err)
+	}
+	return &agentlivev1.ReadResponse{
+		Status:      hubStatusToProto(resp.Status),
+		EpochId:     resp.EpochID,
+		Room:        resp.Room,
+		OldestSeq:   resp.OldestSeq,
+		LatestSeq:   resp.LatestSeq,
+		NextSeq:     resp.NextSeq,
+		Evicted:     resp.Evicted,
+		CursorReset: resp.CursorReset,
+		HasMore:     resp.HasMore,
+		Messages:    hubMessagesToProto(resp.Messages),
+		Peers:       hubPeersToProto(resp.Peers),
+	}, nil
+}
+
+func (c *chatService) Tail(ctx context.Context, req *agentlivev1.TailRequest) (*agentlivev1.TailResponse, error) {
+	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
+		return nil, err
+	}
+	resp, err := c.server.hub.Tail(hub.TailRequest{
+		Room:  req.GetRoom(),
+		Limit: int(req.GetLimit()),
+	})
+	if err != nil {
+		return nil, hubErrToStatus(err)
+	}
+	return &agentlivev1.TailResponse{
+		Status:      hubStatusToProto(resp.Status),
+		EpochId:     resp.EpochID,
+		Room:        resp.Room,
+		OldestSeq:   resp.OldestSeq,
+		LatestSeq:   resp.LatestSeq,
+		NextSeq:     resp.NextSeq,
+		Evicted:     resp.Evicted,
+		CursorReset: resp.CursorReset,
+		HasMore:     resp.HasMore,
+		Messages:    hubMessagesToProto(resp.Messages),
+		Peers:       hubPeersToProto(resp.Peers),
+	}, nil
+}
+
+func (c *chatService) Wait(ctx context.Context, req *agentlivev1.WaitRequest) (*agentlivev1.WaitResponse, error) {
+	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
+		return nil, err
+	}
+	origin, err := originFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.server.hub.Wait(ctx, hub.WaitRequest{
+		Rooms:            protoCursorsToHub(req.GetRooms()),
+		From:             req.GetFrom(),
+		ExpectedEpoch:    req.GetExpectedEpoch(),
+		Timeout:          time.Duration(req.GetTimeoutMs()) * time.Millisecond,
+		Limit:            int(req.GetLimit()),
+		ExcludeFrom:      req.GetExcludeFrom(),
+		OnlyTo:           req.GetOnlyTo(),
+		IncludeBroadcast: req.GetIncludeBroadcast(),
+		Note:             req.GetNote(),
+		Origin:           origin,
+	})
+	if err != nil {
+		return nil, hubErrToStatus(err)
+	}
+	cursors := make(map[string]*agentlivev1.RoomCursorState, len(resp.Cursors))
+	for name, cs := range resp.Cursors {
+		cursors[name] = hubCursorStateToProto(cs)
+	}
+	return &agentlivev1.WaitResponse{
+		Status:      hubStatusToProto(resp.Status),
+		EpochId:     resp.EpochID,
+		Room:        resp.Room,
+		OldestSeq:   resp.OldestSeq,
+		LatestSeq:   resp.LatestSeq,
+		NextSeq:     resp.NextSeq,
+		Evicted:     resp.Evicted,
+		CursorReset: resp.CursorReset,
+		HasMore:     resp.HasMore,
+		Messages:    hubMessagesToProto(resp.Messages),
+		Peers:       hubPeersToProto(resp.Peers),
+		Cursors:     cursors,
+	}, nil
+}
+
+func (c *chatService) Watch(req *agentlivev1.WatchRequest, stream grpc.ServerStreamingServer[agentlivev1.WatchEvent]) error {
+	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
+		return err
+	}
+	ctx := stream.Context()
+	origin, err := originFromContext(ctx)
+	if err != nil {
+		return err
+	}
+	err = c.server.hub.Watch(ctx, hub.WatchRequest{
+		Rooms:            protoCursorsToHub(req.GetRooms()),
+		From:             req.GetFrom(),
+		ExpectedEpoch:    req.GetExpectedEpoch(),
+		ExcludeFrom:      req.GetExcludeFrom(),
+		OnlyTo:           req.GetOnlyTo(),
+		IncludeBroadcast: req.GetIncludeBroadcast(),
+		Note:             req.GetNote(),
+		Origin:           origin,
+	}, func(ev hub.WatchEvent) error {
+		return stream.Send(hubWatchEventToProto(ev))
+	})
+	return hubErrToStatus(err)
+}
+
+func (c *chatService) ListRooms(ctx context.Context, req *agentlivev1.ListRoomsRequest) (*agentlivev1.ListRoomsResponse, error) {
+	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
+		return nil, err
+	}
+	resp := c.server.hub.ListRooms()
+	rooms := make([]*agentlivev1.RoomSummary, len(resp.Rooms))
+	for i, r := range resp.Rooms {
+		rooms[i] = &agentlivev1.RoomSummary{
+			Room:          r.Room,
+			Count:         uint32(r.Count),
+			OldestSeq:     r.OldestSeq,
+			LatestSeq:     r.LatestSeq,
+			PeerCount:     uint32(r.PeerCount),
+			IdleMs:        uint64(r.IdleMS),
+			BufferedBytes: uint64(r.BufferedBytes),
+		}
+	}
+	return &agentlivev1.ListRoomsResponse{
+		EpochId: resp.EpochID,
+		Rooms:   rooms,
+	}, nil
+}
+
+func (c *chatService) Who(ctx context.Context, req *agentlivev1.WhoRequest) (*agentlivev1.WhoResponse, error) {
+	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
+		return nil, err
+	}
+	resp, err := c.server.hub.Who(req.GetRoom())
+	if err != nil {
+		return nil, hubErrToStatus(err)
+	}
+	return &agentlivev1.WhoResponse{
+		EpochId: resp.EpochID,
+		Room:    resp.Room,
+		Peers:   hubPeersToProto(resp.Peers),
+	}, nil
+}
+
+func (c *chatService) Leave(ctx context.Context, req *agentlivev1.LeaveRequest) (*agentlivev1.LeaveResponse, error) {
+	origin, err := originFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.server.hub.Leave(hub.LeaveRequest{
+		Room:   req.GetRoom(),
+		From:   req.GetFrom(),
+		Origin: origin,
+	})
+	if err != nil {
+		return nil, hubErrToStatus(err)
+	}
+	return &agentlivev1.LeaveResponse{
+		Removed: resp.Removed,
+		EpochId: resp.EpochID,
+	}, nil
+}
+
+func (c *chatService) Clear(ctx context.Context, req *agentlivev1.ClearRequest) (*agentlivev1.ClearResponse, error) {
+	resp, err := c.server.hub.Clear(hub.ClearRequest{
+		Room: req.GetRoom(),
+		All:  req.GetAll(),
+	})
+	if err != nil {
+		return nil, hubErrToStatus(err)
+	}
+	return &agentlivev1.ClearResponse{
+		ClearedRooms:    uint32(resp.ClearedRooms),
+		ClearedMessages: resp.ClearedMessages,
+		EpochId:         resp.EpochID,
+	}, nil
+}
+
+func (c *chatService) Status(ctx context.Context, req *agentlivev1.StatusRequest) (*agentlivev1.StatusResponse, error) {
+	if err := checkLocalPeerOnly(req.GetPeer()); err != nil {
+		return nil, err
+	}
+	snap := c.server.hub.Health()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+
+	authReq := c.server.AuthRequired()
+	authMode := "ed25519"
+	if !authReq {
+		authMode = "insecure-no-auth"
+	}
+	endpoints := append([]string(nil), c.server.cfg.Endpoints...)
+	return &agentlivev1.StatusResponse{
+		Version:          c.server.cfg.Version,
+		EpochId:          snap.EpochID,
+		AuthRequired:     authReq,
+		AuthMode:         authMode,
+		Endpoints:        endpoints,
+		ActiveRooms:      uint32(snap.ActiveRooms),
+		BufferedMessages: snap.BufferedMessages,
+		BufferedBytes:    uint64(snap.BufferedBytes),
+		ActiveWaiters:    uint32(snap.ActiveWaiters),
+		ActivePeers:      uint32(snap.ActivePeers),
+		EvictionsTotal:   snap.EvictionsTotal,
+		DedupHitsTotal:   snap.DedupHitsTotal,
+		UptimeMs:         uint64(snap.UptimeMS),
+		HeapAllocBytes:   ms.HeapAlloc,
+	}, nil
+}
