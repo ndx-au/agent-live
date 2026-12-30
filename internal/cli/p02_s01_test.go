@@ -35,10 +35,10 @@ func TestSecretPatternGuardAllRulesAndKnownBad3f(t *testing.T) {
 	slackTok := "xoxb-" + "1234567890-abcdef"
 
 	cases := []struct {
-		name      string
-		text      string
-		secret    string
-		wantRule  string
+		name     string
+		text     string
+		secret   string
+		wantRule string
 	}{
 		{"pem_openssh", "key:\n" + pemHeader + "\nbody", pemHeader, "pem_private_key"},
 		{"pem_pkcs8", "header: " + pemPKCS8, pemPKCS8, "pem_private_key"},

@@ -479,20 +479,7 @@ func TestAllRoutes_TCPAndUDS_FullFlow(t *testing.T) {
 	}()
 
 	// Wait until bob is listening.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		who, _ := th.hub.Who("dev")
-		listening := false
-		for _, p := range who.Peers {
-			if p.From == "bob" && p.State == hub.PresenceListening {
-				listening = true
-			}
-		}
-		if listening {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForHTTPPeerPresence(t, th.hub, "dev", "bob", true, hub.PresenceListening, 2*time.Second)
 
 	// Post unrelated message to carol (should NOT wake bob).
 	th.doReq(th.tcpClient, th.tcpBase, http.MethodPost, "/v1/rooms/dev/messages", []byte(`{"from":"alice","to":"carol","text":"noise for carol"}`), th.kpAll, nil)

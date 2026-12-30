@@ -299,20 +299,7 @@ func TestSSE_EvictedResetAndInvalidLastEventID(t *testing.T) {
 	resp3, r3 := th.openSSE(ctx3, th.tcpClient, th.tcpBase, "/v1/rooms/dev/stream?from=w-clear&from_latest=true", th.kpAll, "")
 	defer resp3.Body.Close()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		who, _ := th.hub.Who("dev")
-		found := false
-		for _, p := range who.Peers {
-			if p.From == "w-clear" && p.State == hub.PresenceListening {
-				found = true
-			}
-		}
-		if found {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForHTTPPeerPresence(t, th.hub, "dev", "w-clear", true, hub.PresenceListening, 2*time.Second)
 
 	if _, err := th.hub.Clear(hub.ClearRequest{Room: "dev"}); err != nil {
 		t.Fatalf("hub.Clear: %v", err)
@@ -431,40 +418,12 @@ func TestKnownBad_AbruptDisconnectDropsListeningPresence(t *testing.T) {
 		waitErrCh <- err
 	}()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		who, _ := th.hub.Who("dev")
-		listening := false
-		for _, p := range who.Peers {
-			if p.From == "wait-abort-peer" && p.State == hub.PresenceListening {
-				listening = true
-			}
-		}
-		if listening {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForHTTPPeerPresence(t, th.hub, "dev", "wait-abort-peer", true, hub.PresenceListening, 2*time.Second)
 
 	waitCancel()
 	<-waitErrCh
 
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		who, _ := th.hub.Who("dev")
-		present := false
-		for _, p := range who.Peers {
-			if p.From == "wait-abort-peer" {
-				present = true
-			}
-		}
-		if !present {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	who, _ := th.hub.Who("dev")
-	t.Fatalf("wait-abort-peer still present after abrupt disconnect: %+v", who.Peers)
+	waitForHTTPPeerPresence(t, th.hub, "dev", "wait-abort-peer", false, "", 2*time.Second)
 }
 
 // Known-bad control (OPS-01): Shutdown(ctx) transitions /v1/health to 503,

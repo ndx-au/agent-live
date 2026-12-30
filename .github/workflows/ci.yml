@@ -34,6 +34,15 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Check gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files detected (run gofmt -w .):" >&2
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+          fi
+
       - name: Verify go.mod and go.sum are tidy
         run: |
           go mod tidy
@@ -68,7 +77,7 @@ jobs:
           CGO_ENABLED=0 go build ./gen/agentlive/v1/...
 
       - name: Run repository workflow tests
-        run: python3 -m unittest discover -s tests
+        run: python3 -m unittest discover -s tests -v
 
       - name: Public repository hygiene check
         run: |

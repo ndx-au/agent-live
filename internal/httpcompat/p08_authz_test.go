@@ -22,19 +22,21 @@ func waitForHTTPPeerPresence(t *testing.T, h *hub.Hub, room, from string, wantPr
 	for time.Now().Before(deadline) {
 		who, err := h.Who(room)
 		if err == nil {
-			found := false
-			var got hub.PresenceState
+			anyFound := false
+			matched := false
 			for _, p := range who.Peers {
 				if p.From == from {
-					found = true
-					got = p.State
-					break
+					anyFound = true
+					if wantState == "" || p.State == wantState {
+						matched = true
+						break
+					}
 				}
 			}
-			if wantPresent && found && (wantState == "" || got == wantState) {
+			if wantPresent && matched {
 				return
 			}
-			if !wantPresent && !found {
+			if !wantPresent && !anyFound {
 				return
 			}
 		}

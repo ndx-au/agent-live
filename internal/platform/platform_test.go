@@ -707,20 +707,24 @@ func TestDeployTemplatesAuditAndRegressionControls(t *testing.T) {
 
 		// Known-bad control (Issue #15): hardening directive regression MUST fail audit.
 		regressions := []struct {
-			name    string
-			mutate  func(string) string
+			name   string
+			mutate func(string) string
 		}{
 			{
 				name:   "omit_NoNewPrivileges",
 				mutate: func(s string) string { return strings.ReplaceAll(s, "NoNewPrivileges=yes", "") },
 			},
 			{
-				name:   "omit_RestrictAddressFamilies",
-				mutate: func(s string) string { return strings.ReplaceAll(s, "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", "") },
+				name: "omit_RestrictAddressFamilies",
+				mutate: func(s string) string {
+					return strings.ReplaceAll(s, "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", "")
+				},
 			},
 			{
-				name:   "non_empty_AmbientCapabilities",
-				mutate: func(s string) string { return strings.ReplaceAll(s, "AmbientCapabilities=", "AmbientCapabilities=CAP_NET_BIND_SERVICE") },
+				name: "non_empty_AmbientCapabilities",
+				mutate: func(s string) string {
+					return strings.ReplaceAll(s, "AmbientCapabilities=", "AmbientCapabilities=CAP_NET_BIND_SERVICE")
+				},
 			},
 			{
 				name:   "wrong_Type_simple",

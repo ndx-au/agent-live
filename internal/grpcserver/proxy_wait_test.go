@@ -30,17 +30,18 @@ type fakeWaitBroker struct {
 	ln       net.Listener
 	srv      *http.Server
 
-	mu         sync.Mutex
-	rooms      map[string][]pnx1MessageJSON
-	notifyCh   chan struct{}
-	nextNonce  atomic.Uint64
-	nonces     map[string]bool
-	epochID    string
-	remoteID   brokerclient.ID
-	remoteNDI  string
-	localNDI   string
-	waitCalls  []string
-	waitNotify sync.Mutex
+	mu             sync.Mutex
+	rooms          map[string][]pnx1MessageJSON
+	notifyCh       chan struct{}
+	nextNonce      atomic.Uint64
+	nonces         map[string]bool
+	epochID        string
+	remoteID       brokerclient.ID
+	remoteNDI      string
+	localNDI       string
+	waitCalls      []string
+	waitNotify     sync.Mutex
+	blockingWaitCh chan string
 }
 
 func startFakeWaitBroker(t *testing.T) *fakeWaitBroker {
@@ -61,15 +62,16 @@ func startFakeWaitBroker(t *testing.T) *fakeWaitBroker {
 	remoteNDI := brokerclient.FormatDeviceID(remoteID)
 
 	fb := &fakeWaitBroker{
-		sockPath:  sock,
-		ln:        ln,
-		rooms:     make(map[string][]pnx1MessageJSON),
-		notifyCh:  make(chan struct{}),
-		nonces:    make(map[string]bool),
-		epochID:   "epoch-fake-1",
-		remoteID:  remoteID,
-		remoteNDI: remoteNDI,
-		localNDI:  localNDI,
+		sockPath:       sock,
+		ln:             ln,
+		rooms:          make(map[string][]pnx1MessageJSON),
+		notifyCh:       make(chan struct{}),
+		nonces:         make(map[string]bool),
+		epochID:        "epoch-fake-1",
+		remoteID:       remoteID,
+		remoteNDI:      remoteNDI,
+		localNDI:       localNDI,
+		blockingWaitCh: make(chan string, 32),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/broker/v1/identity", fb.handleIdentity)
@@ -222,6 +224,10 @@ func (f *fakeWaitBroker) handleCall(w http.ResponseWriter, r *http.Request) {
 		}
 
 		rem := time.Until(deadline)
+		select {
+		case f.blockingWaitCh <- room:
+		default:
+		}
 		timer := time.NewTimer(rem)
 		select {
 		case <-r.Context().Done():
@@ -279,10 +285,18 @@ func TestBrokerProxyMultiRoomWaitAndWatchF03(t *testing.T) {
 	}
 
 	// 2. Blocking budget sharing when timeout <= 1.5s: quiet room 1 must NOT starve room 2
-	//    when a message arrives in room 2 at t=150ms.
+	//    when a message arrives in room 2 while room 1 is actively blocking.
+	for len(fb.blockingWaitCh) > 0 {
+		<-fb.blockingWaitCh
+	}
+	postDone := make(chan struct{})
 	go func() {
-		time.Sleep(150 * time.Millisecond)
-		fb.Post("ready-b", "bob", "ready-2-live")
+		defer close(postDone)
+		select {
+		case <-fb.blockingWaitCh:
+			fb.Post("ready-b", "bob", "ready-2-live")
+		case <-ctx.Done():
+		}
 	}()
 	resp, err = proxy.Wait(ctx, &agentlivev1.WaitRequest{
 		Peer: "peer-b",
@@ -293,6 +307,7 @@ func TestBrokerProxyMultiRoomWaitAndWatchF03(t *testing.T) {
 		From:      "alice",
 		TimeoutMs: 1500,
 	})
+	<-postDone
 	if err != nil {
 		t.Fatalf("Wait 2 (live): %v", err)
 	}
@@ -330,9 +345,10 @@ func TestBrokerProxyMultiRoomWaitAndWatchF03(t *testing.T) {
 	watchCtx, watchCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer watchCancel()
 	evCh := make(chan *agentlivev1.WatchEvent, 4)
+	watchDone := make(chan error, 1)
 	watchStart := time.Now()
 	go func() {
-		_ = proxy.Watch(watchCtx, &agentlivev1.WatchRequest{
+		watchDone <- proxy.Watch(watchCtx, &agentlivev1.WatchRequest{
 			Peer: "peer-b",
 			Rooms: []*agentlivev1.RoomCursor{
 				{Room: "watch-a", Since: 0},
@@ -368,6 +384,11 @@ func TestBrokerProxyMultiRoomWaitAndWatchF03(t *testing.T) {
 		}
 	case <-time.After(1500 * time.Millisecond):
 		t.Fatal("timed out waiting for live watch-a event")
+	}
+	select {
+	case <-watchDone:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timed out waiting for proxy.Watch goroutine exit after cancellation")
 	}
 }
 

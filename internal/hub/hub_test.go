@@ -40,6 +40,23 @@ func newFakeClock(start time.Time) *fakeClock {
 	return &fakeClock{now: start.UTC()}
 }
 
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		<-ticker.C
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("timed out after %s waiting for %s", timeout, desc)
+}
+
 func (fc *fakeClock) Now() time.Time {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
@@ -522,6 +539,7 @@ func TestIdempotencyLRUAuthAndUnauthLoopback(t *testing.T) {
 
 	// Start a waiter to prove idempotent replay fires ZERO extra wakeups.
 	woke := make(chan hub.WaitResponse, 1)
+	waitErr := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -531,13 +549,13 @@ func TestIdempotencyLRUAuthAndUnauthLoopback(t *testing.T) {
 			Timeout: 30 * time.Second,
 			Origin:  localOrigin(1000, 99, "pi"),
 		})
-		if err == nil {
-			woke <- r
+		if err != nil {
+			waitErr <- err
+			return
 		}
+		woke <- r
 	}()
-	for h.Health().ActiveWaiters == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitUntil(t, 2*time.Second, "dedup waiter active", func() bool { return h.Health().ActiveWaiters > 0 })
 
 	p1Dup, err := h.Post(hub.PostRequest{Room: "dedup", From: "alice-renamed", Text: "modified", OpID: "op-1", Origin: localA})
 	if err != nil {
@@ -555,6 +573,14 @@ func TestIdempotencyLRUAuthAndUnauthLoopback(t *testing.T) {
 	case <-time.After(40 * time.Millisecond):
 	}
 	cancel()
+	select {
+	case err := <-waitErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("dedup waiter after cancel: got %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dedup waiter did not exit after cancel")
+	}
 
 	// 2. Authenticated ndx_ip and loopback origins deduplicate on (origin_principal, op_id) regardless of `from`.
 	pn1, err := h.Post(hub.PostRequest{Room: "dedup", From: "r1", Text: "remote", OpID: "op-r", Origin: ndxPeer})
@@ -655,9 +681,7 @@ func TestTwoPhasePresenceStateMachineAndRemoteFR14(t *testing.T) {
 			waitDone <- r
 		}
 	}()
-	for h.Health().ActiveWaiters == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitUntil(t, 2*time.Second, "alice listening waiter active", func() bool { return h.Health().ActiveWaiters > 0 })
 
 	who1, err := h.Who("pres")
 	if err != nil {
@@ -736,9 +760,7 @@ func TestTwoPhasePresenceStateMachineAndRemoteFR14(t *testing.T) {
 			waitTO <- r
 		}
 	}()
-	for fc.PendingTimers() == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitUntil(t, 2*time.Second, "timeout wait timer pending", func() bool { return fc.PendingTimers() > 0 })
 	fc.Advance(5 * time.Second)
 	toResp := <-waitTO
 	if toResp.Status != hub.StatusTimeout {
@@ -766,9 +788,7 @@ func TestTwoPhasePresenceStateMachineAndRemoteFR14(t *testing.T) {
 		})
 		abruptErr <- err
 	}()
-	for h.Health().ActiveWaiters == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitUntil(t, 2*time.Second, "abrupt cancel waiter active", func() bool { return h.Health().ActiveWaiters > 0 })
 	abort()
 	if err := <-abruptErr; !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
@@ -806,17 +826,17 @@ func TestTwoPhasePresenceStateMachineAndRemoteFR14(t *testing.T) {
 	}
 	rCtx, rCancel := context.WithCancel(context.Background())
 	defer rCancel()
+	rDone := make(chan error, 1)
 	go func() {
-		_, _ = h.Wait(rCtx, hub.WaitRequest{
+		_, err := h.Wait(rCtx, hub.WaitRequest{
 			Rooms:   []hub.RoomCursor{{Room: "remote-room", Since: 1}},
 			From:    "", // omitted in PNX1 GET /wait path
 			Timeout: 30 * time.Second,
 			Origin:  remoteOrigin,
 		})
+		rDone <- err
 	}()
-	for h.Health().ActiveWaiters == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitUntil(t, 2*time.Second, "remote ndx_ip waiter active", func() bool { return h.Health().ActiveWaiters > 0 })
 	whoR, err := h.Who("remote-room")
 	if err != nil {
 		t.Fatal(err)
@@ -825,6 +845,14 @@ func TestTwoPhasePresenceStateMachineAndRemoteFR14(t *testing.T) {
 		t.Fatalf("FR-14 remote attribution mismatch: %+v", whoR.Peers)
 	}
 	rCancel()
+	select {
+	case err := <-rDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("remote waiter after cancel: got %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("remote waiter did not exit after cancel")
+	}
 }
 
 func TestKnownBadControlsBoundsReapThenFailClosed(t *testing.T) {
@@ -987,9 +1015,7 @@ func TestClearWatchAndShutdownDrain(t *testing.T) {
 		})
 	}()
 
-	for h.Health().ActiveWaiters < 2 {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitUntil(t, 2*time.Second, "2 shutdown waiters active", func() bool { return h.Health().ActiveWaiters >= 2 })
 	h.Shutdown()
 
 	select {
@@ -1280,9 +1306,7 @@ func TestWaitClearConcurrentWithTimerExpiry(t *testing.T) {
 			}
 			done <- r
 		}()
-		for fc.PendingTimers() == 0 {
-			time.Sleep(time.Millisecond)
-		}
+		waitUntil(t, 2*time.Second, "clear-vs-timer waiter pending", func() bool { return fc.PendingTimers() > 0 })
 		// Advance timer and Clear concurrently so timer.C() and w.notify both race.
 		if _, err := h.Clear(hub.ClearRequest{Room: "clr"}); err != nil {
 			t.Fatal(err)
@@ -1649,9 +1673,7 @@ func TestOverflowEpochRotationPreservesLiveRoomsAndWakesWaiters(t *testing.T) {
 		}
 		reapWaitCh <- r
 	}()
-	for h.Health().ActiveWaiters == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitUntil(t, 2*time.Second, "reap overflow waiter active", func() bool { return h.Health().ActiveWaiters > 0 })
 	// Create 2 idle rooms + reap (2 entries), then 2 more idle rooms + reap (4 > MaxRooms=3 -> rotates!).
 	// Each advance is 2m (> RoomIdleTTL=1m) while total elapsed 4m stays well below Wait's 10m timeout.
 	for batch := 0; batch < 2; batch++ {
@@ -1803,9 +1825,7 @@ func TestActiveHandleAntiSpoofingFR46AndControl6e(t *testing.T) {
 				waitDone <- r
 			}
 		}()
-		for h.Health().ActiveWaiters == 0 {
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitUntil(t, 2*time.Second, "FR-46 listening waiter active", func() bool { return h.Health().ActiveWaiters > 0 })
 		assertAllOpsRejected(t, h, "r1", "alice", originA, hub.PresenceListening, 2, attackersAgainstA)
 		select {
 		case unexpected := <-waitDone:
@@ -1834,6 +1854,7 @@ func TestActiveHandleAntiSpoofingFR46AndControl6e(t *testing.T) {
 		waitCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		waitDone := make(chan hub.WaitResponse, 1)
+		waitErr := make(chan error, 1)
 		go func() {
 			r, err := h.Wait(waitCtx, hub.WaitRequest{
 				Rooms:   []hub.RoomCursor{{Room: "empty-room", Since: 0}},
@@ -1841,13 +1862,13 @@ func TestActiveHandleAntiSpoofingFR46AndControl6e(t *testing.T) {
 				Timeout: 30 * time.Second,
 				Origin:  originA,
 			})
-			if err == nil {
-				waitDone <- r
+			if err != nil {
+				waitErr <- err
+				return
 			}
+			waitDone <- r
 		}()
-		for h.Health().ActiveWaiters == 0 {
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitUntil(t, 2*time.Second, "empty-room waiter active", func() bool { return h.Health().ActiveWaiters > 0 })
 		if _, err := h.Post(hub.PostRequest{Room: "empty-room", From: "alice", Text: "spoof", Origin: originBDiffKey}); !errors.Is(err, hub.ErrHandleInUse) {
 			t.Fatalf("expected ErrHandleInUse in empty room, got %v", err)
 		}
@@ -1861,9 +1882,15 @@ func TestActiveHandleAntiSpoofingFR46AndControl6e(t *testing.T) {
 		}
 		// Abrupt cancel immediately drops presence -> handle becomes usable immediately!
 		cancel()
-		for h.Health().ActiveWaiters != 0 {
-			time.Sleep(5 * time.Millisecond)
+		select {
+		case err := <-waitErr:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("empty-room waiter after cancel: got %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("empty-room waiter did not exit after cancel")
 		}
+		waitUntil(t, 2*time.Second, "empty-room waiter cleared", func() bool { return h.Health().ActiveWaiters == 0 })
 		if _, err := h.Post(hub.PostRequest{Room: "empty-room", From: "alice", Text: "now-free", Origin: originBDiffKey}); err != nil {
 			t.Fatalf("expected handle available immediately after abrupt disconnect, got %v", err)
 		}

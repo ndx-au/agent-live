@@ -840,7 +840,11 @@ func TestAbruptClientDisconnectDropsPresenceImmediately(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WatchSigned bob: %v", err)
 	}
-	go func() { _, _ = ws.Recv() }()
+	watchDone := make(chan error, 1)
+	go func() {
+		_, err := ws.Recv()
+		watchDone <- err
+	}()
 
 	deadline = time.Now().Add(2 * time.Second)
 	for {
@@ -858,6 +862,11 @@ func TestAbruptClientDisconnectDropsPresenceImmediately(t *testing.T) {
 	}
 
 	_ = ccWatch.Close()
+	select {
+	case <-watchDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch Recv goroutine did not exit after abrupt disconnect")
+	}
 	deadline = time.Now().Add(1 * time.Second)
 	for {
 		who, err := obs.Who(ctx, &agentlivev1.WhoRequest{Room: "presence-room"})

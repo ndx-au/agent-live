@@ -151,7 +151,11 @@ func TestHubConcurrencyRaceAndZeroGoroutineLeaks(t *testing.T) {
 			}
 		}(i)
 	}
+	sdDeadline := time.Now().Add(2 * time.Second)
 	for h.Health().ActiveWaiters < 4 {
+		if time.Now().After(sdDeadline) {
+			t.Fatalf("timed out waiting for 4 shutdown waiters, got %d", h.Health().ActiveWaiters)
+		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	h.Shutdown()
