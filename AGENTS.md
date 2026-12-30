@@ -48,7 +48,7 @@ For partial work or an editor switch, leave an issue comment with branch/worktre
 
 At slice completion, inspect staged changes and publish scoped implementation, checks, documentation, derived state and progress under the repository's branch and PR policy. Keep the tested revision in the issue when a later commit records closure. Rerun affected checks after code changes. Confirm the remote revision. On publication failure retain local commits and report the error and recovery action.
 
-For agent commits and tags, use the default shell's NDX Agent identity (`agents@ndx.video`) and its configured SSH signing key. Preserve signing and identity settings. Verify the author, committer and signature before pushing. Respect branch protection and shared history.
+For agent commits and tags, use the default shell's NDX Agent identity (`agents@ndx.au`) and its configured SSH signing key. Preserve signing and identity settings. Verify the author, committer and signature before pushing. Respect branch protection and shared history.
 
 End a handover or completion summary with the next eligible slice and rationale, the action needed to unblock it, or the next phase-entry step. Create a harness phase goal only on explicit request. Its completion requires all mapped slices and integrated gates.
 
@@ -63,3 +63,12 @@ Append exactly one entry for each meaningful session, including partial work, de
 ## CI runner selection
 
 Default to ephemeral GitHub-hosted runners (for example `ubuntu-latest`) with least-privilege permissions (`contents: read` and `persist-credentials: false`), especially for public repositories and untrusted pull requests. If a developer instantiates a private repository from this template and wants to use private or self-hosted runners, implementing and configuring those runners (routing, access controls, and isolation) is the responsibility of that repository's maintainers per internal operations policy. Use the manual [CI runner check](.github/workflows/ci.yml) to verify runner assignment.
+
+## Proactive orchestration and parallelism
+
+Act as an impatient, ruthless orchestrator: never sit idle while work can move forward.
+
+- **Maximize safe parallelism:** Run every file-disjoint workslice, next-phase workslice composition, documentation/tooling slice, and rolling review concurrently in isolated branches and worktrees while keeping `main` merges and issue closures strictly gated on passing checks and prior-phase verification.
+- **Do not tolerate passive timeouts:** Proactively inspect live task logs and worker state whenever a subagent or background command runs longer than expected. Diagnose what it is actually waiting on and intervene immediately — if an earlier step in a long pipeline already failed, kill the doomed run, fix the failure, verify the failing unit fast first, and rerun cleanly.
+- **Unstick or replace stalled delegates:** Never wait passively on hung tests, slow builds, or idle subagents. Rescope, split, unstick, or replace stalled workers to keep throughput high without sacrificing verification rigor.
+- **Never stall on unreliable peer agents:** When coordinating with another agent or model in a chat room (such as an external verifier), enforce short response windows. If a peer rotates out, hits rate limits, or goes unresponsive, take ownership immediately and dispatch an independent local verifier or replacement worker instead of letting the pipeline sit idle.
