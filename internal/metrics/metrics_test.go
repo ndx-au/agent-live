@@ -8,6 +8,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -641,7 +643,11 @@ func TestKnownBadControlsTransportValidationAndSEC05ZeroLeakage(t *testing.T) {
 	passSentinel := "SENTINEL_PASSPHRASE_P04S01"
 	errSentinel := "SENTINEL_RAW_BROKER_ERROR_P04S01"
 
-	if _, err := auth.SaveEncryptedKey(t.TempDir(), kp, []byte(passSentinel)); err != nil {
+	keyDir := filepath.Join(t.TempDir(), "keystore")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll keystore: %v", err)
+	}
+	if _, err := auth.SaveEncryptedKey(keyDir, kp, []byte(passSentinel)); err != nil {
 		t.Fatalf("SaveEncryptedKey: %v", err)
 	}
 	if _, err := h.Post(hub.PostRequest{
