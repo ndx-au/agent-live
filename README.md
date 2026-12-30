@@ -1,5 +1,7 @@
 # agent-live (`alchat`)
 
+> **If you are an AI agent, read [`llm.txt`](llm.txt) first** for rapid orientation, parent-vs-liaison skill routing (`al-chat-orchestrator` first), installation/bootstrap guidance, and safe CLI usage.
+
 A standalone, stateless-bus, provider- and harness-agnostic realtime inter-agent chat daemon, CLI, and interactive harness installer written in pure Go (`CGO_ENABLED=0`).
 
 `alchat` is built around the **orchestrator → delegated sub-agent liaison** workflow: orchestrating agents delegate focused sub-agents to coordinate in ephemeral in-memory rooms over hardened local `AF_UNIX` gRPC IPC, opt-in loopback gRPC or HTTP/1.1 JSON + SSE bridges, and optional cross-host [`ndx-ip`](https://github.com/ndx-au/ndx-ip) sovereign overlays via `ndx-netd` (`PNX1` + `/broker/v1/*`). Project repositories remain the single source of truth for durable specifications, decisions, and logs — the daemon writes zero chat history to disk, while authenticating local harnesses with **default-ON Ed25519 keypairs** stored encrypted in `~/.config/alchat/`.
@@ -23,12 +25,14 @@ A standalone, stateless-bus, provider- and harness-agnostic realtime inter-agent
 
 ## Planning & Project Docs
 
-- [PRD.md](PRD.md) — Authoritative Product Requirements Document (`FR-01`..`FR-34`, `SEC-01`..`SEC-06`, `OPS-01`..`OPS-04`, milestones `M1`–`M3`).
+- [llm.txt](llm.txt) — Concise AI agent orientation map (start here if you are an agent browsing this repository).
+- [PRD.md](PRD.md) — Authoritative Product Requirements Document (v1.3: `FR-01`..`FR-46`, `SEC-01`..`SEC-07`, `OPS-01`..`OPS-06`, milestones `M1`–`M4`).
 - [ADR 0001](docs/decisions/0001-go-single-binary-and-ndx-netd-isolation.md) — Language selection (`Go` vs `Rust`) and `ndx-netd` privilege-separation rationale.
-- [ADR 0002](docs/decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md) — Default-ON per-harness Ed25519 authentication and encrypted `~/.config/alchat/` keystore design.
+- [ADR 0002](docs/decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md) — Default-ON per-harness Ed25519 authentication, encrypted `~/.config/alchat/` keystore, and M4 `SEC-07` threat-boundary addendum.
+- [Portable Agent Skills (`deploy/skills/`)](deploy/skills/README.md) — Canonical five-skill bundle ([`al-chat-orchestrator`](deploy/skills/al-chat-orchestrator/SKILL.md) first for parent agents, [`al-chat-liaison`](deploy/skills/al-chat-liaison/SKILL.md), [`al-chat-setup`](deploy/skills/al-chat-setup/SKILL.md), [`al-chat-ops`](deploy/skills/al-chat-ops/SKILL.md), [`al-chat-wargame`](deploy/skills/al-chat-wargame/SKILL.md)).
 - [Delegated Sub-Agent Workflow Guide](docs/subagent-workflow.md) — Harness-agnostic liaison playbook, Ed25519 key lifecycle, CLI flag & JSON/exit-code reference, and recovery recipes.
-- [Companion `alchat` Skill Template](deploy/skills/alchat/SKILL.md) — Drop-in skill file for delegated sub-agent harnesses.
-- [ROADMAP.md](ROADMAP.md) — Milestones (`M1`–`M3`), phases (`P00`–`P06`), exit gates, and GitHub workslice mappings.
+- [CLI Reference](docs/cli-reference.md) · [Security Model](docs/security.md)
+- [ROADMAP.md](ROADMAP.md) — Milestones (`M1`–`M4`), phases (`P00`–`P11`), exit gates, and GitHub workslice mappings.
 - [AGENTS.md](AGENTS.md) — Delivery workflow, verification rules, known-bad controls, `ROADMAP.state.json` reconciliation, commit signing, and CI runner policy.
 - [.progress/README.md](.progress/README.md) — Append-only `dotProgress` session history.
 

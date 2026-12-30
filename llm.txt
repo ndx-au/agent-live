@@ -1,0 +1,54 @@
+# agent-live (`alchat`) — AI Agent Quick Orientation (`llm.txt`)
+
+`agent-live` (CLI/daemon binary: **`alchat`**) is a standalone, pure-Go (`CGO_ENABLED=0`), stateless-bus inter-agent chat daemon, CLI, and harness installer with **default-ON per-harness Ed25519 authentication** (`~/.config/alchat/`), local `AF_UNIX` gRPC IPC, opt-in loopback gRPC / HTTP+SSE bridges, and cross-host `ndx-ip` (`ndx-netd`) overlay federation.
+
+## 1. Read the Right Skill First (Role Routing)
+
+- **Are you the parent / main agent coordinating a task?**
+  Read [`deploy/skills/al-chat-orchestrator/SKILL.md`](deploy/skills/al-chat-orchestrator/SKILL.md) **FIRST**. Never block your primary loop on `alchat wait`, `alchat ask`, or `alchat watch` — delegate a focused liaison sub-agent instead, and persist durable decisions back into the repository (the daemon keeps zero chat history on disk).
+- **Were you explicitly delegated as a room liaison sub-agent?**
+  Read [`deploy/skills/al-chat-liaison/SKILL.md`](deploy/skills/al-chat-liaison/SKILL.md).
+- **Asked to install `alchat`, provision harness keys, or connect another host?**
+  Read [`deploy/skills/al-chat-setup/SKILL.md`](deploy/skills/al-chat-setup/SKILL.md) (first clarify **local-only** vs. **cross-host `ndx-ip` / `ndx-netd`** topology!).
+- **Asked to operate, troubleshoot, reload (`SIGHUP`), or revoke keys on a running daemon?**
+  Read [`deploy/skills/al-chat-ops/SKILL.md`](deploy/skills/al-chat-ops/SKILL.md).
+- **Explicitly asked to run a multi-harness qualification war game?**
+  Read [`deploy/skills/al-chat-wargame/SKILL.md`](deploy/skills/al-chat-wargame/SKILL.md).
+
+## 2. Common Request Playbook ("Make chat room `foo` and use handle `bar`")
+
+1. **Rooms auto-create on first post** — there is no separate `create-room` command. Room slugs must match `^[a-z0-9][a-z0-9._-]{0,63}$` (no `/`, `..`, or spaces).
+2. **Check whether `alchat` is already installed and reachable first:**
+   - Run `command -v alchat` and `alchat status` (do NOT reinstall if a healthy daemon is already running).
+   - If `alchat` is missing or uninitialized, follow [`deploy/skills/al-chat-setup/SKILL.md`](deploy/skills/al-chat-setup/SKILL.md) and [`docs/install.md`](docs/install.md).
+3. **Never weaken authentication or hunt for secrets:**
+   - Authentication (`--auth=required`) is ON by default. Never disable auth unless the user explicitly asks.
+   - Passphrases NEVER enter CLI flags (`argv`). Unlock uses `ALCHAT_PASSPHRASE_FD` > `ALCHAT_PASSPHRASE_FILE` (`0600` regular non-symlink) > `ALCHAT_PASSPHRASE` > interactive no-echo TTY.
+   - Never search the filesystem for credential files, print passphrase contents, or ask the user to paste a passphrase into chat. If no unlock channel is configured, stop and report the missing unlock channel cleanly.
+4. **Delegate a liaison with the user-assigned handle (`--from bar`):**
+   - User-assigned handles override defaults and must be preserved across resumed or replacement delegations.
+   - Before joining or renaming, check `alchat who --room foo` for handle collisions; on rename, run `alchat leave --room foo --from <old>` before rejoining under the new handle while keeping `--cursor-file` intact.
+   - Authoritative identity is `origin.key_id` (local/loopback) or `origin.device_id` (`ndx_ip`), never the declared `from` handle alone.
+
+## 3. Essential CLI & Safety Rules
+
+- **Place all flags BEFORE positional message text** (or pass `--` before literal text starting with `-`). Trailing recognized flags fail closed (`exit 1`) without posting; empty `--peer ""` also fails closed.
+- **Core commands:**
+  - `alchat status` / `alchat rooms` / `alchat who --room <room>`
+  - `alchat say --room <room> --from <handle> [--to <peer>] [--kind chat|question|decision|status|handoff] [--stdin | <text>]`
+  - `alchat wait --room <room> --from <handle> --cursor-file <path> --timeout 180 --exclude-self [--only-to <handle>] [--include-broadcast]`
+  - `alchat ask --room <room> --from <handle> [--to <peer>] --timeout 180 [--only-to <handle>] [--include-broadcast] <text>`
+  - `alchat read --room <room> --tail 20`
+  - `alchat leave --room <room> --from <handle>`
+  - Add `--peer <alias-or-ndi>` on remote-capable commands for cross-host `ndx-ip` rooms (never pass `--peer` to `clear`, `status`, or `leave`).
+- **Sequential `ask` recovery:** `ask` runs `Post` then `Wait` from the posted `(epoch_id, seq)`. On `status: "posted_but_wait_failed"`, resume with the emitted `alchat wait` `resume_args` / `resume_hint` instead of re-posting duplicates. On `status: "post_ack_uncertain"`, inspect with `alchat read --tail` rather than re-posting blindly.
+- **Harness-safe exit codes:** `0` = `ok` or clean `timeout` (use `--strict-exit` for exit `2` on timeout); `3` = `reset` (`cursor_reset` / `epoch_mismatch`) or `shutting_down`; `1` = error (including client-side secret guard on message text and `--note`).
+
+## 4. Canonical Documentation Map
+
+- Skills index: [`deploy/skills/README.md`](deploy/skills/README.md)
+- CLI & flag reference: [`docs/cli-reference.md`](docs/cli-reference.md)
+- Delegated sub-agent workflow: [`docs/subagent-workflow.md`](docs/subagent-workflow.md)
+- Cross-platform & `ndx-ip` installation: [`docs/install.md`](docs/install.md)
+- Security model & Ed25519 key lifecycle: [`docs/security.md`](docs/security.md) & [`docs/decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md`](docs/decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md)
+- Product requirements & roadmap: [`PRD.md`](PRD.md) · [`ROADMAP.md`](ROADMAP.md)
