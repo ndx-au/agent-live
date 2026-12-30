@@ -1,12 +1,14 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T06:48:57Z",
+  "reconciled_at": "2026-12-30T06:51:55Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "c38d1e960d7c17a2462abbbf710ec0dd0083909b9ec6acc5dcc1ad6247290bff",
   "fetch_complete": true,
-  "earliest_eligible_slice": null,
-  "anomalies": [],
+  "earliest_eligible_slice": "P06-S01",
+  "anomalies": [
+    "P06-S01 (#25) and P06-S03 (#27) reopened in Pass 2 after ubuntu-latest CI run 52697806600 failed TestControlMidCallCancellation/shorter_caller_deadline_aborts_promptly (F05 in phase-fix-P06.md)."
+  ],
   "phases": {
     "P00": {
       "milestone": "M1",
@@ -516,11 +518,13 @@
     "P06": {
       "milestone": "M3",
       "title": "Outbound ndx-netd Broker Client, --peer Transparent Proxy & Overlay Verification",
-      "status": "complete",
-      "complete": true,
+      "status": "in_progress",
+      "complete": false,
       "mapped": true,
-      "integrated_acceptance_passed": true,
-      "anomalies": [],
+      "integrated_acceptance_passed": false,
+      "anomalies": [
+        "Pass 2 NEEDS_FIXES (F05): ubuntu-latest CI run 52697806600 failed TestControlMidCallCancellation/shorter_caller_deadline_aborts_promptly (internal/brokerclient/client_test.go:1090); #25 and #27 reopened, F01-F04 verified fixed on #26."
+      ],
       "required_slices": [
         {
           "id": "P06-S01",
@@ -531,14 +535,17 @@
             "P05-S03",
             "P02-S04"
           ],
-          "state": "closed",
-          "state_reason": "completed",
-          "updated_at": "2026-12-30T06:02:52Z",
+          "state": "open",
+          "state_reason": "reopened",
+          "updated_at": "2026-12-30T06:51:47Z",
           "evidence_links": [
-            "https://github.com/ndx-au/agent-live/issues/25#issuecomment-8211780835"
+            "https://github.com/ndx-au/agent-live/issues/25#issuecomment-8211780835",
+            "https://github.com/ndx-au/agent-live/issues/25#issuecomment-8212813113"
           ],
           "blocking_links": [],
-          "anomalies": []
+          "anomalies": [
+            "Reopened for F05: TestControlMidCallCancellation/shorter_caller_deadline_aborts_promptly flaked under CI -race load (run 52697806600)."
+          ]
         },
         {
           "id": "P06-S02",
@@ -572,16 +579,19 @@
             "P06-S02"
           ],
           "independent_verification": true,
-          "state": "closed",
-          "state_reason": "completed",
-          "updated_at": "2026-12-30T06:48:52Z",
+          "state": "open",
+          "state_reason": "reopened",
+          "updated_at": "2026-12-30T06:51:50Z",
           "evidence_links": [
             "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8211783529",
             "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8211942731",
-            "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8212751178"
+            "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8212751178",
+            "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8212814103"
           ],
           "blocking_links": [],
-          "anomalies": []
+          "anomalies": [
+            "Awaiting F05 resolution on #25 and P06 Pass 3 verification."
+          ]
         }
       ]
     }
