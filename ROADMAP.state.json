@@ -1,9 +1,9 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T09:32:25Z",
+  "reconciled_at": "2026-12-30T09:37:44Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "46a0816151338858e27fddaf52bba459a103d6696ead0facba4c773796f8de97",
+  "roadmap_sha256": "314cbc5cd6bdb1a1e90189c5c27d4b8dd09fce9e45b45a2a7cd1e4653d9beec9",
   "fetch_complete": true,
   "earliest_eligible_slice": "P07-S03",
   "anomalies": [],
@@ -657,12 +657,77 @@
     "P08": {
       "milestone": "M4",
       "title": "Cursor Integrity, Live Revocation & Effective Authorization",
-      "status": "unplanned",
+      "status": "planned",
       "complete": false,
-      "mapped": false,
+      "mapped": true,
       "integrated_acceptance_passed": false,
       "anomalies": [],
-      "required_slices": []
+      "required_slices": [
+        {
+          "id": "P08-S01",
+          "title": "[P08-S01] Hub deleted-room high-water marks, overflow epoch rotation, and Alpha cursor compatibility",
+          "issue_number": 32,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/32",
+          "dependencies": [
+            "P07-S03"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T09:37:38Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P08-S02",
+          "title": "[P08-S02] Server-authoritative StatusResponse registry metadata, key revoke --wait-applied, and ADR 0002 SEC-07 addendum",
+          "issue_number": 33,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/33",
+          "dependencies": [
+            "P07-S03"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T09:37:40Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P08-S03",
+          "title": "[P08-S03] Live SIGHUP subscription/presence termination and ACL-filtered ListRooms across all authenticated transports",
+          "issue_number": 34,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/34",
+          "dependencies": [
+            "P08-S01",
+            "P08-S02"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T09:37:42Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P08-S04",
+          "title": "[P08-S04] Independent P08 phase-exit verification and gate review",
+          "issue_number": 35,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/35",
+          "dependencies": [
+            "P08-S01",
+            "P08-S02",
+            "P08-S03"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T09:15:02Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": [],
+          "independent_verification": true
+        }
+      ]
     },
     "P09": {
       "milestone": "M4",
