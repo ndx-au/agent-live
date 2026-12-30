@@ -7,6 +7,7 @@ import (
 	"time"
 
 	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
+	"github.com/ndx-au/agent-live/internal/auth"
 	"github.com/ndx-au/agent-live/internal/hub"
 	"github.com/ndx-au/agent-live/internal/uds"
 	"google.golang.org/grpc"
@@ -321,24 +322,39 @@ func (c *chatService) Status(ctx context.Context, req *agentlivev1.StatusRequest
 
 	authReq := c.server.AuthRequired()
 	authMode := "ed25519"
+	var (
+		registryGeneration uint64
+		registryHash       string
+		registryLoadedAt   string
+	)
 	if !authReq {
 		authMode = "insecure-no-auth"
+	} else if c.server.verifier != nil {
+		st := c.server.verifier.RegistryState()
+		registryGeneration = st.Generation
+		registryHash = st.Hash
+		if !st.LoadedAt.IsZero() {
+			registryLoadedAt = st.LoadedAt.UTC().Format(auth.KeyTimestampFormat)
+		}
 	}
 	endpoints := append([]string(nil), c.server.cfg.Endpoints...)
 	return &agentlivev1.StatusResponse{
-		Version:          c.server.cfg.Version,
-		EpochId:          snap.EpochID,
-		AuthRequired:     authReq,
-		AuthMode:         authMode,
-		Endpoints:        endpoints,
-		ActiveRooms:      uint32(snap.ActiveRooms),
-		BufferedMessages: snap.BufferedMessages,
-		BufferedBytes:    uint64(snap.BufferedBytes),
-		ActiveWaiters:    uint32(snap.ActiveWaiters),
-		ActivePeers:      uint32(snap.ActivePeers),
-		EvictionsTotal:   snap.EvictionsTotal,
-		DedupHitsTotal:   snap.DedupHitsTotal,
-		UptimeMs:         uint64(snap.UptimeMS),
-		HeapAllocBytes:   ms.HeapAlloc,
+		Version:            c.server.cfg.Version,
+		EpochId:            snap.EpochID,
+		AuthRequired:       authReq,
+		AuthMode:           authMode,
+		Endpoints:          endpoints,
+		ActiveRooms:        uint32(snap.ActiveRooms),
+		BufferedMessages:   snap.BufferedMessages,
+		BufferedBytes:      uint64(snap.BufferedBytes),
+		ActiveWaiters:      uint32(snap.ActiveWaiters),
+		ActivePeers:        uint32(snap.ActivePeers),
+		EvictionsTotal:     snap.EvictionsTotal,
+		DedupHitsTotal:     snap.DedupHitsTotal,
+		UptimeMs:           uint64(snap.UptimeMS),
+		HeapAllocBytes:     ms.HeapAlloc,
+		RegistryGeneration: registryGeneration,
+		RegistryHash:       registryHash,
+		RegistryLoadedAt:   registryLoadedAt,
 	}, nil
 }

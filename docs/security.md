@@ -1,18 +1,32 @@
 # Security Model
 
-This document describes the security controls implemented in `alchat` (`agent-live`) and verified in `M1`. See also [ADR 0002](decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md).
+This document describes the security controls and trust boundaries implemented in `alchat` (`agent-live`). See also [ADR 0002](decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md) (including its M4 / `SEC-07` addendum).
 
 ---
 
-## 1. Threat Model: Same-UID Prompt Poisoning
+## 1. Threat Model, Same-UID Custody & Principal Equivalence (`SEC-07`)
 
 On single-user developer workstations, browsers, build scripts, package managers, and multiple AI coding harnesses typically execute under the **same OS user UID**. Relying solely on `0600` Unix socket permissions and `SO_PEERCRED` would allow any untrusted or compromised same-UID process to connect to the chat bus and inject prompt-poisoning messages into every listening agent harness.
 
 `alchat` mitigates this by enforcing **default-ON per-harness Ed25519 request authentication (`--auth=required`)** on top of hardened `AF_UNIX` peer-credential checks:
 
 - Only harnesses explicitly provisioned via `alchat init` or `alchat key gen` hold a private Ed25519 keyfile and its decryption passphrase.
-- Every message and presence entry carries an immutable, server-stamped `origin` (`type`, `uid`, optional `pid`, `key_id`) so peers can verify which authorized key sent each message.
+- Every message and presence entry carries an immutable, server-stamped `origin` (`type`, `uid`, optional `pid`, `key_id`, or `device_id`) so peers can verify which authenticated principal sent each message.
 - Disabling authentication requires passing `--insecure-no-auth` explicitly on `alchat serve` (which logs a startup warning) and on clients.
+
+### 1.1 Honest Same-UID Credential Custody & Shared Batch-Passphrase Boundary
+
+- **Strict unlock vs. workstation convenience custody:** Under strict unlock (`FR-33`: interactive TTY prompt, inherited passphrase FD, or externally managed secret not left in the default workstation filesystem), unauthenticated same-UID processes without access to the passphrase cannot decrypt harness keys. By contrast, an explicit workstation convenience opt-in that stores a `0600` unlock credential file under the same OS user protects against unauthenticated socket clients lacking credential access, but does **not** guarantee credential confidentiality against arbitrary other processes executing under the **same OS user UID** with equivalent filesystem permissions.
+- **No overstated kernel isolation claims:** Kernel controls such as Linux `yama.ptrace_scope=1` restrict cross-process debugger/memory inspection (`ptrace` / `/proc/<pid>/mem`); they do **not** stop another same-UID process from opening a `0600` file owned by the same UID.
+- **Shared batch-passphrase compromise boundary:** If multiple harness keys (`keys/<key_id>.key.enc`) are encrypted with a shared passphrase, compromising that passphrase allows decrypting every keyfile protected by it, even though each `key_id` remains independently revocable in `authorized_keys.json` and independently constrained by `allowed_rooms`. Use distinct passphrases per key (`alchat key passwd --name <key_id>`) when per-harness decryption isolation is required.
+- **Server authorization independence:** Declared sender handles (`from`), runtime harness detection hints, and installer probes are untrusted selection inputs and never grant authorization. Only verified Ed25519 authentication (or verified `ndx-netd` `PNX1` peer metadata) and the daemon's loaded `authorized_keys.json` establish authenticated identity and permissions.
+
+### 1.2 Transitive Credential-Centric Principal Equivalence & `FR-46` Active-Handle Leases
+
+- **Local UDS and loopback TCP principal equivalence:** Authenticated local `AF_UNIX` UDS and authenticated loopback TCP callers share the same credential-centric authenticated ownership principal: verified `key_id`. Local UDS connections continue to enforce kernel `SO_PEERCRED` / `LOCAL_PEERCRED` / `getpeereid` admission (`--allow-uid` / `--allow-gid`) and retain immutable `origin.local.uid` (and optional `pid`) in message and presence provenance.
+- **Remote `ndx_ip` (`PNX1`) device-level accountability:** Verified remote `ndx-netd` `PNX1` callers are identified by their verified `origin.ndx_ip.device_id` (`ndi:<64-hex>`). This provides **device-level accountability** for the remote enrolled peer rather than per-harness identity on the remote host.
+- **First-claim active-presence handle lease (`FR-46`):** While an authenticated origin principal holds active presence (`listening`, `working`, or `reconnecting`) for handle `H` in room `R`, cross-origin attempts to `Post`, `Wait`, `Watch`, or `Leave` under `from = H` fail closed (`PermissionDenied` / HTTP `403`) without disturbing the active peer. This prevents active-session handle spoofing without turning `from` into a permanent namespace or authorization principal; the owning origin may still use multiple handles concurrently or rename cleanly after `Leave` or lease expiry.
+- **Authoritative origin in `--human` output:** Human-readable (`--human`) message (`read`, `tail`, `wait`, `watch`, `ask`, `say`) and presence (`who`) output displays the immutable, terminal-sanitized authoritative origin directly beside `from` (for example `handle [key:<key_id>]`, `handle [ndi:<short>]`, `handle [local:uid=<uid>]`, or `handle [loopback]`), so a spoofed or custom `--from` handle can never conceal the underlying authenticated origin. Raw JSON/NDJSON preserves the exact structured `origin` object unchanged.
 
 ---
 
@@ -26,7 +40,7 @@ On single-user developer workstations, browsers, build scripts, package managers
   - KDF: **Argon2id** (`t=3`, `m=64 MiB`, `p=4`, random 16-byte salt)
   - AEAD: **XChaCha20-Poly1305** (random 24-byte nonce, AAD bound to `alchat-key-v1:<key_id>`)
 
-**Separation invariant:** `alchat serve` reads **only** `authorized_keys.json` and never opens `keys/*.key.enc`. On dedicated system installs (`/etc/alchat`), copy only `authorized_keys.json` (`0600`) to the daemon's config directory.
+**Separation invariant (`C2` daemon isolation):** `alchat serve` reads **only** `authorized_keys.json` (and daemon config) and never opens, reads, or `stat`s `keys/*.key.enc`, client-only `<config-dir>/client.json` enrollment files, or workstation unlock credentials. On dedicated system installs (`/etc/alchat`), copy only `authorized_keys.json` (`0600`) to the daemon's config directory.
 
 `alchat serve` refuses to start (fail-closed, `exit 1`) under default `--auth=required` if `authorized_keys.json` is missing, corrupt, symlinked, group/world-readable, or has zero active (non-revoked) keys.
 
@@ -67,7 +81,7 @@ Server verification enforces:
 
 ---
 
-## 5. Room ACL Globs (`allowed_rooms`)
+## 5. Room ACL Globs (`allowed_rooms`) & `Status` Disclosure Policy
 
 Each key in `authorized_keys.json` carries an `allowed_rooms` list of glob patterns (default `["*"]`). Set room restrictions at key creation time:
 
@@ -75,16 +89,26 @@ Each key in `authorized_keys.json` carries an `allowed_rooms` list of glob patte
 alchat key gen --name docs-liaison --harness custom --rooms 'docs-*,general'
 ```
 
-Any RPC (`say`, `ask`, `wait`, `watch`, `read`, `who`, `leave`, `clear`) targeting a room outside the key's `allowed_rooms` globs is rejected server-side with `PermissionDenied` (`exit 1`).
+- **Room-scoped operations:** `allowed_rooms` governs every room-scoped operation (`say`, `ask`, `wait`, `watch`, `read`, `who`, `leave`, `rooms` filtering, and single-room `clear --room <room>`). Targeting a room outside the key's `allowed_rooms` globs is rejected server-side with `PermissionDenied` (`exit 1`).
+- **Global `clear --all`:** Requires an explicit literal `"*"` entry in `allowed_rooms` (`AllowsAllRooms`). Scoped globs or character classes (such as `proj-*` or `[0az_*]*`) do **not** authorize `clear --all`.
+- **`alchat status` metadata disclosure policy:** Authenticated `alchat status` returns daemon-wide operational metadata (version, `epoch_id`, auth mode, active endpoints, aggregate room/message/byte/waiter/peer/eviction/dedup counts, uptime, heap allocation, and loaded registry metadata `registry_generation`, `registry_hash`, `registry_loaded_at`). It discloses **zero room names, handles, message bodies, private keys, or passphrases** (`SEC-05`).
 
 ---
 
-## 6. Live Key Revocation (`SIGHUP`)
+## 6. Live Key Revocation (`SIGHUP`) & Server-Authoritative Registry Truth (`FR-39`)
 
-Revoking a key marks `revoked: true` in `authorized_keys.json`. Signaling `SIGHUP` to `alchat serve` (either directly via `alchat key revoke --name <id> --reload-pid <pid>` or through `systemctl reload` / `rcctl reload` / `launchctl kill SIGHUP`) atomically swaps the in-memory verifier table without restarting the daemon or dropping active rooms:
+The daemon tracks its currently active `authorized_keys.json` policy via three additive fields on `StatusResponse` (`alchat status`):
+
+- `registry_generation`: monotonic counter starting at `1` on first load and incrementing by `1` on every successful `SIGHUP` reload (`0` under `--insecure-no-auth`).
+- `registry_hash`: deterministic canonical SHA-256 digest (`sha256:<hex>`) over authorization-relevant public key policy (`key_id`, canonical `public_key_b64`, sorted unique `allowed_rooms`, and `revoked` flag, sorted by `key_id` and independent of JSON whitespace or formatting).
+- `registry_loaded_at`: UTC timestamp of the last successful load (empty under `--insecure-no-auth`).
+
+Revoking a key marks `revoked: true` in `authorized_keys.json`. Signaling `SIGHUP` to `alchat serve` (via `alchat key revoke --name <id> --reload-pid <pid>` or `systemctl reload` / `rcctl reload` / `launchctl kill SIGHUP`) atomically swaps the in-memory verifier table without restarting the daemon or dropping active rooms:
 
 - Subsequent requests signed by the revoked key fail immediately with `Unauthenticated` (`exit 1`).
-- If `authorized_keys.json` is malformed or has insecure permissions during a `SIGHUP` reload, `alchat serve` logs an error and retains the previous valid key table.
+- Pass `--wait-applied` alongside `--reload-pid <pid>` and an active admin `--key <admin>` (`alchat key revoke --name <target> --reload-pid <pid> --wait-applied --key <admin>`) to poll authenticated local `Status` until the daemon confirms `registry_hash == expected_registry_hash` with monotonic `registry_generation`. Output reports disk update (`disk_updated`), reload signaling (`reload_signaled`), and verified application (`applied`) separately.
+- **Malformed reload retention:** If `authorized_keys.json` is malformed, symlinked, or has insecure permissions during a `SIGHUP` reload, `alchat serve` logs the error and retains the previous valid key table with `(registry_generation, registry_hash, registry_loaded_at)` unchanged; `alchat key revoke --wait-applied` reports `applied: false` and exits `1`.
+- **Self-revocation verification limit:** Revoking the same key passed in `--key` causes the daemon to reject subsequent `Status` probes with `Unauthenticated` once the reload applies; `key revoke --wait-applied` reports `disk_updated: true`, `reload_signaled: true`, and `applied: false` with a clear diagnostic and exits `1` so the operator can verify using another active key via `alchat status`.
 
 ---
 

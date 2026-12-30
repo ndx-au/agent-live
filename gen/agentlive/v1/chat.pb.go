@@ -2373,23 +2373,26 @@ func (x *StatusRequest) GetPeer() string {
 }
 
 type StatusResponse struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	Version          string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
-	EpochId          string                 `protobuf:"bytes,2,opt,name=epoch_id,json=epochId,proto3" json:"epoch_id,omitempty"`
-	AuthRequired     bool                   `protobuf:"varint,3,opt,name=auth_required,json=authRequired,proto3" json:"auth_required,omitempty"`
-	AuthMode         string                 `protobuf:"bytes,4,opt,name=auth_mode,json=authMode,proto3" json:"auth_mode,omitempty"`
-	Endpoints        []string               `protobuf:"bytes,5,rep,name=endpoints,proto3" json:"endpoints,omitempty"`
-	ActiveRooms      uint32                 `protobuf:"varint,6,opt,name=active_rooms,json=activeRooms,proto3" json:"active_rooms,omitempty"`
-	BufferedMessages uint64                 `protobuf:"varint,7,opt,name=buffered_messages,json=bufferedMessages,proto3" json:"buffered_messages,omitempty"`
-	BufferedBytes    uint64                 `protobuf:"varint,8,opt,name=buffered_bytes,json=bufferedBytes,proto3" json:"buffered_bytes,omitempty"`
-	ActiveWaiters    uint32                 `protobuf:"varint,9,opt,name=active_waiters,json=activeWaiters,proto3" json:"active_waiters,omitempty"`
-	ActivePeers      uint32                 `protobuf:"varint,10,opt,name=active_peers,json=activePeers,proto3" json:"active_peers,omitempty"`
-	EvictionsTotal   uint64                 `protobuf:"varint,11,opt,name=evictions_total,json=evictionsTotal,proto3" json:"evictions_total,omitempty"`
-	DedupHitsTotal   uint64                 `protobuf:"varint,12,opt,name=dedup_hits_total,json=dedupHitsTotal,proto3" json:"dedup_hits_total,omitempty"`
-	UptimeMs         uint64                 `protobuf:"varint,13,opt,name=uptime_ms,json=uptimeMs,proto3" json:"uptime_ms,omitempty"`
-	HeapAllocBytes   uint64                 `protobuf:"varint,14,opt,name=heap_alloc_bytes,json=heapAllocBytes,proto3" json:"heap_alloc_bytes,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Version            string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
+	EpochId            string                 `protobuf:"bytes,2,opt,name=epoch_id,json=epochId,proto3" json:"epoch_id,omitempty"`
+	AuthRequired       bool                   `protobuf:"varint,3,opt,name=auth_required,json=authRequired,proto3" json:"auth_required,omitempty"`
+	AuthMode           string                 `protobuf:"bytes,4,opt,name=auth_mode,json=authMode,proto3" json:"auth_mode,omitempty"`
+	Endpoints          []string               `protobuf:"bytes,5,rep,name=endpoints,proto3" json:"endpoints,omitempty"`
+	ActiveRooms        uint32                 `protobuf:"varint,6,opt,name=active_rooms,json=activeRooms,proto3" json:"active_rooms,omitempty"`
+	BufferedMessages   uint64                 `protobuf:"varint,7,opt,name=buffered_messages,json=bufferedMessages,proto3" json:"buffered_messages,omitempty"`
+	BufferedBytes      uint64                 `protobuf:"varint,8,opt,name=buffered_bytes,json=bufferedBytes,proto3" json:"buffered_bytes,omitempty"`
+	ActiveWaiters      uint32                 `protobuf:"varint,9,opt,name=active_waiters,json=activeWaiters,proto3" json:"active_waiters,omitempty"`
+	ActivePeers        uint32                 `protobuf:"varint,10,opt,name=active_peers,json=activePeers,proto3" json:"active_peers,omitempty"`
+	EvictionsTotal     uint64                 `protobuf:"varint,11,opt,name=evictions_total,json=evictionsTotal,proto3" json:"evictions_total,omitempty"`
+	DedupHitsTotal     uint64                 `protobuf:"varint,12,opt,name=dedup_hits_total,json=dedupHitsTotal,proto3" json:"dedup_hits_total,omitempty"`
+	UptimeMs           uint64                 `protobuf:"varint,13,opt,name=uptime_ms,json=uptimeMs,proto3" json:"uptime_ms,omitempty"`
+	HeapAllocBytes     uint64                 `protobuf:"varint,14,opt,name=heap_alloc_bytes,json=heapAllocBytes,proto3" json:"heap_alloc_bytes,omitempty"`
+	RegistryGeneration uint64                 `protobuf:"varint,15,opt,name=registry_generation,json=registryGeneration,proto3" json:"registry_generation,omitempty"`
+	RegistryHash       string                 `protobuf:"bytes,16,opt,name=registry_hash,json=registryHash,proto3" json:"registry_hash,omitempty"`
+	RegistryLoadedAt   string                 `protobuf:"bytes,17,opt,name=registry_loaded_at,json=registryLoadedAt,proto3" json:"registry_loaded_at,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *StatusResponse) Reset() {
@@ -2518,6 +2521,27 @@ func (x *StatusResponse) GetHeapAllocBytes() uint64 {
 		return x.HeapAllocBytes
 	}
 	return 0
+}
+
+func (x *StatusResponse) GetRegistryGeneration() uint64 {
+	if x != nil {
+		return x.RegistryGeneration
+	}
+	return 0
+}
+
+func (x *StatusResponse) GetRegistryHash() string {
+	if x != nil {
+		return x.RegistryHash
+	}
+	return ""
+}
+
+func (x *StatusResponse) GetRegistryLoadedAt() string {
+	if x != nil {
+		return x.RegistryLoadedAt
+	}
+	return ""
 }
 
 var File_agentlive_v1_chat_proto protoreflect.FileDescriptor
@@ -2723,7 +2747,7 @@ const file_agentlive_v1_chat_proto_rawDesc = "" +
 	"\x10cleared_messages\x18\x02 \x01(\x04R\x0fclearedMessages\x12\x19\n" +
 	"\bepoch_id\x18\x03 \x01(\tR\aepochId\"#\n" +
 	"\rStatusRequest\x12\x12\n" +
-	"\x04peer\x18\x01 \x01(\tR\x04peer\"\x80\x04\n" +
+	"\x04peer\x18\x01 \x01(\tR\x04peer\"\x84\x05\n" +
 	"\x0eStatusResponse\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x19\n" +
 	"\bepoch_id\x18\x02 \x01(\tR\aepochId\x12#\n" +
@@ -2739,7 +2763,10 @@ const file_agentlive_v1_chat_proto_rawDesc = "" +
 	"\x0fevictions_total\x18\v \x01(\x04R\x0eevictionsTotal\x12(\n" +
 	"\x10dedup_hits_total\x18\f \x01(\x04R\x0ededupHitsTotal\x12\x1b\n" +
 	"\tuptime_ms\x18\r \x01(\x04R\buptimeMs\x12(\n" +
-	"\x10heap_alloc_bytes\x18\x0e \x01(\x04R\x0eheapAllocBytes*\xab\x01\n" +
+	"\x10heap_alloc_bytes\x18\x0e \x01(\x04R\x0eheapAllocBytes\x12/\n" +
+	"\x13registry_generation\x18\x0f \x01(\x04R\x12registryGeneration\x12#\n" +
+	"\rregistry_hash\x18\x10 \x01(\tR\fregistryHash\x12,\n" +
+	"\x12registry_loaded_at\x18\x11 \x01(\tR\x10registryLoadedAt*\xab\x01\n" +
 	"\vMessageKind\x12\x1c\n" +
 	"\x18MESSAGE_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11MESSAGE_KIND_CHAT\x10\x01\x12\x19\n" +

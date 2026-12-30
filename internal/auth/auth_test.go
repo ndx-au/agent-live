@@ -979,3 +979,405 @@ func TestAllowsAllRoomsExplicitWildcardOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestRegistryPolicyHashCanonicalAndSensitivity(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	later := now.Add(2 * time.Hour)
+
+	kpA, err := auth.GenerateKeyPair("alpha", now)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair alpha: %v", err)
+	}
+	kpA2, err := auth.GenerateKeyPair("alpha", later)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair alpha2: %v", err)
+	}
+	kpB, err := auth.GenerateKeyPair("bravo", now)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair bravo: %v", err)
+	}
+	kpC, err := auth.GenerateKeyPair("charlie", now)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair charlie: %v", err)
+	}
+
+	// Build two registries with different insertion orders, duplicate/unsorted
+	// allowed_rooms, different harness labels, and different created_at timestamps.
+	reg1 := auth.NewRegistry()
+	if _, err := reg1.Add("alpha", "claude-code", kpA.PublicKey, []string{"dev-*", "general"}, now); err != nil {
+		t.Fatalf("reg1 add alpha: %v", err)
+	}
+	if _, err := reg1.Add("bravo", "codex", kpB.PublicKey, []string{"*"}, now); err != nil {
+		t.Fatalf("reg1 add bravo: %v", err)
+	}
+
+	reg2 := &auth.Registry{
+		Version: auth.RegistryVersion,
+		Keys: []auth.AuthorizedKey{
+			{
+				KeyID:        "bravo",
+				Harness:      "different-label",
+				PublicKeyB64: base64.StdEncoding.EncodeToString(kpB.PublicKey),
+				Fingerprint:  kpB.Fingerprint,
+				CreatedAt:    later.Format(auth.KeyTimestampFormat),
+				AllowedRooms: []string{"*", "*"},
+				Revoked:      false,
+			},
+			{
+				KeyID:        "alpha",
+				Harness:      "other-harness",
+				PublicKeyB64: base64.StdEncoding.EncodeToString(kpA.PublicKey),
+				Fingerprint:  kpA.Fingerprint,
+				CreatedAt:    later.Format(auth.KeyTimestampFormat),
+				AllowedRooms: []string{"general", "dev-*", "general"},
+				Revoked:      false,
+			},
+		},
+	}
+
+	h1 := reg1.PolicyHash()
+	h2 := reg2.PolicyHash()
+	if !strings.HasPrefix(h1, "sha256:") || len(h1) != len("sha256:")+64 {
+		t.Fatalf("unexpected PolicyHash format: %q", h1)
+	}
+	if h1 != h2 {
+		t.Fatalf("PolicyHash must be canonical across key/room order and non-policy metadata:\nh1=%s\nh2=%s", h1, h2)
+	}
+
+	// Reloading minified vs pretty-printed JSON from disk produces the exact same PolicyHash.
+	cfgDir := makeSecureConfigDir(t)
+	regPath, err := auth.SaveRegistry(cfgDir, reg1)
+	if err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	loadedPretty, err := auth.LoadRegistry(cfgDir)
+	if err != nil {
+		t.Fatalf("LoadRegistry pretty: %v", err)
+	}
+	if loadedPretty.PolicyHash() != h1 {
+		t.Fatalf("loaded pretty PolicyHash mismatch: got %s want %s", loadedPretty.PolicyHash(), h1)
+	}
+	compact, err := json.Marshal(reg2)
+	if err != nil {
+		t.Fatalf("marshal compact: %v", err)
+	}
+	if err := os.WriteFile(regPath, compact, 0o600); err != nil {
+		t.Fatalf("write compact: %v", err)
+	}
+	loadedCompact, err := auth.LoadRegistry(cfgDir)
+	if err != nil {
+		t.Fatalf("LoadRegistry compact: %v", err)
+	}
+	if loadedCompact.PolicyHash() != h1 {
+		t.Fatalf("PolicyHash changed across JSON whitespace/formatting: got %s want %s", loadedCompact.PolicyHash(), h1)
+	}
+
+	// Trailing garbage in authorized_keys.json fails closed.
+	if err := os.WriteFile(regPath, append(compact, []byte(`{"extra":1}`)...), 0o600); err != nil {
+		t.Fatalf("write trailing garbage: %v", err)
+	}
+	if _, err := auth.LoadRegistry(cfgDir); !errors.Is(err, auth.ErrInvalidArgument) {
+		t.Fatalf("LoadRegistry trailing garbage: expected ErrInvalidArgument, got %v", err)
+	}
+
+	// Every policy-relevant mutation MUST change PolicyHash.
+	// 1. Key add.
+	regAdd := auth.NewRegistry()
+	_, _ = regAdd.Add("alpha", "claude-code", kpA.PublicKey, []string{"dev-*", "general"}, now)
+	_, _ = regAdd.Add("bravo", "codex", kpB.PublicKey, []string{"*"}, now)
+	_, _ = regAdd.Add("charlie", "pi", kpC.PublicKey, []string{"*"}, now)
+	if regAdd.PolicyHash() == h1 {
+		t.Fatal("PolicyHash did not change after adding a key")
+	}
+
+	// 2. Key remove.
+	regRemove := auth.NewRegistry()
+	_, _ = regRemove.Add("alpha", "claude-code", kpA.PublicKey, []string{"dev-*", "general"}, now)
+	if regRemove.PolicyHash() == h1 {
+		t.Fatal("PolicyHash did not change after removing a key")
+	}
+
+	// 3. Key rotation (public_key_b64 changed).
+	regRotate := auth.NewRegistry()
+	_, _ = regRotate.Add("alpha", "claude-code", kpA2.PublicKey, []string{"dev-*", "general"}, now)
+	_, _ = regRotate.Add("bravo", "codex", kpB.PublicKey, []string{"*"}, now)
+	if regRotate.PolicyHash() == h1 {
+		t.Fatal("PolicyHash did not change after rotating a public key")
+	}
+
+	// 4. Revocation toggle.
+	regRevoke := auth.NewRegistry()
+	_, _ = regRevoke.Add("alpha", "claude-code", kpA.PublicKey, []string{"dev-*", "general"}, now)
+	_, _ = regRevoke.Add("bravo", "codex", kpB.PublicKey, []string{"*"}, now)
+	if err := regRevoke.Revoke("bravo"); err != nil {
+		t.Fatalf("Revoke bravo: %v", err)
+	}
+	if regRevoke.PolicyHash() == h1 {
+		t.Fatal("PolicyHash did not change after revoking a key")
+	}
+
+	// 5. allowed_rooms edit.
+	regACL := auth.NewRegistry()
+	_, _ = regACL.Add("alpha", "claude-code", kpA.PublicKey, []string{"dev-*"}, now)
+	_, _ = regACL.Add("bravo", "codex", kpB.PublicKey, []string{"*"}, now)
+	if regACL.PolicyHash() == h1 {
+		t.Fatal("PolicyHash did not change after editing allowed_rooms")
+	}
+}
+
+func TestVerifierRegistryStateReloadNotificationsAndACLHelpers(t *testing.T) {
+	cfgDir := makeSecureConfigDir(t)
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 30, 11, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	// Empty verifier starts at generation 0 with zero LoadedAt and empty hash.
+	emptyV, err := auth.NewVerifier(nil, auth.VerifierConfig{Clock: clock})
+	if err != nil {
+		t.Fatalf("NewVerifier(nil): %v", err)
+	}
+	if st := emptyV.RegistryState(); st.Generation != 0 || st.Hash != "" || !st.LoadedAt.IsZero() {
+		t.Fatalf("empty verifier RegistryState = %+v, want zero state", st)
+	}
+
+	kpAdmin, err := auth.GenerateKeyPair("admin", curTime)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair admin: %v", err)
+	}
+	kpSand, err := auth.GenerateKeyPair("sandbox", curTime)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair sandbox: %v", err)
+	}
+
+	reg := auth.NewRegistry()
+	_, _ = reg.Add("admin", "claude-code", kpAdmin.PublicKey, []string{"*"}, curTime)
+	_, _ = reg.Add("sandbox", "codex", kpSand.PublicKey, []string{"sandbox-*", "shared"}, curTime)
+	regPath, err := auth.SaveRegistry(cfgDir, reg)
+	if err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+
+	v, err := auth.NewVerifierFromDir(cfgDir, auth.VerifierConfig{Clock: clock})
+	if err != nil {
+		t.Fatalf("NewVerifierFromDir: %v", err)
+	}
+
+	st1 := v.RegistryState()
+	if st1.Generation != 1 || st1.Hash != reg.PolicyHash() || !st1.LoadedAt.Equal(curTime) {
+		t.Fatalf("initial RegistryState = %+v, want gen=1 hash=%s loadedAt=%s", st1, reg.PolicyHash(), curTime)
+	}
+
+	// CheckKeyRooms, CheckKeyAccess, and FilterPermittedRooms.
+	if err := v.CheckKeyRooms("admin", []string{"general", "ops"}); err != nil {
+		t.Fatalf("admin CheckKeyRooms failed: %v", err)
+	}
+	if err := v.CheckKeyAccess("admin", nil, true); err != nil {
+		t.Fatalf("admin CheckKeyAccess(requireAllRooms) failed: %v", err)
+	}
+	if err := v.CheckKeyRooms("sandbox", []string{"sandbox-1", "shared"}); err != nil {
+		t.Fatalf("sandbox permitted CheckKeyRooms failed: %v", err)
+	}
+	if err := v.CheckKeyRooms("sandbox", []string{"sandbox-1", "secret"}); !errors.Is(err, auth.ErrPermissionDenied) {
+		t.Fatalf("sandbox forbidden CheckKeyRooms = %v, want ErrPermissionDenied", err)
+	}
+	if err := v.CheckKeyAccess("sandbox", nil, true); !errors.Is(err, auth.ErrPermissionDenied) {
+		t.Fatalf("sandbox requireAllRooms = %v, want ErrPermissionDenied", err)
+	}
+	if err := v.CheckKeyRooms("missing", []string{"shared"}); !errors.Is(err, auth.ErrKeyNotFound) {
+		t.Fatalf("missing CheckKeyRooms = %v, want ErrKeyNotFound", err)
+	}
+
+	gotFiltered := v.FilterPermittedRooms("sandbox", []string{"ops", "sandbox-a", "general", "shared", "sandbox-b", ""})
+	wantFiltered := []string{"sandbox-a", "shared", "sandbox-b"}
+	if strings.Join(gotFiltered, ",") != strings.Join(wantFiltered, ",") {
+		t.Fatalf("FilterPermittedRooms(sandbox) = %v, want %v", gotFiltered, wantFiltered)
+	}
+	if got := v.FilterPermittedRooms("missing", []string{"shared"}); len(got) != 0 {
+		t.Fatalf("FilterPermittedRooms(missing) = %v, want empty", got)
+	}
+
+	// Subscribe to reload notifications via BOTH ReloadChan and OnReload.
+	ch1 := v.ReloadChan()
+	var (
+		cbMu     sync.Mutex
+		cbStates []auth.RegistryState
+	)
+	unsub := v.OnReload(func(s auth.RegistryState) {
+		// Verify callback runs outside regMu so re-entrant queries never deadlock.
+		_ = v.RegistryState()
+		_ = v.FilterPermittedRooms("admin", []string{"general"})
+		cbMu.Lock()
+		cbStates = append(cbStates, s)
+		cbMu.Unlock()
+	})
+	defer unsub()
+
+	// Successful reload increments generation to 2 and notifies subscribers.
+	advance(5 * time.Second)
+	if err := reg.Revoke("sandbox"); err != nil {
+		t.Fatalf("Revoke sandbox: %v", err)
+	}
+	if _, err := auth.SaveRegistry(cfgDir, reg); err != nil {
+		t.Fatalf("SaveRegistry revoked: %v", err)
+	}
+	if err := v.Reload(); err != nil {
+		t.Fatalf("Reload after revoke: %v", err)
+	}
+
+	select {
+	case <-ch1:
+	default:
+		t.Fatal("ReloadChan was not closed on successful Reload")
+	}
+	st2 := v.RegistryState()
+	if st2.Generation != 2 || st2.Hash != reg.PolicyHash() || st2.Hash == st1.Hash || !st2.LoadedAt.Equal(clock()) {
+		t.Fatalf("post-reload RegistryState = %+v, want gen=2 hash=%s loadedAt=%s", st2, reg.PolicyHash(), clock())
+	}
+	cbMu.Lock()
+	if len(cbStates) != 1 || cbStates[0].Generation != 2 || cbStates[0].Hash != st2.Hash {
+		cbMu.Unlock()
+		t.Fatalf("OnReload callback states = %+v, want 1 entry with gen=2", cbStates)
+	}
+	cbMu.Unlock()
+
+	// Revoked sandbox fails CheckKeyRooms and gets zero rooms from FilterPermittedRooms.
+	if err := v.CheckKeyRooms("sandbox", []string{"sandbox-1"}); !errors.Is(err, auth.ErrKeyRevoked) {
+		t.Fatalf("revoked sandbox CheckKeyRooms = %v, want ErrKeyRevoked", err)
+	}
+	if got := v.FilterPermittedRooms("sandbox", []string{"sandbox-1", "shared"}); len(got) != 0 {
+		t.Fatalf("revoked sandbox FilterPermittedRooms = %v, want empty", got)
+	}
+
+	// Known-Bad Control 6b: Failed Reloads MUST retain prior keys and RegistryState
+	// unchanged and MUST NOT fire reload notifications.
+	ch2 := v.ReloadChan()
+	advance(5 * time.Second)
+	badCases := []struct {
+		name  string
+		setup func()
+	}{
+		{
+			name: "malformed_json",
+			setup: func() {
+				if err := os.WriteFile(regPath, []byte("{not-json"), 0o600); err != nil {
+					t.Fatalf("write malformed: %v", err)
+				}
+			},
+		},
+		{
+			name: "unknown_field",
+			setup: func() {
+				if err := os.WriteFile(regPath, []byte(`{"version":1,"keys":[],"unexpected":true}`), 0o600); err != nil {
+					t.Fatalf("write unknown field: %v", err)
+				}
+			},
+		},
+		{
+			name: "duplicate_key",
+			setup: func() {
+				dup := auth.Registry{Version: 1, Keys: []auth.AuthorizedKey{
+					{KeyID: "admin", PublicKeyB64: base64.StdEncoding.EncodeToString(kpAdmin.PublicKey), Fingerprint: kpAdmin.Fingerprint, AllowedRooms: []string{"*"}},
+					{KeyID: "admin", PublicKeyB64: base64.StdEncoding.EncodeToString(kpAdmin.PublicKey), Fingerprint: kpAdmin.Fingerprint, AllowedRooms: []string{"*"}},
+				}}
+				raw, _ := json.Marshal(dup)
+				if err := os.WriteFile(regPath, raw, 0o600); err != nil {
+					t.Fatalf("write duplicate: %v", err)
+				}
+			},
+		},
+		{
+			name: "insecure_0644",
+			setup: func() {
+				if _, err := auth.SaveRegistry(cfgDir, reg); err != nil {
+					t.Fatalf("SaveRegistry: %v", err)
+				}
+				if err := os.Chmod(regPath, 0o644); err != nil {
+					t.Fatalf("chmod 0644: %v", err)
+				}
+			},
+		},
+		{
+			name: "symlink",
+			setup: func() {
+				target := filepath.Join(t.TempDir(), "other.json")
+				_ = os.WriteFile(target, []byte(`{"version":1,"keys":[]}`), 0o600)
+				_ = os.Remove(regPath)
+				if err := os.Symlink(target, regPath); err != nil {
+					t.Fatalf("symlink: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run("failed_reload_"+tc.name, func(t *testing.T) {
+			tc.setup()
+			if err := v.Reload(); err == nil {
+				t.Fatalf("%s: expected Reload error, got nil", tc.name)
+			}
+			if got := v.RegistryState(); got != st2 {
+				t.Fatalf("%s: RegistryState mutated on failed Reload: got %+v want %+v", tc.name, got, st2)
+			}
+			select {
+			case <-ch2:
+				t.Fatalf("%s: ReloadChan closed despite failed Reload", tc.name)
+			default:
+			}
+			cbMu.Lock()
+			if len(cbStates) != 1 {
+				cbMu.Unlock()
+				t.Fatalf("%s: OnReload fired on failed Reload: %+v", tc.name, cbStates)
+			}
+			cbMu.Unlock()
+			if err := v.CheckKeyRooms("admin", []string{"general"}); err != nil {
+				t.Fatalf("%s: prior active admin key lost after failed Reload: %v", tc.name, err)
+			}
+		})
+	}
+
+	// Unsubscribe stops further callback delivery; concurrent reads/updates remain race-free.
+	unsub()
+	_ = os.Remove(regPath)
+	if _, err := auth.SaveRegistry(cfgDir, reg); err != nil {
+		t.Fatalf("restore SaveRegistry: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				_ = v.RegistryState()
+				_ = v.ReloadChan()
+				_ = v.CheckKeyRooms("admin", []string{"general"})
+				_ = v.FilterPermittedRooms("admin", []string{"general", "ops"})
+			}
+		}()
+	}
+	for j := 0; j < 10; j++ {
+		advance(time.Millisecond)
+		if err := v.UpdateRegistry(reg); err != nil {
+			t.Fatalf("concurrent UpdateRegistry %d: %v", j, err)
+		}
+	}
+	wg.Wait()
+
+	if got := v.RegistryState().Generation; got != 12 {
+		t.Fatalf("expected final generation 12, got %d", got)
+	}
+	cbMu.Lock()
+	if len(cbStates) != 1 {
+		cbMu.Unlock()
+		t.Fatalf("unsubscribed OnReload callback was still invoked: %d times", len(cbStates))
+	}
+	cbMu.Unlock()
+}

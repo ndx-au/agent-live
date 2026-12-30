@@ -1750,25 +1750,9 @@ func RunWho(args []string, ioCfg IO) int {
 			return 0
 		}
 		for _, p := range out.Peers {
-			keyInfo := "-"
-			if p.Origin != nil && p.Origin.KeyID != "" {
-				keyInfo = p.Origin.KeyID
-			} else if p.Origin != nil && p.Origin.DeviceID != "" {
-				keyInfo = p.Origin.DeviceID
-			}
-			if p.Note != "" {
-				fmt.Fprintf(ioCfg.Stdout, "%s\tstate=%s\tkey=%s\tnote=\"%s\"\tupdated=%s\n",
-					sanitizeTerminalInline(p.From),
-					sanitizeTerminalInline(p.State),
-					sanitizeTerminalInline(keyInfo),
-					sanitizeTerminalQuoted(p.Note),
-					sanitizeTerminalInline(p.UpdatedTS))
-			} else {
-				fmt.Fprintf(ioCfg.Stdout, "%s\tstate=%s\tkey=%s\tupdated=%s\n",
-					sanitizeTerminalInline(p.From),
-					sanitizeTerminalInline(p.State),
-					sanitizeTerminalInline(keyInfo),
-					sanitizeTerminalInline(p.UpdatedTS))
+			if err := printHumanPeer(ioCfg.Stdout, p); err != nil {
+				fmt.Fprintf(ioCfg.Stderr, "alchat who: write output: %s\n", SanitizeError(err))
+				return 1
 			}
 		}
 		return 0
@@ -2010,21 +1994,24 @@ func RunStatus(args []string, ioCfg IO) int {
 
 	endpoints := append([]string{}, resp.GetEndpoints()...)
 	out := statusOutputJSON{
-		Status:           "ok",
-		Version:          resp.GetVersion(),
-		EpochID:          resp.GetEpochId(),
-		AuthRequired:     resp.GetAuthRequired(),
-		AuthMode:         resp.GetAuthMode(),
-		Endpoints:        endpoints,
-		ActiveRooms:      resp.GetActiveRooms(),
-		BufferedMessages: resp.GetBufferedMessages(),
-		BufferedBytes:    resp.GetBufferedBytes(),
-		ActiveWaiters:    resp.GetActiveWaiters(),
-		ActivePeers:      resp.GetActivePeers(),
-		EvictionsTotal:   resp.GetEvictionsTotal(),
-		DedupHitsTotal:   resp.GetDedupHitsTotal(),
-		UptimeMS:         resp.GetUptimeMs(),
-		HeapAllocBytes:   resp.GetHeapAllocBytes(),
+		Status:             "ok",
+		Version:            resp.GetVersion(),
+		EpochID:            resp.GetEpochId(),
+		AuthRequired:       resp.GetAuthRequired(),
+		AuthMode:           resp.GetAuthMode(),
+		Endpoints:          endpoints,
+		ActiveRooms:        resp.GetActiveRooms(),
+		BufferedMessages:   resp.GetBufferedMessages(),
+		BufferedBytes:      resp.GetBufferedBytes(),
+		ActiveWaiters:      resp.GetActiveWaiters(),
+		ActivePeers:        resp.GetActivePeers(),
+		EvictionsTotal:     resp.GetEvictionsTotal(),
+		DedupHitsTotal:     resp.GetDedupHitsTotal(),
+		UptimeMS:           resp.GetUptimeMs(),
+		HeapAllocBytes:     resp.GetHeapAllocBytes(),
+		RegistryGeneration: resp.GetRegistryGeneration(),
+		RegistryHash:       resp.GetRegistryHash(),
+		RegistryLoadedAt:   resp.GetRegistryLoadedAt(),
 	}
 	if cfg.format == FormatHuman {
 		cleanEndpoints := make([]string, len(out.Endpoints))
@@ -2034,6 +2021,12 @@ func RunStatus(args []string, ioCfg IO) int {
 		fmt.Fprintf(ioCfg.Stdout, "alchat %s status=ok epoch=%s auth=%s (required=%t)\n",
 			sanitizeTerminalInline(out.Version), sanitizeTerminalInline(out.EpochID), sanitizeTerminalInline(out.AuthMode), out.AuthRequired)
 		fmt.Fprintf(ioCfg.Stdout, "  endpoints: %s\n", strings.Join(cleanEndpoints, ", "))
+		if out.RegistryGeneration > 0 || out.RegistryHash != "" || out.RegistryLoadedAt != "" {
+			fmt.Fprintf(ioCfg.Stdout, "  registry: generation=%d hash=%s loaded_at=%s\n",
+				out.RegistryGeneration, sanitizeTerminalInline(out.RegistryHash), sanitizeTerminalInline(out.RegistryLoadedAt))
+		} else {
+			fmt.Fprintf(ioCfg.Stdout, "  registry: generation=0 hash=- loaded_at=-\n")
+		}
 		fmt.Fprintf(ioCfg.Stdout, "  rooms=%d messages=%d bytes=%d waiters=%d peers=%d\n",
 			out.ActiveRooms, out.BufferedMessages, out.BufferedBytes, out.ActiveWaiters, out.ActivePeers)
 		fmt.Fprintf(ioCfg.Stdout, "  evictions=%d dedup_hits=%d uptime_ms=%d heap_bytes=%d\n",

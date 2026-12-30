@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,8 +13,21 @@ import (
 	"syscall"
 	"time"
 
+	agentlivev1 "github.com/ndx-au/agent-live/gen/agentlive/v1"
 	"github.com/ndx-au/agent-live/internal/auth"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+const (
+	defaultRevokeWaitTimeout = 5 * time.Second
+	revokeStatusPollInterval = 20 * time.Millisecond
+)
+
+// afterRevokeSaveHook is nil in production and used only by internal/cli tests
+// to deterministically simulate a malformed replacement authorized_keys.json
+// between atomic save and SIGHUP signaling (Known-Bad Control 6b).
+var afterRevokeSaveHook func(configDir, regPath string)
 
 type csvStringListFlag struct {
 	values []string
@@ -325,19 +339,84 @@ func runKeyList(args []string, ioCfg IO) int {
 	return 0
 }
 
+type keyRevokeOutputJSON struct {
+	Status             string `json:"status"`
+	KeyID              string `json:"key_id"`
+	Revoked            bool   `json:"revoked"`
+	DiskUpdated        bool   `json:"disk_updated"`
+	AuthorizedKeysFile string `json:"authorized_keys_file"`
+	ReloadSignaled     bool   `json:"reload_signaled"`
+	ReloadPID          int    `json:"reload_pid,omitempty"`
+	WaitApplied        bool   `json:"wait_applied,omitempty"`
+	Applied            bool   `json:"applied"`
+	ExpectedHash       string `json:"expected_registry_hash"`
+	ObservedHash       string `json:"observed_registry_hash,omitempty"`
+	RegistryGeneration uint64 `json:"registry_generation,omitempty"`
+	RegistryLoadedAt   string `json:"registry_loaded_at,omitempty"`
+	Error              string `json:"error,omitempty"`
+}
+
+func emitKeyRevokeOutput(w io.Writer, format OutputFormat, out keyRevokeOutputJSON) error {
+	if format == FormatHuman {
+		fmt.Fprintf(w, "Revoked key %s\n", sanitizeTerminalInline(out.KeyID))
+		fmt.Fprintf(w, "  disk_updated:         %t (%s)\n", out.DiskUpdated, sanitizeTerminalInline(out.AuthorizedKeysFile))
+		if out.ReloadSignaled {
+			fmt.Fprintf(w, "  reload_signaled:      true (SIGHUP -> pid %d)\n", out.ReloadPID)
+		} else if out.ReloadPID > 0 {
+			fmt.Fprintf(w, "  reload_signaled:      false (pid %d)\n", out.ReloadPID)
+		} else {
+			fmt.Fprintln(w, "  reload_signaled:      false (send SIGHUP to running alchat serve to reload immediately)")
+		}
+		if out.WaitApplied {
+			if out.Applied {
+				fmt.Fprintf(w, "  applied:              true (generation=%d loaded_at=%s)\n",
+					out.RegistryGeneration, sanitizeTerminalInline(out.RegistryLoadedAt))
+			} else {
+				fmt.Fprintln(w, "  applied:              false")
+			}
+			fmt.Fprintf(w, "  expected_hash:        %s\n", sanitizeTerminalInline(out.ExpectedHash))
+			if out.ObservedHash != "" {
+				fmt.Fprintf(w, "  observed_hash:        %s (generation=%d loaded_at=%s)\n",
+					sanitizeTerminalInline(out.ObservedHash), out.RegistryGeneration, sanitizeTerminalInline(out.RegistryLoadedAt))
+			}
+			if out.Error != "" {
+				fmt.Fprintf(w, "  error:                %s\n", sanitizeTerminalInline(out.Error))
+			}
+		} else {
+			fmt.Fprintf(w, "  applied:              false (not verified; pass --reload-pid <pid> --wait-applied to confirm)\n")
+			fmt.Fprintf(w, "  expected_hash:        %s\n", sanitizeTerminalInline(out.ExpectedHash))
+			if out.Error != "" {
+				fmt.Fprintf(w, "  error:                %s\n", sanitizeTerminalInline(out.Error))
+			}
+		}
+		return nil
+	}
+	return writeJSON(w, out)
+}
+
 func runKeyRevoke(args []string, ioCfg IO) int {
 	fs := flag.NewFlagSet("key revoke", flag.ContinueOnError)
 
 	var (
-		name      string
-		configDir string
-		reloadPID int
-		jsonFlag  bool
-		humanFlag bool
+		name        string
+		configDir   string
+		configPath  string
+		socket      string
+		keyID       string
+		reloadPID   int
+		waitApplied bool
+		waitTimeout string
+		jsonFlag    bool
+		humanFlag   bool
 	)
 	fs.StringVar(&name, "name", "", "Key ID to revoke (required)")
 	fs.StringVar(&configDir, "config-dir", "", "Config/keystore directory (default: ~/.config/alchat)")
-	fs.IntVar(&reloadPID, "reload-pid", 0, "Optional running alchat serve PID to signal with SIGHUP")
+	fs.StringVar(&configPath, "config", "", "Path to optional JSON config file (used with --wait-applied)")
+	fs.StringVar(&socket, "socket", "", "AF_UNIX socket path for --wait-applied status verification (env: ALCHAT_SOCKET)")
+	fs.StringVar(&keyID, "key", "", "Ed25519 key ID for authenticated --wait-applied status verification (env: ALCHAT_KEY)")
+	fs.IntVar(&reloadPID, "reload-pid", 0, "Optional running alchat serve PID to signal with SIGHUP (required with --wait-applied)")
+	fs.BoolVar(&waitApplied, "wait-applied", false, "Wait for running daemon Status to confirm updated registry_hash after SIGHUP")
+	fs.StringVar(&waitTimeout, "wait-timeout", defaultRevokeWaitTimeout.String(), "Maximum wait duration for --wait-applied (seconds or Go duration, e.g. 5s, 500ms)")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit machine-readable JSON output")
 	fs.BoolVar(&humanFlag, "human", false, "Emit concise human-readable output")
 
@@ -367,65 +446,258 @@ func runKeyRevoke(args []string, ioCfg IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: --reload-pid must be a positive process ID (got %d)\n", reloadPID)
 		return 1
 	}
-	resolvedDir, err := resolveKeyConfigDir(setFlags["config-dir"], configDir, ioCfg)
+	if waitApplied && !setFlags["reload-pid"] {
+		fmt.Fprintln(ioCfg.Stderr, "alchat key revoke: --wait-applied requires --reload-pid <pid> to signal SIGHUP reload")
+		return 1
+	}
+	if setFlags["wait-timeout"] && !waitApplied {
+		fmt.Fprintln(ioCfg.Stderr, "alchat key revoke: --wait-timeout requires --wait-applied")
+		return 1
+	}
+
+	parsedWaitTimeout := defaultRevokeWaitTimeout
+	if setFlags["wait-timeout"] {
+		parsedWaitTimeout, err = parseWaitTimeout(waitTimeout)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", sanitizeTerminalInline(RedactSensitiveText(strings.ReplaceAll(err.Error(), "--timeout", "--wait-timeout"))))
+			return 1
+		}
+		if parsedWaitTimeout <= 0 {
+			fmt.Fprintln(ioCfg.Stderr, "alchat key revoke: --wait-timeout must be greater than 0")
+			return 1
+		}
+	}
+
+	var (
+		resolvedDir string
+		verifyCfg   resolvedClientConfig
+		verifyConn  *chatConn
+	)
+	if waitApplied {
+		verifyCfg, err = resolveClientConfig(clientFlagValues{
+			configPath: configPath,
+			configDir:  configDir,
+			socket:     socket,
+			keyID:      keyID,
+			jsonFlag:   jsonFlag,
+			humanFlag:  humanFlag,
+		}, setFlags, ioCfg)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", SanitizeError(err))
+			return 1
+		}
+		if verifyCfg.keyID == "" {
+			fmt.Fprintln(ioCfg.Stderr, "alchat key revoke: --wait-applied requires authenticated status verification: specify --key <key_id> or ALCHAT_KEY")
+			return 1
+		}
+		// FR-39: Status verification for --wait-applied MUST be authenticated.
+		verifyCfg.insecureNoAuth = false
+		resolvedDir = verifyCfg.configDir
+		format = verifyCfg.format
+	} else {
+		if setFlags["config"] && strings.TrimSpace(configPath) == "" {
+			fmt.Fprintln(ioCfg.Stderr, "alchat key revoke: --config must be non-empty")
+			return 1
+		}
+		resolvedDir, err = resolveKeyConfigDir(setFlags["config-dir"], configDir, ioCfg)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", SanitizeError(err))
+			return 1
+		}
+	}
+
+	// Load and validate target key BEFORE unlocking or mutating disk so unknown
+	// key_id or corrupt registry fails closed cleanly.
+	reg, err := auth.LoadRegistry(resolvedDir)
 	if err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", SanitizeError(err))
 		return 1
 	}
-
-	reg, err := auth.LoadRegistry(resolvedDir)
-	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %v\n", err)
-		return 1
-	}
 	if err := reg.Revoke(name); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %v\n", err)
+		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", SanitizeError(err))
 		return 1
 	}
+	expectedHash := reg.PolicyHash()
+
+	var baselineGen uint64
+	if waitApplied {
+		// Unlock verification key and prepare gRPC client BEFORE writing disk so
+		// missing/wrong passphrase or unknown --key fails closed without partial state.
+		verifyConn, err = dialChatFn(verifyCfg, ioCfg)
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: %s\n", SanitizeError(err))
+			return 1
+		}
+		defer verifyConn.Close()
+
+		// Best-effort pre-reload baseline status check so we can assert
+		// monotonic registry_generation advancement when the daemon is reachable.
+		baseTimeout := parsedWaitTimeout / 4
+		if baseTimeout > 300*time.Millisecond {
+			baseTimeout = 300 * time.Millisecond
+		}
+		if baseTimeout < 50*time.Millisecond {
+			baseTimeout = 50 * time.Millisecond
+		}
+		baseCtx, baseCancel := context.WithTimeout(context.Background(), baseTimeout)
+		if baseResp, baseErr := verifyConn.client.Status(baseCtx, &agentlivev1.StatusRequest{}); baseErr == nil && baseResp.GetAuthRequired() {
+			baselineGen = baseResp.GetRegistryGeneration()
+		}
+		baseCancel()
+	}
+
 	regPath, err := auth.SaveRegistry(resolvedDir, reg)
 	if err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: save authorized_keys.json: %v\n", err)
 		return 1
 	}
+	if afterRevokeSaveHook != nil {
+		afterRevokeSaveHook(resolvedDir, regPath)
+	}
 
-	reloadSignaled := false
+	out := keyRevokeOutputJSON{
+		Status:             "ok",
+		KeyID:              name,
+		Revoked:            true,
+		DiskUpdated:        true,
+		AuthorizedKeysFile: regPath,
+		ReloadPID:          reloadPID,
+		WaitApplied:        waitApplied,
+		ExpectedHash:       expectedHash,
+	}
+
 	if setFlags["reload-pid"] {
 		if err := syscall.Kill(reloadPID, syscall.SIGHUP); err != nil {
+			out.Status = "error"
+			out.ReloadSignaled = false
+			out.Applied = false
+			out.Error = fmt.Sprintf("failed to send SIGHUP to pid %d: %v", reloadPID, err)
+			_ = emitKeyRevokeOutput(ioCfg.Stdout, format, out)
 			fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: key %q revoked in %s, but failed to send SIGHUP to pid %d: %v\n", name, regPath, reloadPID, err)
 			return 1
 		}
-		reloadSignaled = true
+		out.ReloadSignaled = true
 	}
 
-	if format == FormatHuman {
-		if reloadSignaled {
-			fmt.Fprintf(ioCfg.Stdout, "Revoked key %s in %s and signaled SIGHUP to pid %d\n", name, regPath, reloadPID)
-		} else {
-			fmt.Fprintf(ioCfg.Stdout, "Revoked key %s in %s (send SIGHUP to running alchat serve to reload immediately)\n", name, regPath)
+	if !waitApplied {
+		if err := emitKeyRevokeOutput(ioCfg.Stdout, format, out); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: write output: %v\n", err)
+			return 1
 		}
 		return 0
 	}
 
-	out := struct {
-		Status             string `json:"status"`
-		KeyID              string `json:"key_id"`
-		Revoked            bool   `json:"revoked"`
-		AuthorizedKeysFile string `json:"authorized_keys_file"`
-		ReloadSignaled     bool   `json:"reload_signaled"`
-		ReloadPID          int    `json:"reload_pid,omitempty"`
-	}{
-		Status:             "ok",
-		KeyID:              name,
-		Revoked:            true,
-		AuthorizedKeysFile: regPath,
-		ReloadSignaled:     reloadSignaled,
-		ReloadPID:          reloadPID,
+	// Poll authenticated local Status until daemon reports expectedHash with
+	// monotonic registry_generation, an authentication/policy error occurs, or
+	// waitTimeout elapses.
+	sigCtx, stopSig, _ := signalContext()
+	defer stopSig()
+	defer closeConnOnCancel(sigCtx, verifyConn)()
+
+	deadline := time.Now().Add(parsedWaitTimeout)
+	var (
+		lastObserved *agentlivev1.StatusResponse
+		lastCallErr  error
+		verifyErr    string
+	)
+	for {
+		if sigCtx.Err() != nil {
+			verifyErr = "interrupted while waiting for daemon reload verification"
+			break
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		callTimeout := rem
+		if callTimeout > time.Second {
+			callTimeout = time.Second
+		}
+		rpcCtx, rpcCancel := context.WithTimeout(sigCtx, callTimeout)
+		resp, callErr := verifyConn.client.Status(rpcCtx, &agentlivev1.StatusRequest{})
+		rpcCancel()
+
+		if callErr != nil {
+			stCode := status.Code(callErr)
+			if stCode == codes.Unauthenticated || stCode == codes.PermissionDenied {
+				// Current daemon state cannot be verified once the caller's
+				// verification key is rejected (e.g., self-revocation of last key).
+				lastObserved = nil
+				if verifyCfg.keyID == name && stCode == codes.Unauthenticated {
+					verifyErr = fmt.Sprintf("daemon rejected verification key %q with Unauthenticated after reload (cannot verify effective registry_hash using the revoked key; re-verify with another active key via 'alchat status')", verifyCfg.keyID)
+				} else {
+					verifyErr = fmt.Sprintf("authenticated status verification failed (%s): %v", stCode, callErr)
+				}
+				break
+			}
+			lastCallErr = callErr
+		} else {
+			lastObserved = resp
+			lastCallErr = nil
+			if !resp.GetAuthRequired() {
+				verifyErr = "running daemon has authentication disabled (--insecure-no-auth) and does not enforce authorized_keys.json"
+				break
+			}
+			genOK := resp.GetRegistryGeneration() >= 1 && (baselineGen == 0 || resp.GetRegistryGeneration() > baselineGen)
+			if resp.GetRegistryHash() == expectedHash && genOK {
+				out.Applied = true
+				out.ObservedHash = resp.GetRegistryHash()
+				out.RegistryGeneration = resp.GetRegistryGeneration()
+				out.RegistryLoadedAt = resp.GetRegistryLoadedAt()
+				break
+			}
+		}
+
+		sleepDur := revokeStatusPollInterval
+		if rem = time.Until(deadline); rem <= 0 {
+			break
+		}
+		if rem < sleepDur {
+			sleepDur = rem
+		}
+		timer := time.NewTimer(sleepDur)
+		select {
+		case <-sigCtx.Done():
+			timer.Stop()
+			verifyErr = "interrupted while waiting for daemon reload verification"
+		case <-timer.C:
+		}
+		if verifyErr != "" {
+			break
+		}
 	}
-	if err := writeJSON(ioCfg.Stdout, out); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: write output: %v\n", err)
-		return 1
+
+	if out.Applied {
+		out.Status = "ok"
+		if err := emitKeyRevokeOutput(ioCfg.Stdout, format, out); err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: write output: %v\n", err)
+			return 1
+		}
+		return 0
 	}
-	return 0
+
+	out.Status = "unverified"
+	out.Applied = false
+	if lastObserved != nil {
+		out.ObservedHash = lastObserved.GetRegistryHash()
+		out.RegistryGeneration = lastObserved.GetRegistryGeneration()
+		out.RegistryLoadedAt = lastObserved.GetRegistryLoadedAt()
+	}
+	if verifyErr == "" {
+		if lastObserved != nil {
+			verifyErr = fmt.Sprintf("timed out after %s waiting for daemon registry_hash to match expected %s (observed %s at generation %d)",
+				parsedWaitTimeout, expectedHash, lastObserved.GetRegistryHash(), lastObserved.GetRegistryGeneration())
+		} else if lastCallErr != nil {
+			verifyErr = fmt.Sprintf("failed to reach daemon status within %s: %v", parsedWaitTimeout, lastCallErr)
+		} else {
+			verifyErr = fmt.Sprintf("timed out after %s verifying daemon status", parsedWaitTimeout)
+		}
+	}
+	out.Error = verifyErr
+	_ = emitKeyRevokeOutput(ioCfg.Stdout, format, out)
+	fmt.Fprintf(ioCfg.Stderr, "alchat key revoke: key %q updated on disk and SIGHUP signaled to pid %d, but effective application could not be verified: %s\n",
+		name, reloadPID, sanitizeTerminalInline(verifyErr))
+	return 1
 }
 
 func runKeyExportPub(args []string, ioCfg IO) int {

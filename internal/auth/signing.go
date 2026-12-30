@@ -170,6 +170,14 @@ type VerifierStats struct {
 	NonceCacheSize      int
 }
 
+// RegistryState captures the server-authoritative loaded public-key policy
+// snapshot exposed via StatusResponse (FR-39).
+type RegistryState struct {
+	Generation uint64
+	Hash       string
+	LoadedAt   time.Time
+}
+
 // VerifierConfig configures a thread-safe Ed25519 request Verifier.
 type VerifierConfig struct {
 	ConfigDir     string // optional directory holding authorized_keys.json for Reload()
@@ -193,8 +201,12 @@ type Verifier struct {
 	nonceTTL      time.Duration
 	nonceCacheMax int
 
-	regMu sync.RWMutex
-	keys  map[string]verifiedKey
+	regMu           sync.RWMutex
+	keys            map[string]verifiedKey
+	regState        RegistryState
+	reloadCh        chan struct{}
+	nextListenerID  uint64
+	reloadListeners map[uint64]func(RegistryState)
 
 	nonceMu    sync.Mutex
 	nonceCache map[string]time.Time // key_id + "\x00" + nonce -> expiresAt
@@ -230,13 +242,15 @@ func NewVerifier(reg *Registry, cfg VerifierConfig) (*Verifier, error) {
 	}
 
 	v := &Verifier{
-		configDir:     cfg.ConfigDir,
-		clock:         cfg.Clock,
-		skewWindow:    cfg.SkewWindow,
-		nonceTTL:      cfg.NonceTTL,
-		nonceCacheMax: cfg.NonceCacheMax,
-		keys:          make(map[string]verifiedKey),
-		nonceCache:    make(map[string]time.Time),
+		configDir:       cfg.ConfigDir,
+		clock:           cfg.Clock,
+		skewWindow:      cfg.SkewWindow,
+		nonceTTL:        cfg.NonceTTL,
+		nonceCacheMax:   cfg.NonceCacheMax,
+		keys:            make(map[string]verifiedKey),
+		reloadCh:        make(chan struct{}),
+		reloadListeners: make(map[uint64]func(RegistryState)),
+		nonceCache:      make(map[string]time.Time),
 	}
 	if reg != nil {
 		if err := v.UpdateRegistry(reg); err != nil {
@@ -257,7 +271,10 @@ func NewVerifierFromDir(configDir string, cfg VerifierConfig) (*Verifier, error)
 	return NewVerifier(reg, cfg)
 }
 
-// UpdateRegistry atomically replaces the active public key table.
+// UpdateRegistry atomically replaces the active public key table, advances
+// RegistryState.Generation monotonically by 1, updates PolicyHash and LoadedAt,
+// and notifies reload subscribers. On validation failure the previous table and
+// RegistryState remain untouched.
 func (v *Verifier) UpdateRegistry(reg *Registry) error {
 	if err := reg.Validate(); err != nil {
 		return err
@@ -272,10 +289,116 @@ func (v *Verifier) UpdateRegistry(reg *Registry) error {
 		cp.AllowedRooms = append([]string(nil), entry.AllowedRooms...)
 		next[entry.KeyID] = verifiedKey{meta: cp, pubKey: pub}
 	}
+	policyHash := reg.PolicyHash()
+	loadedAt := v.clock().UTC().Round(0)
+
 	v.regMu.Lock()
 	v.keys = next
+	v.regState.Generation++
+	v.regState.Hash = policyHash
+	v.regState.LoadedAt = loadedAt
+	state := v.regState
+	oldCh := v.reloadCh
+	v.reloadCh = make(chan struct{})
+	close(oldCh)
+	var listeners []func(RegistryState)
+	if len(v.reloadListeners) > 0 {
+		listeners = make([]func(RegistryState), 0, len(v.reloadListeners))
+		for _, fn := range v.reloadListeners {
+			listeners = append(listeners, fn)
+		}
+	}
 	v.regMu.Unlock()
+
+	for _, fn := range listeners {
+		fn(state)
+	}
 	return nil
+}
+
+// RegistryState returns the current server-authoritative loaded registry state
+// (generation, canonical SHA-256 PolicyHash, and UTC LoadedAt timestamp).
+func (v *Verifier) RegistryState() RegistryState {
+	v.regMu.RLock()
+	defer v.regMu.RUnlock()
+	return v.regState
+}
+
+// ReloadChan returns a channel that is closed on the next successful
+// UpdateRegistry or Reload call. Callers watching for live policy changes
+// should capture ReloadChan() BEFORE checking effective policy so no reload
+// transition can be missed between check and wait.
+func (v *Verifier) ReloadChan() <-chan struct{} {
+	v.regMu.RLock()
+	defer v.regMu.RUnlock()
+	return v.reloadCh
+}
+
+// OnReload registers a callback invoked after every successful UpdateRegistry
+// or Reload with the newly committed RegistryState. Callbacks run outside the
+// registry lock so they may safely query CheckKeyRooms, FilterPermittedRooms,
+// RegistryState, or call the returned unsubscribe function.
+func (v *Verifier) OnReload(fn func(RegistryState)) (unsubscribe func()) {
+	if fn == nil {
+		return func() {}
+	}
+	v.regMu.Lock()
+	v.nextListenerID++
+	id := v.nextListenerID
+	v.reloadListeners[id] = fn
+	v.regMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			v.regMu.Lock()
+			delete(v.reloadListeners, id)
+			v.regMu.Unlock()
+		})
+	}
+}
+
+// CheckKeyRooms evaluates whether keyID currently exists, is not revoked, and
+// is authorized by its allowed_rooms ACL for every room in rooms.
+func (v *Verifier) CheckKeyRooms(keyID string, rooms []string) error {
+	return v.CheckKeyAccess(keyID, rooms, false)
+}
+
+// CheckKeyAccess evaluates whether keyID currently exists, is not revoked, and
+// satisfies both requireAllRooms (literal "*") and allowed_rooms for rooms.
+func (v *Verifier) CheckKeyAccess(keyID string, rooms []string, requireAllRooms bool) error {
+	v.regMu.RLock()
+	vk, exists := v.keys[keyID]
+	v.regMu.RUnlock()
+	if !exists {
+		return fmt.Errorf("%w: %w: %q", ErrUnauthenticated, ErrKeyNotFound, keyID)
+	}
+	if vk.meta.Revoked {
+		return fmt.Errorf("%w: %w: %q", ErrUnauthenticated, ErrKeyRevoked, keyID)
+	}
+	if (requireAllRooms && !vk.meta.AllowsAllRooms()) || !vk.meta.PermitsRooms(rooms) {
+		return fmt.Errorf("%w: key %q not authorized for requested room(s)", ErrPermissionDenied, keyID)
+	}
+	return nil
+}
+
+// FilterPermittedRooms returns a new slice containing only the rooms from rooms
+// permitted by keyID's active allowed_rooms ACL, preserving input order.
+// Unknown or revoked keys receive an empty slice.
+func (v *Verifier) FilterPermittedRooms(keyID string, rooms []string) []string {
+	v.regMu.RLock()
+	vk, exists := v.keys[keyID]
+	v.regMu.RUnlock()
+	if !exists || vk.meta.Revoked || len(rooms) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(rooms))
+	for _, room := range rooms {
+		if vk.meta.PermitsRooms([]string{room}) {
+			out = append(out, room)
+		}
+	}
+	return out
 }
 
 // Reload re-reads authorized_keys.json from the Verifier's configured directory

@@ -290,4 +290,7 @@ message StatusResponse {
   uint64 dedup_hits_total = 12;
   uint64 uptime_ms = 13;
   uint64 heap_alloc_bytes = 14;
+  uint64 registry_generation = 15;
+  string registry_hash = 16;
+  string registry_loaded_at = 17;
 }

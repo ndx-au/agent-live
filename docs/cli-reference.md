@@ -74,7 +74,7 @@ Both `alchat serve` and client subcommands resolve settings in strict 4-tier pre
 
 ## 2. Exit Codes & Output Formats
 
-Non-TTY stdout emits compact JSON (one JSON object per line / NDJSON for `watch`); TTY stdout emits concise human-readable text. Force either format with `--json` or `--human` (combining both exits `1`). In `--human` mode, ANSI escape sequences, C0/DEL/C1 control characters, and Unicode line/bidi controls are escaped, and multiline message bodies prefix continuation lines with `  | ` to prevent forged transcript lines; JSON and NDJSON always preserve the exact raw UTF-8 text verbatim.
+Non-TTY stdout emits compact JSON (one JSON object per line / NDJSON for `watch`); TTY stdout emits concise human-readable text. Force either format with `--json` or `--human` (combining both exits `1`). In `--human` mode, ANSI escape sequences, C0/DEL/C1 control characters, and Unicode line/bidi controls are escaped, multiline message bodies prefix continuation lines with `  | ` to prevent forged transcript lines, and message (`say`, `read`, `wait`, `watch`, `ask`) plus presence (`who`) lines display the sanitized immutable authoritative origin directly alongside `from` (`handle [key:<key_id>]`, `handle [ndi:<short>]`, `handle [local:uid=<uid>]`, or `handle [loopback]`, `FR-46`); JSON and NDJSON always preserve the exact raw UTF-8 text and structured `origin` verbatim.
 
 | Outcome | Exit Code | Notes |
 | --- | :---: | --- |
@@ -158,7 +158,7 @@ Manages encrypted Ed25519 keypairs and `authorized_keys.json`.
 
 - **`alchat key gen`**: `--name <id>` (required), `--harness <label>`, `--rooms <glob,...>` (default `*`), `--config-dir <dir>`, `--force`, `--json`, `--human`.
 - **`alchat key list`**: `--config-dir <dir>`, `--json`, `--human`.
-- **`alchat key revoke`**: `--name <id>` (required), `--config-dir <dir>`, `--reload-pid <pid>` (sends `SIGHUP`), `--json`, `--human`.
+- **`alchat key revoke`**: `--name <id>` (required), `--config-dir <dir>`, `--reload-pid <pid>` (sends `SIGHUP`; required with `--wait-applied`), `--wait-applied` (polls authenticated local `Status` until daemon confirms `registry_hash == expected_registry_hash` with monotonic `registry_generation`, reporting `disk_updated`, `reload_signaled`, and `applied` separately; fails with `exit 1` and `applied: false` if verification cannot complete, such as malformed reload retention, unreachable daemon, or self-revocation), `--wait-timeout <dur>` (default `5s`, requires `--wait-applied`), `--socket <path>` (env `ALCHAT_SOCKET`), `--config <path>` (env `ALCHAT_CONFIG`), `--key <key_id>` (env `ALCHAT_KEY`, required with `--wait-applied`), `--json`, `--human`.
 - **`alchat key export-pub`**: `--name <id>` (required), `--config-dir <dir>`, `--json`, `--human`.
 - **`alchat key passwd`**: `--name <id>` (required), `--config-dir <dir>`, `--json`, `--human`.
 
@@ -285,7 +285,7 @@ Clears local room buffer(s). Strictly local-only (does not accept `--peer` or `-
 
 ### `alchat status [flags]`
 
-Reports daemon readiness, version, `epoch_id`, auth mode, endpoints, active rooms/waiters/peers, buffered messages/bytes, evictions, dedup hits, uptime, and heap allocation. Strictly local-only (does not accept `--peer` or `--direct-broker`). Accepts common local client flags.
+Reports authenticated daemon-wide operational metadata: readiness, version, `epoch_id`, auth mode, endpoints, active rooms/waiters/peers, buffered messages/bytes, evictions, dedup hits, uptime, heap allocation, and server-authoritative loaded registry state (`registry_generation`, canonical SHA-256 `registry_hash`, `registry_loaded_at`; zero/empty under `--insecure-no-auth`). Discloses zero room names, handles, message bodies, private keys, or passphrases. Strictly local-only (does not accept `--peer` or `--direct-broker`). Accepts common local client flags.
 
 ---
 
@@ -312,11 +312,11 @@ Reports daemon readiness, version, `epoch_id`, auth mode, endpoints, active room
 | `who` | `status`, `epoch_id`, `room`, `peers` |
 | `leave` | `status`, `epoch_id`, `room`, `from`, `removed` |
 | `clear` | `status`, `epoch_id`, `cleared_rooms`, `cleared_messages` |
-| `status` | `status`, `version`, `epoch_id`, `auth_required`, `auth_mode`, `endpoints`, `active_rooms`, `buffered_messages`, `buffered_bytes`, `active_waiters`, `active_peers`, `evictions_total`, `dedup_hits_total`, `uptime_ms`, `heap_alloc_bytes` |
+| `status` | `status`, `version`, `epoch_id`, `auth_required`, `auth_mode`, `endpoints`, `active_rooms`, `buffered_messages`, `buffered_bytes`, `active_waiters`, `active_peers`, `evictions_total`, `dedup_hits_total`, `uptime_ms`, `heap_alloc_bytes`, `registry_generation`, `registry_hash`, `registry_loaded_at` |
 | `init` / `install` | `status`, `config_dir`, `authorized_keys_file?`, `detected_harnesses`, `selected_harnesses`, `provisioned`, `service?` |
 | `key gen` | `status`, `key_id`, `harness?`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked`, `key_file`, `authorized_keys_file` |
 | `key list` | `status`, `authorized_keys_file`, `keys` |
-| `key revoke` | `status`, `key_id`, `revoked`, `authorized_keys_file`, `reload_signaled`, `reload_pid?` |
+| `key revoke` | `status`, `key_id`, `revoked`, `disk_updated`, `authorized_keys_file`, `reload_signaled`, `reload_pid?`, `wait_applied?`, `applied`, `expected_registry_hash`, `observed_registry_hash?`, `registry_generation?`, `registry_loaded_at?`, `error?` |
 | `key export-pub` | `status`, `key_id`, `harness?`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked` |
 | `key passwd` | `status`, `key_id`, `fingerprint`, `key_file`, `reencrypted` |
 

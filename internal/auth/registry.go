@@ -3,9 +3,13 @@ package auth
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"path"
 	"path/filepath"
 	"sort"
@@ -15,6 +19,8 @@ import (
 
 // RegistryVersion is the schema version of authorized_keys.json.
 const RegistryVersion = 1
+
+const policyHashDomain = "alchat-registry-policy-v1"
 
 // AuthorizedKey stores PUBLIC key metadata ONLY (FR-33). Private key material
 // is strictly excluded from this struct and from authorized_keys.json.
@@ -203,6 +209,73 @@ func (r *Registry) sortKeys() {
 	sort.Slice(r.Keys, func(i, j int) bool { return r.Keys[i].KeyID < r.Keys[j].KeyID })
 }
 
+type canonicalPolicyKey struct {
+	KeyID        string   `json:"key_id"`
+	PublicKeyB64 string   `json:"public_key_b64"`
+	AllowedRooms []string `json:"allowed_rooms"`
+	Revoked      bool     `json:"revoked"`
+}
+
+type canonicalPolicyDoc struct {
+	Domain  string               `json:"domain"`
+	Version int                  `json:"version"`
+	Keys    []canonicalPolicyKey `json:"keys"`
+}
+
+func canonicalizeAllowedRooms(rooms []string) []string {
+	if len(rooms) == 0 {
+		return []string{}
+	}
+	cp := append([]string(nil), rooms...)
+	sort.Strings(cp)
+	out := cp[:0]
+	for _, pat := range cp {
+		if len(out) == 0 || out[len(out)-1] != pat {
+			out = append(out, pat)
+		}
+	}
+	return out
+}
+
+// PolicyHash computes a deterministic canonical SHA-256 digest over the
+// authorization-relevant public key policy (version, key_id, canonical
+// public_key_b64, sorted unique allowed_rooms, and revoked flag), ordered by
+// key_id and independent of JSON whitespace, formatting, or non-policy
+// metadata (harness, created_at).
+func (r *Registry) PolicyHash() string {
+	doc := canonicalPolicyDoc{
+		Domain:  policyHashDomain,
+		Version: RegistryVersion,
+		Keys:    []canonicalPolicyKey{},
+	}
+	if r != nil {
+		if r.Version != 0 {
+			doc.Version = r.Version
+		}
+		listed := r.List()
+		doc.Keys = make([]canonicalPolicyKey, 0, len(listed))
+		for _, k := range listed {
+			pubB64 := k.PublicKeyB64
+			if pub, err := k.PublicKeyBytes(); err == nil {
+				pubB64 = base64.StdEncoding.EncodeToString(pub)
+			}
+			doc.Keys = append(doc.Keys, canonicalPolicyKey{
+				KeyID:        k.KeyID,
+				PublicKeyB64: pubB64,
+				AllowedRooms: canonicalizeAllowedRooms(k.AllowedRooms),
+				Revoked:      k.Revoked,
+			})
+		}
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		// canonicalPolicyDoc contains only primitive JSON-safe types.
+		panic(fmt.Sprintf("auth: marshal canonical policy: %v", err))
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 // Validate checks schema version, uniqueness, and every public key entry.
 func (r *Registry) Validate() error {
 	if r == nil {
@@ -265,6 +338,10 @@ func LoadRegistry(configDir string) (*Registry, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&reg); err != nil {
 		return nil, fmt.Errorf("%w: invalid authorized_keys.json: %v", ErrInvalidArgument, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: invalid authorized_keys.json: unexpected trailing content", ErrInvalidArgument)
 	}
 	if reg.Keys == nil {
 		reg.Keys = []AuthorizedKey{}

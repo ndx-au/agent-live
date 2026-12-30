@@ -24,6 +24,8 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 type syncBuffer struct {
@@ -1268,5 +1270,222 @@ func TestHealthInterceptorRequiresPeerCred(t *testing.T) {
 				t.Fatalf("Health.Watch with PeerCred failed: err=%v called=%v", err, streamCalled)
 			}
 		})
+	}
+}
+
+func TestStatusResponseRegistryMetadataAndAlphaWireCompat(t *testing.T) {
+	// 1. Alpha wire-compatibility control: encode a raw protobuf StatusResponse
+	// containing ONLY Alpha fields 1..14 (zero fields >= 15) and verify lossless
+	// unmarshaling with zero/empty defaults on additive fields 15..17.
+	var alphaWire []byte
+	alphaWire = protowire.AppendTag(alphaWire, 1, protowire.BytesType)
+	alphaWire = protowire.AppendString(alphaWire, "0.1.0-alpha.1")
+	alphaWire = protowire.AppendTag(alphaWire, 2, protowire.BytesType)
+	alphaWire = protowire.AppendString(alphaWire, "0123456789abcdef0123456789abcdef")
+	alphaWire = protowire.AppendTag(alphaWire, 3, protowire.VarintType)
+	alphaWire = protowire.AppendVarint(alphaWire, 1) // auth_required = true
+	alphaWire = protowire.AppendTag(alphaWire, 4, protowire.BytesType)
+	alphaWire = protowire.AppendString(alphaWire, "ed25519")
+	alphaWire = protowire.AppendTag(alphaWire, 5, protowire.BytesType)
+	alphaWire = protowire.AppendString(alphaWire, "unix:///tmp/alchat/live.sock")
+	alphaWire = protowire.AppendTag(alphaWire, 6, protowire.VarintType)
+	alphaWire = protowire.AppendVarint(alphaWire, 3) // active_rooms
+	alphaWire = protowire.AppendTag(alphaWire, 7, protowire.VarintType)
+	alphaWire = protowire.AppendVarint(alphaWire, 42) // buffered_messages
+	alphaWire = protowire.AppendTag(alphaWire, 8, protowire.VarintType)
+	alphaWire = protowire.AppendVarint(alphaWire, 4096) // buffered_bytes
+	alphaWire = protowire.AppendTag(alphaWire, 9, protowire.VarintType)
+	alphaWire = protowire.AppendVarint(alphaWire, 2) // active_waiters
+	alphaWire = protowire.AppendTag(alphaWire, 10, protowire.VarintType)
+	alphaWire = protowire.AppendVarint(alphaWire, 4) // active_peers
+	alphaWire = protowire.AppendTag(alphaWire, 11, protowire.VarintType)
+	alphaWire = protowire.AppendVarint(alphaWire, 5) // evictions_total
+	alphaWire = protowire.AppendTag(alphaWire, 12, protowire.VarintType)
+	alphaWire = protowire.AppendVarint(alphaWire, 7) // dedup_hits_total
+	alphaWire = protowire.AppendTag(alphaWire, 13, protowire.VarintType)
+	alphaWire = protowire.AppendVarint(alphaWire, 12345) // uptime_ms
+	alphaWire = protowire.AppendTag(alphaWire, 14, protowire.VarintType)
+	alphaWire = protowire.AppendVarint(alphaWire, 65536) // heap_alloc_bytes
+
+	var decoded agentlivev1.StatusResponse
+	if err := proto.Unmarshal(alphaWire, &decoded); err != nil {
+		t.Fatalf("unmarshal Alpha StatusResponse wire bytes: %v", err)
+	}
+	if decoded.GetVersion() != "0.1.0-alpha.1" ||
+		decoded.GetEpochId() != "0123456789abcdef0123456789abcdef" ||
+		!decoded.GetAuthRequired() ||
+		decoded.GetAuthMode() != "ed25519" ||
+		len(decoded.GetEndpoints()) != 1 ||
+		decoded.GetActiveRooms() != 3 ||
+		decoded.GetBufferedMessages() != 42 ||
+		decoded.GetBufferedBytes() != 4096 ||
+		decoded.GetActiveWaiters() != 2 ||
+		decoded.GetActivePeers() != 4 ||
+		decoded.GetEvictionsTotal() != 5 ||
+		decoded.GetDedupHitsTotal() != 7 ||
+		decoded.GetUptimeMs() != 12345 ||
+		decoded.GetHeapAllocBytes() != 65536 {
+		t.Fatalf("Alpha StatusResponse fields 1..14 did not decode losslessly: %+v", &decoded)
+	}
+	if decoded.GetRegistryGeneration() != 0 || decoded.GetRegistryHash() != "" || decoded.GetRegistryLoadedAt() != "" {
+		t.Fatalf("Alpha StatusResponse expected zero/empty defaults on fields 15..17, got gen=%d hash=%q loaded_at=%q",
+			decoded.GetRegistryGeneration(), decoded.GetRegistryHash(), decoded.GetRegistryLoadedAt())
+	}
+
+	// Verify Beta StatusResponse preserves wire fields 1..14 when fields 15..17 are present.
+	betaMsg := proto.Clone(&decoded).(*agentlivev1.StatusResponse)
+	betaMsg.RegistryGeneration = 9
+	betaMsg.RegistryHash = "sha256:" + strings.Repeat("a", 64)
+	betaMsg.RegistryLoadedAt = "2026-12-30T10:00:00.000Z"
+	betaWire, err := proto.Marshal(betaMsg)
+	if err != nil {
+		t.Fatalf("marshal Beta StatusResponse: %v", err)
+	}
+	// Strip unknown fields >= 15 to simulate an Alpha reader ignoring additive fields.
+	var alphaView []byte
+	for len(betaWire) > 0 {
+		num, typ, n := protowire.ConsumeTag(betaWire)
+		if n < 0 {
+			t.Fatalf("ConsumeTag error: %v", protowire.ParseError(n))
+		}
+		m := protowire.ConsumeFieldValue(num, typ, betaWire[n:])
+		if m < 0 {
+			t.Fatalf("ConsumeFieldValue error: %v", protowire.ParseError(m))
+		}
+		if num <= 14 {
+			alphaView = append(alphaView, betaWire[:n+m]...)
+		}
+		betaWire = betaWire[n+m:]
+	}
+	var roundTripAlpha agentlivev1.StatusResponse
+	if err := proto.Unmarshal(alphaView, &roundTripAlpha); err != nil {
+		t.Fatalf("unmarshal stripped Beta->Alpha view: %v", err)
+	}
+	if !proto.Equal(&decoded, &roundTripAlpha) {
+		t.Fatalf("Beta->Alpha wire compatibility broke fields 1..14:\ngot:  %v\nwant: %v", &roundTripAlpha, &decoded)
+	}
+
+	// 2. Live authenticated UDS server StatusResponse populates fields 15..17,
+	// updates monotonically on Reload(), and retains prior state on malformed Reload().
+	cfgDir := filepath.Join(t.TempDir(), "alchat")
+	if err := os.Mkdir(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir cfgDir: %v", err)
+	}
+	alice := makeKeyPair(t, "alice")
+	bob := makeKeyPair(t, "bob")
+	reg := auth.NewRegistry()
+	_, _ = reg.Add("alice", "claude-code", alice.PublicKey, []string{"*"}, time.Now().UTC())
+	_, _ = reg.Add("bob", "codex", bob.PublicKey, []string{"*"}, time.Now().UTC())
+	regPath, err := auth.SaveRegistry(cfgDir, reg)
+	if err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+
+	v, err := auth.NewVerifierFromDir(cfgDir, auth.VerifierConfig{})
+	if err != nil {
+		t.Fatalf("NewVerifierFromDir: %v", err)
+	}
+	h, err := hub.New(hub.Config{})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	sockPath := filepath.Join(shortDir(t), "sreg.sock")
+	ln, err := uds.Listen(uds.ListenOptions{SocketPath: sockPath})
+	if err != nil {
+		t.Fatalf("uds.Listen: %v", err)
+	}
+	srv, err := New(Config{
+		Hub:       h,
+		Verifier:  v,
+		Version:   "0.1.0-beta.1",
+		Endpoints: []string{"unix://" + sockPath},
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("New: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		<-serveDone
+	})
+
+	cc, err := DialUnix(sockPath, alice)
+	if err != nil {
+		t.Fatalf("DialUnix alice: %v", err)
+	}
+	defer cc.Close()
+	client := agentlivev1.NewChatServiceClient(cc)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	st1, err := client.Status(ctx, &agentlivev1.StatusRequest{})
+	if err != nil {
+		t.Fatalf("Status initial: %v", err)
+	}
+	if st1.GetRegistryGeneration() != 1 || st1.GetRegistryHash() != reg.PolicyHash() || st1.GetRegistryLoadedAt() == "" {
+		t.Fatalf("initial Status registry fields unexpected: gen=%d hash=%q loaded_at=%q want hash=%q",
+			st1.GetRegistryGeneration(), st1.GetRegistryHash(), st1.GetRegistryLoadedAt(), reg.PolicyHash())
+	}
+
+	// Revoke bob, save, reload -> generation increments to 2 and hash updates.
+	if err := reg.Revoke("bob"); err != nil {
+		t.Fatalf("Revoke bob: %v", err)
+	}
+	if _, err := auth.SaveRegistry(cfgDir, reg); err != nil {
+		t.Fatalf("SaveRegistry revoked: %v", err)
+	}
+	if err := v.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	st2, err := client.Status(ctx, &agentlivev1.StatusRequest{})
+	if err != nil {
+		t.Fatalf("Status after reload: %v", err)
+	}
+	if st2.GetRegistryGeneration() != 2 || st2.GetRegistryHash() != reg.PolicyHash() || st2.GetRegistryHash() == st1.GetRegistryHash() {
+		t.Fatalf("post-reload Status unexpected: gen=%d hash=%q (prev=%q want=%q)",
+			st2.GetRegistryGeneration(), st2.GetRegistryHash(), st1.GetRegistryHash(), reg.PolicyHash())
+	}
+
+	// Known-Bad Control 6b: Malformed replacement retains generation=2 and hash unchanged.
+	if err := os.WriteFile(regPath, []byte("{malformed"), 0o600); err != nil {
+		t.Fatalf("corrupt authorized_keys.json: %v", err)
+	}
+	if err := v.Reload(); err == nil {
+		t.Fatal("expected Reload on malformed authorized_keys.json to fail")
+	}
+	st3, err := client.Status(ctx, &agentlivev1.StatusRequest{})
+	if err != nil {
+		t.Fatalf("Status after failed reload: %v", err)
+	}
+	if st3.GetRegistryGeneration() != st2.GetRegistryGeneration() ||
+		st3.GetRegistryHash() != st2.GetRegistryHash() ||
+		st3.GetRegistryLoadedAt() != st2.GetRegistryLoadedAt() {
+		t.Fatalf("failed reload altered Status registry fields:\ngot:  gen=%d hash=%q loaded_at=%q\nwant: gen=%d hash=%q loaded_at=%q",
+			st3.GetRegistryGeneration(), st3.GetRegistryHash(), st3.GetRegistryLoadedAt(),
+			st2.GetRegistryGeneration(), st2.GetRegistryHash(), st2.GetRegistryLoadedAt())
+	}
+
+	// 3. --insecure-no-auth returns zero/empty fields 15..17.
+	insecH := startTestServer(t, nil, func(cfg *Config) {
+		cfg.InsecureNoAuth = true
+		cfg.Verifier = nil
+	})
+	ccInsec, err := DialUnix(insecH.sockPath, nil)
+	if err != nil {
+		t.Fatalf("DialUnix insecure: %v", err)
+	}
+	defer ccInsec.Close()
+	stInsec, err := agentlivev1.NewChatServiceClient(ccInsec).Status(ctx, &agentlivev1.StatusRequest{})
+	if err != nil {
+		t.Fatalf("Status insecure: %v", err)
+	}
+	if stInsec.GetAuthRequired() || stInsec.GetRegistryGeneration() != 0 || stInsec.GetRegistryHash() != "" || stInsec.GetRegistryLoadedAt() != "" {
+		t.Fatalf("insecure Status expected zero/empty registry fields, got auth=%v gen=%d hash=%q loaded_at=%q",
+			stInsec.GetAuthRequired(), stInsec.GetRegistryGeneration(), stInsec.GetRegistryHash(), stInsec.GetRegistryLoadedAt())
 	}
 }

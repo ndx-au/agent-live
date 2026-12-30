@@ -497,21 +497,24 @@ type clearOutputJSON struct {
 }
 
 type statusOutputJSON struct {
-	Status           string   `json:"status"`
-	Version          string   `json:"version"`
-	EpochID          string   `json:"epoch_id"`
-	AuthRequired     bool     `json:"auth_required"`
-	AuthMode         string   `json:"auth_mode"`
-	Endpoints        []string `json:"endpoints"`
-	ActiveRooms      uint32   `json:"active_rooms"`
-	BufferedMessages uint64   `json:"buffered_messages"`
-	BufferedBytes    uint64   `json:"buffered_bytes"`
-	ActiveWaiters    uint32   `json:"active_waiters"`
-	ActivePeers      uint32   `json:"active_peers"`
-	EvictionsTotal   uint64   `json:"evictions_total"`
-	DedupHitsTotal   uint64   `json:"dedup_hits_total"`
-	UptimeMS         uint64   `json:"uptime_ms"`
-	HeapAllocBytes   uint64   `json:"heap_alloc_bytes"`
+	Status             string   `json:"status"`
+	Version            string   `json:"version"`
+	EpochID            string   `json:"epoch_id"`
+	AuthRequired       bool     `json:"auth_required"`
+	AuthMode           string   `json:"auth_mode"`
+	Endpoints          []string `json:"endpoints"`
+	ActiveRooms        uint32   `json:"active_rooms"`
+	BufferedMessages   uint64   `json:"buffered_messages"`
+	BufferedBytes      uint64   `json:"buffered_bytes"`
+	ActiveWaiters      uint32   `json:"active_waiters"`
+	ActivePeers        uint32   `json:"active_peers"`
+	EvictionsTotal     uint64   `json:"evictions_total"`
+	DedupHitsTotal     uint64   `json:"dedup_hits_total"`
+	UptimeMS           uint64   `json:"uptime_ms"`
+	HeapAllocBytes     uint64   `json:"heap_alloc_bytes"`
+	RegistryGeneration uint64   `json:"registry_generation"`
+	RegistryHash       string   `json:"registry_hash"`
+	RegistryLoadedAt   string   `json:"registry_loaded_at"`
 }
 
 func validateWaitExitFlags(strictExit bool, timeoutExitSet bool, timeoutExitCode int) error {
@@ -673,26 +676,109 @@ func sanitizeTerminalMultiline(s string) string {
 	return b.String()
 }
 
+const humanShortNDIPrefixLen = 12
+
+func isASCIIHexString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// formatHumanOrigin formats an immutable server-stamped Origin into a compact,
+// terminal-sanitized badge displayed directly alongside declared handles in
+// --human output (FR-46, FR-36).
+func formatHumanOrigin(o *OriginJSON) string {
+	if o == nil {
+		return ""
+	}
+	switch o.Type {
+	case "local":
+		if o.KeyID != "" {
+			return "[key:" + sanitizeTerminalInline(o.KeyID) + "]"
+		}
+		if o.UID != nil {
+			return fmt.Sprintf("[local:uid=%d]", *o.UID)
+		}
+		return "[local]"
+	case "loopback":
+		if o.KeyID != "" {
+			return "[key:" + sanitizeTerminalInline(o.KeyID) + "]"
+		}
+		return "[loopback]"
+	case "ndx_ip":
+		dev := strings.TrimSpace(o.DeviceID)
+		if strings.HasPrefix(dev, "ndi:") {
+			rest := dev[len("ndi:"):]
+			if isASCIIHexString(rest) && len(rest) > humanShortNDIPrefixLen {
+				return "[ndi:" + strings.ToLower(rest[:humanShortNDIPrefixLen]) + "]"
+			}
+			return "[ndi:" + sanitizeTerminalInline(rest) + "]"
+		}
+		if dev != "" {
+			return "[ndx_ip:" + sanitizeTerminalInline(dev) + "]"
+		}
+		return "[ndx_ip]"
+	default:
+		if o.KeyID != "" {
+			return "[key:" + sanitizeTerminalInline(o.KeyID) + "]"
+		}
+		if o.DeviceID != "" {
+			return "[origin:" + sanitizeTerminalInline(o.DeviceID) + "]"
+		}
+		if o.Type != "" {
+			return "[" + sanitizeTerminalInline(o.Type) + "]"
+		}
+		return ""
+	}
+}
+
+func formatHumanHandleWithOrigin(from string, origin *OriginJSON) string {
+	handle := sanitizeTerminalInline(from)
+	if badge := formatHumanOrigin(origin); badge != "" {
+		return handle + " " + badge
+	}
+	return handle
+}
+
+func printHumanPeer(w io.Writer, p PeerJSON) error {
+	actor := formatHumanHandleWithOrigin(p.From, p.Origin)
+	if p.Note != "" {
+		_, err := fmt.Fprintf(w, "%s\tstate=%s\tnote=\"%s\"\tupdated=%s\n",
+			actor,
+			sanitizeTerminalInline(p.State),
+			sanitizeTerminalQuoted(p.Note),
+			sanitizeTerminalInline(p.UpdatedTS))
+		return err
+	}
+	_, err := fmt.Fprintf(w, "%s\tstate=%s\tupdated=%s\n",
+		actor,
+		sanitizeTerminalInline(p.State),
+		sanitizeTerminalInline(p.UpdatedTS))
+	return err
+}
+
 func printHumanMessage(w io.Writer, m MessageJSON) error {
 	target := ""
 	if m.To != "" {
 		target = " -> " + sanitizeTerminalInline(m.To)
 	}
-	keyInfo := ""
-	if m.Origin != nil && m.Origin.KeyID != "" {
-		keyInfo = " (key=" + sanitizeTerminalInline(m.Origin.KeyID) + ")"
-	}
 	replyInfo := ""
 	if m.ReplyTo > 0 {
 		replyInfo = fmt.Sprintf(" [reply:#%d]", m.ReplyTo)
 	}
-	_, err := fmt.Fprintf(w, "[%s #%d %s] %s%s%s%s: %s\n",
+	_, err := fmt.Fprintf(w, "[%s #%d %s] %s%s%s: %s\n",
 		sanitizeTerminalInline(m.Room),
 		m.Seq,
 		sanitizeTerminalInline(m.Kind),
-		sanitizeTerminalInline(m.From),
+		formatHumanHandleWithOrigin(m.From, m.Origin),
 		target,
-		keyInfo,
 		replyInfo,
 		sanitizeTerminalMultiline(m.Text),
 	)
