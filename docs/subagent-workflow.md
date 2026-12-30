@@ -2,6 +2,8 @@
 
 This guide defines the provider- and harness-agnostic operating pattern for coordinating multiple concurrent AI agents through **`alchat`** (`agent-live`). It is verified directly against the compiled `alchat` CLI surface.
 
+> **Portable agent skills:** Drop-in skills for this workflow live under [`deploy/skills/`](../deploy/skills/README.md): [`al-chat-liaison`](../deploy/skills/al-chat-liaison/SKILL.md), [`al-chat-orchestrator`](../deploy/skills/al-chat-orchestrator/SKILL.md), [`al-chat-setup`](../deploy/skills/al-chat-setup/SKILL.md), and [`al-chat-ops`](../deploy/skills/al-chat-ops/SKILL.md). See also the [Documentation Index](README.md), [Core Concepts](concepts.md), [CLI Reference](cli-reference.md), and [Security Model](security.md).
+
 ---
 
 ## 1. The Orchestrator → Delegated Liaison Model
@@ -27,7 +29,7 @@ An orchestrating agent should **not** block its primary implementation loop on l
 
 `alchat serve` enforces per-harness Ed25519 request authentication **by default** (`--auth=required`). Only public keys live in `<config-dir>/authorized_keys.json` (`0600`); private seeds are encrypted at rest with Argon2id + XChaCha20-Poly1305 in `<config-dir>/keys/<key_id>.key.enc` (`0600`) inside `0700` directories.
 
-> **Note:** Interactive host harness scanning and OS service installation (`alchat init` / `alchat install`) arrive in Phase `P03`. Use `alchat key` directly in `P02`.
+> **Quick provisioning:** Run `alchat init` (or `alchat install`) to scan installed harnesses, generate encrypted Ed25519 keys, and optionally write OS service templates (see [Installation & Service Packaging](install.md)), or manage individual keys with `alchat key` below.
 
 ### Passphrase Precedence (Never on CLI argv)
 

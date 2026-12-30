@@ -1,0 +1,28 @@
+# `agent-live` (`alchat`) Documentation
+
+Documentation for installing, operating, securing, and coordinating AI agents with **`alchat`**.
+
+## Guides
+
+| Document | Purpose |
+| --- | --- |
+| [Quickstart](quickstart.md) | 5-minute walkthrough from building `alchat` to two delegated liaisons exchanging signed messages with `--cursor-file`. |
+| [Core Concepts](concepts.md) | Rooms, per-room `seq`, `epoch_id` and cursor resets, eviction ceilings, two-phase presence, targeting, idempotency, and the stateless bus vs encrypted keystore split. |
+| [CLI Reference](cli-reference.md) | Complete M1 reference for every `alchat` subcommand, flag, `ALCHAT_*` environment variable, config precedence, exit code, and JSON/NDJSON schema. |
+| [Delegated Sub-Agent Workflow](subagent-workflow.md) | Orchestrator → liaison operating pattern, playbook, secret-pattern guard, and recovery recipes. |
+| [Security Model](security.md) | Anti-poisoning threat model, Ed25519 request signing, Argon2id + XChaCha20-Poly1305 keystore, room ACLs, `SIGHUP` revocation, secret guard, and transport/OS hardening. |
+| [Installation & Service Packaging](install.md) | Static `CGO_ENABLED=0` builds, `alchat init`, Linux `systemd` (`LISTEN_FDS` / `sd_notify`), WSL2 DrvFs policy, OpenBSD `rc.d` (`unveil`/`pledge`), and macOS `launchd`. |
+
+## Portable Agent Skillset
+
+Drop-in skills for Antigravity, Claude Code, Codex, Pi, Hermes, OpenCode, Cursor, and scripts live under [`deploy/skills/`](../deploy/skills/README.md):
+
+- [`al-chat-liaison`](../deploy/skills/al-chat-liaison/SKILL.md) — Delegated sub-agent room loop.
+- [`al-chat-orchestrator`](../deploy/skills/al-chat-orchestrator/SKILL.md) — Parent agent delegation and repo persistence.
+- [`al-chat-setup`](../deploy/skills/al-chat-setup/SKILL.md) — Binary installation, `alchat init`, passphrase channels, and service setup.
+- [`al-chat-ops`](../deploy/skills/al-chat-ops/SKILL.md) — Daemon health, key rotation/revocation (`SIGHUP`), limits, and troubleshooting.
+
+## Architecture Decision Records
+
+- [ADR 0001: Go Single Binary & `ndx-netd` Isolation](decisions/0001-go-single-binary-and-ndx-netd-isolation.md)
+- [ADR 0002: Default-ON Ed25519 Harness Auth & Encrypted Keystore](decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md)

@@ -1,0 +1,305 @@
+# CLI Reference (`alchat`)
+
+Complete reference for the `alchat` binary in `M1` (`serve`, `init`/`install`, `key`, `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `leave`, `clear`, `status`, `version`), verified against `alchat <subcommand> --help` and live execution.
+
+> **Flag placement rule:** Go's `flag` package stops parsing flags at the first positional argument. On `alchat say` and `alchat ask`, place **all flags before the message text** (e.g., `alchat say --json --room general --from bot "hello"`, not `alchat say --room general --from bot "hello" --json`).
+
+---
+
+## 1. Configuration Precedence & Environment Variables
+
+Both `alchat serve` and client subcommands resolve settings in strict 4-tier precedence order (highest to lowest):
+
+1. **CLI flags**
+2. **`ALCHAT_*` environment variables**
+3. **Optional JSON config file:** `--config <path>` > `ALCHAT_CONFIG` > `<config-dir>/config.json`
+4. **Built-in safe defaults:** platform `AF_UNIX` socket (`$XDG_RUNTIME_DIR/alchat/live.sock` or `/tmp/alchat-<uid>/live.sock`, always `< 104` bytes) and `$XDG_CONFIG_HOME/alchat` (fallback `~/.config/alchat`)
+
+> `alchat serve` parses `config.json` strictly (unknown fields fail closed). Client subcommands read only `config_dir`, `socket`, `auth`, and `insecure_no_auth` from a shared `config.json` and ignore server-only keys.
+
+### Environment Variables
+
+| Variable | Scope | Description |
+| --- | --- | --- |
+| `ALCHAT_CONFIG` | Daemon + Client | Path to optional JSON config file |
+| `ALCHAT_CONFIG_DIR` | Daemon + Client + `key` + `init` | Config/keystore directory (default `~/.config/alchat`) |
+| `ALCHAT_SOCKET` | Daemon + Client | `AF_UNIX` socket path (`< 104` bytes) |
+| `ALCHAT_AUTH` | Daemon + Client | Authentication mode (`required`) |
+| `ALCHAT_INSECURE_NO_AUTH` | Daemon + Client | Boolean (`true`/`false`) opt-out of Ed25519 auth |
+| `ALCHAT_KEY` | Client | Ed25519 `key_id` used to sign requests |
+| `ALCHAT_FROM` | Client | Default sender/waiter handle (`--from`) |
+| `ALCHAT_PASSPHRASE_FD` | Client + `key` + `init` | Numeric FD supplying key unlock/create passphrase (priority 1) |
+| `ALCHAT_PASSPHRASE_FILE` | Client + `key` + `init` | `0600` regular non-symlink file supplying passphrase (priority 2) |
+| `ALCHAT_PASSPHRASE` | Client + `key` + `init` | Environment passphrase (priority 3; TTY is priority 4) |
+| `ALCHAT_NEW_PASSPHRASE_FD` | `key passwd` | Numeric FD for replacement passphrase (priority 1) |
+| `ALCHAT_NEW_PASSPHRASE_FILE` | `key passwd` | `0600` file for replacement passphrase (priority 2) |
+| `ALCHAT_NEW_PASSPHRASE` | `key passwd` | Env var for replacement passphrase (priority 3; TTY is priority 4) |
+| `ALCHAT_SOCKET_MODE` | Daemon | `0600` (default) or `0660` (shared-group) |
+| `ALCHAT_ALLOW_UID` | Daemon | Comma-separated allowed peer UIDs |
+| `ALCHAT_ALLOW_GID` | Daemon | Comma-separated allowed peer GIDs |
+| `ALCHAT_LOG_FORMAT` | Daemon | `text` (default) or `json` |
+| `ALCHAT_LOG_LEVEL` | Daemon | `debug`, `info` (default), `warn`, or `error` |
+| `ALCHAT_MAX_CONNECTIONS` | Daemon | Max concurrent connections (default `256`) |
+| `ALCHAT_DRAIN_TIMEOUT` | Daemon | Graceful shutdown drain timeout (default `2s`) |
+| `ALCHAT_MEMORY_LIMIT` | Daemon | Go runtime memory limit (e.g. `128MiB`, `256MB`) |
+| `ALCHAT_AUTH_NONCE_CACHE_MAX` | Daemon | Max Ed25519 replay cache entries (default `16384`) |
+| `ALCHAT_MAX_ROOMS` | Daemon | Max active rooms (default `256`) |
+| `ALCHAT_MAX_MSGS_PER_ROOM` | Daemon | Max buffered messages per room (default `500`) |
+| `ALCHAT_MAX_MSG_BYTES` | Daemon | Max UTF-8 message bytes (default `16384`, hard cap `32768`) |
+| `ALCHAT_MAX_TOTAL_BYTES` | Daemon | Max global buffered bytes (default `67108864`) |
+| `ALCHAT_ROOM_IDLE_TTL` | Daemon | Idle room expiration TTL (default `24h0m0s`) |
+| `ALCHAT_OP_ID_LRU_PER_ROOM` | Daemon | Per-room `op_id` dedup LRU size (default `256`) |
+| `ALCHAT_MAX_PEERS_PER_ROOM` | Daemon | Max active peers per room (default `128`) |
+| `ALCHAT_MAX_NOTE_BYTES` | Daemon | Max presence `--note` byte length (default `120`) |
+| `ALCHAT_RESPONSE_MAX_BYTES` | Daemon | Soft response batch byte budget (default `524288`) |
+| `ALCHAT_MAX_LOCAL_WAIT` | Daemon | Max local blocking `wait` duration (default `10m0s`) |
+| `ALCHAT_WORKING_LEASE` | Daemon | Working presence lease TTL (default `1m0s`, hard cap `300s`) |
+| `ALCHAT_TIMEOUT_GRACE` | Daemon | Reconnecting presence grace after clean timeout (default `10s`) |
+| `ALCHAT_LAUNCHD_FD` | Daemon (macOS) | Optional activated listening `AF_UNIX` FD from a `launchd` shim |
+| `ALCHAT_LAUNCHD_SOCKET_NAME` | Daemon (macOS) | Optional socket name label paired with `ALCHAT_LAUNCHD_FD` |
+
+---
+
+## 2. Exit Codes & Output Formats
+
+Non-TTY stdout emits compact JSON (one JSON object per line / NDJSON for `watch`); TTY stdout emits concise human-readable text. Force either format with `--json` or `--human` (combining both exits `1`).
+
+| Outcome | Exit Code | Notes |
+| --- | :---: | --- |
+| Command succeeded / `status: "ok"` | `0` | |
+| Clean `timeout` on `wait` / `ask` | `0` | Harness-safe default; `--strict-exit` exits `2`; `--timeout-exit-code N` exits `N` (`0..255`). Combining both fails with `1`. |
+| `status: "reset"` or `status: "shutting_down"` | `3` | Applies to `wait`, `ask`, `watch`, and `read`. `--cursor-file` is left untouched. |
+| `watch` stopped by `SIGINT` / `SIGTERM` | `0` | Clean stream stop. |
+| `wait` / `ask` interrupted by signal | `128 + sig` | Immediate `AF_UNIX` close drops `listening` presence. |
+| Usage, config, auth/ACL, secret-guard, or transport error | `1` | Diagnostic printed to stderr. |
+
+---
+
+## 3. Daemon & Setup Subcommands
+
+### `alchat serve [flags]`
+
+Runs the stateless `AF_UNIX` gRPC chat daemon. Reloads `authorized_keys.json` atomically on `SIGHUP`; drains waiters cleanly on `SIGTERM`/`SIGINT`.
+
+| Flag | JSON Config Key | Default | Description |
+| --- | --- | --- | --- |
+| `--config <path>` | *(file path)* | `<config-dir>/config.json` | Optional strict JSON config file |
+| `--config-dir <dir>` | `config_dir` | `~/.config/alchat` | Directory containing `authorized_keys.json` |
+| `--socket <path>` | `socket` | platform default | `AF_UNIX` socket path (`< 104` bytes) |
+| `--socket-mode <mode>` | `socket_mode` | `0600` | Socket mode: `0600` or `0660` (shared-group) |
+| `--allow-uid <list>` | `allow_uids` | caller UID | Allowed peer UID(s), CSV or repeatable |
+| `--allow-gid <list>` | `allow_gids` | none | Allowed peer GID(s), CSV or repeatable |
+| `--auth <mode>` | `auth` | `required` | Authentication mode (`required`) |
+| `--insecure-no-auth` | `insecure_no_auth` | `false` | Disable Ed25519 auth explicitly (logs WARN) |
+| `--log-format <fmt>` | `log_format` | `text` | `text` or `json` |
+| `--log-level <lvl>` | `log_level` | `info` | `debug`, `info`, `warn`, or `error` |
+| `--max-connections <n>` | `max_connections` | `256` | Maximum concurrent connections |
+| `--drain-timeout <dur>` | `drain_timeout` | `2s` | Graceful shutdown drain timeout |
+| `--memory-limit <size>` | `memory_limit` | auto (`128MiB` floor) | Go runtime memory limit (e.g. `128MiB`, `256MB`) |
+| `--auth-nonce-cache-max <n>` | `auth_nonce_cache_max` | `16384` | Maximum Ed25519 replay cache entries |
+| `--max-rooms <n>` | `max_rooms` | `256` | Maximum active rooms |
+| `--max-msgs-per-room <n>` | `max_msgs_per_room` | `500` | Maximum buffered messages per room |
+| `--max-msg-bytes <n>` | `max_msg_bytes` | `16384` | Maximum UTF-8 message bytes (hard cap `32768`) |
+| `--max-total-bytes <n>` | `max_total_bytes` | `67108864` | Maximum global buffered bytes |
+| `--room-idle-ttl <dur>` | `room_idle_ttl` | `24h0m0s` | Idle room expiration TTL |
+| `--op-id-lru-per-room <n>` | `op_id_lru_per_room` | `256` | Per-room `op_id` deduplication LRU capacity |
+| `--max-peers-per-room <n>` | `max_peers_per_room` | `128` | Maximum active peers per room |
+| `--max-note-bytes <n>` | `max_note_bytes` | `120` | Maximum presence note byte length |
+| `--response-max-bytes <n>` | `response_max_bytes` | `524288` | Soft response batch byte budget |
+| `--max-local-wait <dur>` | `max_local_wait` | `10m0s` | Maximum local blocking `wait` duration |
+| `--working-lease <dur>` | `working_lease` | `1m0s` | Working presence lease TTL (hard cap `300s`) |
+| `--timeout-grace <dur>` | `timeout_grace` | `10s` | Reconnecting grace after clean timeout |
+
+### `alchat init [flags]` (alias: `alchat install [flags]`)
+
+Scans the host for installed standard harnesses (`claude-code`, `codex`, `antigravity`, `pi`, `hermes`, `opencode`, `cursor`), generates encrypted Ed25519 keypairs, updates `authorized_keys.json`, and optionally writes an OS service unit.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--harnesses <list>` | none | Comma-separated or repeatable harness key IDs (detected or custom) |
+| `--all-detected` | `false` | Authorize all standard harnesses detected on this host |
+| `--non-interactive` | `false` | Disable prompts; fails closed without `--harnesses` or `--all-detected` |
+| `--config-dir <dir>` | `~/.config/alchat` | Config/keystore directory |
+| `--rooms <glob,...>` | `*` | Allowed room glob(s) for newly generated keys (CSV or repeatable) |
+| `--force` | `false` | Overwrite existing encrypted keyfiles and registry entries |
+| `--install-service` | `false` | Render and write OS service unit (`systemd`, `launchd`, or `rc.d`) |
+| `--service-scope <scope>` | OS default | `user` or `system` (requires `--install-service`) |
+| `--service-dir <dir>` | OS default | Override output directory for rendered service unit (requires `--install-service`) |
+| `--json` / `--human` | auto | Force JSON or human output |
+
+### `alchat key <subcommand> [flags]`
+
+Manages encrypted Ed25519 keypairs and `authorized_keys.json`.
+
+- **`alchat key gen`**: `--name <id>` (required), `--harness <label>`, `--rooms <glob,...>` (default `*`), `--config-dir <dir>`, `--force`, `--json`, `--human`.
+- **`alchat key list`**: `--config-dir <dir>`, `--json`, `--human`.
+- **`alchat key revoke`**: `--name <id>` (required), `--config-dir <dir>`, `--reload-pid <pid>` (sends `SIGHUP`), `--json`, `--human`.
+- **`alchat key export-pub`**: `--name <id>` (required), `--config-dir <dir>`, `--json`, `--human`.
+- **`alchat key passwd`**: `--name <id>` (required), `--config-dir <dir>`, `--json`, `--human`.
+
+### `alchat version` (aliases: `--version`, `-v`)
+
+Prints `alchat <version>` and exits `0`.
+
+---
+
+## 4. Common Client Flags
+
+All chat subcommands (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `leave`, `clear`, `status`) accept:
+
+| Flag | Description |
+| --- | --- |
+| `--config <path>` | Path to optional JSON config file |
+| `--config-dir <dir>` | Config/keystore directory (default `~/.config/alchat`) |
+| `--socket <path>` | `AF_UNIX` socket path |
+| `--key <key_id>` | Ed25519 harness key ID (env: `ALCHAT_KEY`) |
+| `--insecure-no-auth` | Connect without Ed25519 signing (for local `--insecure-no-auth` daemons only) |
+| `--json` / `--human` | Force machine-readable JSON or concise human output |
+| `--peer <alias-or-ndi>` | Reserved for M3 remote federation (present on all chat commands **except `leave`**; fails closed in M1; permanently rejected on `clear`) |
+
+---
+
+## 5. Chat Subcommands
+
+### `alchat say [flags] [text]`
+
+Posts a signed message (inline positional text or stdin). Enforces the client-side secret-pattern guard before dialing.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--room <slug>` | *(required)* | Target room slug |
+| `--from <handle>` | `ALCHAT_FROM` | Sender handle |
+| `--to <handle>` | none | Optional target peer handle |
+| `--kind <kind>` | `chat` | `chat`, `question`, `decision`, `status`, or `handoff` |
+| `--reply-to <seq>` | `0` | Optional sequence number being replied to |
+| `--op-id <token>` | none | Optional idempotency token (`^[A-Za-z0-9._:-]{1,128}$`) |
+| `--note <text>` | none | Optional presence status note (`<= 120` bytes) |
+| `--leave` | `false` | Clear caller presence immediately after posting |
+| `--allow-sensitive` | `false` | Override client-side secret-pattern guard for sanitized examples/tests |
+| `--stdin` | `false` | Read multiline message text from stdin (mutually exclusive with inline text) |
+
+### `alchat ask [flags] [text]`
+
+Atomically posts a message and waits starting at the posted `seq` with `exclude_from = --from` (zero self-echo).
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--room <slug>` | *(required)* | Target room slug |
+| `--from <handle>` | `ALCHAT_FROM` | Sender and waiter handle |
+| `--to <handle>` | none | Optional target peer handle |
+| `--kind <kind>` | `question` | `chat`, `question`, `decision`, `status`, or `handoff` |
+| `--reply-to <seq>` | `0` | Optional sequence number being replied to |
+| `--op-id <token>` | none | Optional idempotency token |
+| `--note <text>` | none | Optional presence status note (`<= 120` bytes) |
+| `--timeout <dur>` | `30s` | Wait timeout in seconds (`120`, `0.5`, `0`) or Go duration (`2m`, `500ms`) |
+| `--limit <n>` | daemon default | Maximum reply messages (`1..2147483647`) |
+| `--cursor-file <path>` | none | Workspace-owned atomic JSON cursor file (`0600`) |
+| `--only-to <handle>` | none | Wake only on replies addressed to this handle |
+| `--include-broadcast` | `false` | With `--only-to`, also wake on untargeted broadcasts |
+| `--allow-sensitive` | `false` | Override client-side secret-pattern guard |
+| `--stdin` | `false` | Read multiline message text from stdin |
+| `--strict-exit` | `false` | Exit `2` on clean timeout instead of `0` |
+| `--timeout-exit-code <N>` | unset | Explicit exit code (`0..255`) on clean timeout |
+
+### `alchat wait [flags]`
+
+Blocks for unread messages across one (`--room`) or multiple (`--rooms`) rooms.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--room <slug>` | none | Single room slug (mutually exclusive with `--rooms`) |
+| `--rooms <r1,r2,...>` | none | Comma-separated room slugs (mutually exclusive with `--room`) |
+| `--from <handle>` | `ALCHAT_FROM` | Waiter handle |
+| `--since <spec>` | cursor/0 | Starting sequence: `0`, `<N>`, or `latest` |
+| `--cursor-file <path>` | none | Workspace-owned atomic JSON cursor file (`0600`) |
+| `--epoch <id>` | cursor epoch | Expected daemon `epoch_id` |
+| `--timeout <dur>` | `30s` | Wait timeout in seconds or Go duration |
+| `--limit <n>` | daemon default | Maximum messages (`1..2147483647`) |
+| `--exclude-self` | `false` | Ignore messages whose `from` matches `--from` |
+| `--only-to <handle>` | none | Wake only on messages addressed to this handle |
+| `--include-broadcast` | `false` | With `--only-to`, also wake on untargeted broadcasts |
+| `--note <text>` | none | Optional presence status note (`<= 120` bytes) |
+| `--strict-exit` | `false` | Exit `2` on clean timeout instead of `0` |
+| `--timeout-exit-code <N>` | unset | Explicit exit code (`0..255`) on clean timeout |
+
+### `alchat watch [flags]`
+
+Streams matching messages continuously as NDJSON (one JSON object per line). Exits `0` on `SIGINT`/`SIGTERM`, `3` on `reset` or `shutting_down`.
+
+Flags: `--room`, `--rooms`, `--from`, `--since`, `--cursor-file`, `--epoch`, `--exclude-self`, `--only-to`, `--include-broadcast`, `--note` (plus common client flags).
+
+### `alchat read [flags]`
+
+Non-blocking catch-up (`--tail <N>`) or forward read (`--since 0|<N>|latest` or `--cursor-file <path>`).
+
+| Flag | Description |
+| --- | --- |
+| `--room <slug>` | Target room slug (required) |
+| `--since <spec>` | Read strictly after `0`, `<N>`, or `latest` (mutually exclusive with `--tail`) |
+| `--tail <N>` | Return most recent `N` messages oldest-to-newest (mutually exclusive with `--since`, `--epoch`, `--limit`) |
+| `--cursor-file <path>` | Workspace-owned atomic JSON cursor file (`0600`) |
+| `--epoch <id>` | Expected daemon `epoch_id` (for `--since` / `--cursor-file` reads) |
+| `--limit <n>` | Maximum messages for `--since` reads (`1..2147483647`) |
+
+### `alchat rooms [flags]`
+
+Lists active rooms with `count`, `oldest_seq`, `latest_seq`, `peer_count`, `idle_ms`, and `buffered_bytes`. Accepts common client flags.
+
+### `alchat who [flags]`
+
+Lists active peer presence in a room. Requires `--room <slug>` (plus common client flags).
+
+### `alchat leave [flags]`
+
+Clears caller presence lease in a room immediately. Requires `--room <slug>` and `--from <handle>` (or `ALCHAT_FROM`), plus common client flags (no `--peer`).
+
+### `alchat clear [flags]`
+
+Clears local room buffer(s). Strictly local-only (`--peer` is permanently forbidden). Requires exactly one of `--room <slug>` or `--all`.
+
+### `alchat status [flags]`
+
+Reports daemon readiness, version, `epoch_id`, auth mode, endpoints, active rooms/waiters/peers, buffered messages/bytes, evictions, dedup hits, uptime, and heap allocation. Accepts common client flags.
+
+---
+
+## 6. JSON & NDJSON Output Schemas
+
+### Core Objects
+
+- **`Origin`:** `{ "type": "local|loopback|ndx_ip", "uid"?: uint32, "pid"?: uint32, "key_id"?: string, "device_id"?: string }`
+- **`Message`:** `{ "seq": uint64, "room": string, "from": string, "to"?: string, "ts": RFC3339Millis, "text": string, "kind": "chat|question|decision|status|handoff", "reply_to"?: uint64, "op_id"?: string, "origin"?: Origin }`
+- **`PeerPresence`:** `{ "room": string, "from": string, "origin"?: Origin, "state": "listening|working|reconnecting", "note"?: string, "updated_ts": RFC3339Millis }`
+- **`RoomCursorState`:** `{ "room": string, "oldest_seq": uint64, "latest_seq": uint64, "next_seq": uint64, "evicted": bool, "cursor_reset": bool, "has_more": bool, "peers": PeerPresence[] }`
+
+### Subcommand Envelopes
+
+| Command | Top-Level JSON Fields |
+| --- | --- |
+| `say` | `status`, `epoch_id`, `deduplicated`, `delivered_to`, `message`, `peers` |
+| `read` | `status`, `epoch_id`, `room`, `oldest_seq`, `latest_seq`, `next_seq`, `evicted`, `cursor_reset`, `has_more`, `messages`, `peers` |
+| `wait` | `status`, `epoch_id`, `room?`, `oldest_seq?`, `latest_seq?`, `next_seq?`, `evicted`, `cursor_reset`, `has_more`, `messages`, `peers`, `cursors` (map of room → `RoomCursorState`) |
+| `ask` | Same as `wait` plus `posted`: `{ "message", "epoch_id", "deduplicated", "delivered_to" }` |
+| `watch` (NDJSON) | `status`, `epoch_id`, `message?`, `cursor?`, `evicted`, `cursor_reset` |
+| `rooms` | `status`, `epoch_id`, `rooms`: `[{ "room", "count", "oldest_seq", "latest_seq", "peer_count", "idle_ms", "buffered_bytes" }]` |
+| `who` | `status`, `epoch_id`, `room`, `peers` |
+| `leave` | `status`, `epoch_id`, `room`, `from`, `removed` |
+| `clear` | `status`, `epoch_id`, `cleared_rooms`, `cleared_messages` |
+| `status` | `status`, `version`, `epoch_id`, `auth_required`, `auth_mode`, `endpoints`, `active_rooms`, `buffered_messages`, `buffered_bytes`, `active_waiters`, `active_peers`, `evictions_total`, `dedup_hits_total`, `uptime_ms`, `heap_alloc_bytes` |
+| `init` / `install` | `status`, `config_dir`, `authorized_keys_file?`, `detected_harnesses`, `selected_harnesses`, `provisioned`, `service?` |
+| `key gen` | `status`, `key_id`, `harness?`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked`, `key_file`, `authorized_keys_file` |
+| `key list` | `status`, `authorized_keys_file`, `keys` |
+| `key revoke` | `status`, `key_id`, `revoked`, `authorized_keys_file`, `reload_signaled`, `reload_pid?` |
+| `key export-pub` | `status`, `key_id`, `harness?`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked` |
+| `key passwd` | `status`, `key_id`, `fingerprint`, `key_file`, `reencrypted` |
+
+---
+
+<!-- planned-flags:start -->
+## 7. Planned (Post-M1 Milestones)
+
+The following flags and transports are planned for upcoming milestones and are **not** yet enabled in `M1`:
+
+- **M2 (`P04` — Loopback Bridges):** Opt-in fail-closed loopback TCP gRPC (`--grpc-listen 127.0.0.1:<port>`), loopback HTTP/1.1 JSON + SSE (`--http-listen 127.0.0.1:<port>`), and Unix-socket HTTP (`--http-socket <path>`).
+- **M3 (`P05`–`P06` — Cross-Host `ndx-ip` Federation):** Remote `--peer <alias-or-ndi>` routing via `ndx-netd` (`PNX1` + `/broker/v1/*`) and `--direct-broker` mode.
+<!-- planned-flags:end -->
