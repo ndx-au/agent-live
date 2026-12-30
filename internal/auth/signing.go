@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -222,6 +223,9 @@ func NewVerifier(reg *Registry, cfg VerifierConfig) (*Verifier, error) {
 	if cfg.SkewWindow <= 0 || cfg.NonceTTL <= 0 || cfg.NonceCacheMax < 1 {
 		return nil, fmt.Errorf("%w: verifier bounds must be positive", ErrInvalidArgument)
 	}
+	if cfg.SkewWindow > math.MaxInt64/2 || cfg.NonceTTL < 2*cfg.SkewWindow {
+		return nil, fmt.Errorf("%w: nonce_ttl (%s) must be >= 2*skew_window (%s)", ErrInvalidArgument, cfg.NonceTTL, cfg.SkewWindow)
+	}
 
 	v := &Verifier{
 		configDir:     cfg.ConfigDir,
@@ -299,6 +303,21 @@ func (v *Verifier) ActiveKeyCount() int {
 	return n
 }
 
+// withinSkewMS reports whether tsMS is non-negative and within ±maxSkewMS of
+// nowMS without signed int64 subtraction/negation overflow.
+func withinSkewMS(nowMS, tsMS, maxSkewMS int64) bool {
+	if tsMS < 0 || maxSkewMS < 0 {
+		return false
+	}
+	var diff uint64
+	if tsMS <= nowMS {
+		diff = uint64(nowMS) - uint64(tsMS)
+	} else {
+		diff = uint64(tsMS) - uint64(nowMS)
+	}
+	return diff <= uint64(maxSkewMS)
+}
+
 // VerifyRequest authenticates headers/signature/clock-skew/replay-cache and
 // authorizes every room in in.Rooms against the key's allowed_rooms ACL.
 func (v *Verifier) VerifyRequest(in VerifyInput) (Principal, error) {
@@ -326,13 +345,13 @@ func (v *Verifier) VerifyRequest(in VerifyInput) (Principal, error) {
 		return Principal{}, fmt.Errorf("%w: malformed x-alchat-sig", ErrUnauthenticated)
 	}
 
-	// Clock skew check (±30s default).
-	now := v.clock().UTC()
-	skewMS := now.UnixMilli() - tsMS
-	if skewMS < 0 {
-		skewMS = -skewMS
-	}
-	if skewMS > v.skewWindow.Milliseconds() {
+	// Overflow-safe clock skew check (±30s default). Strip any monotonic clock
+	// reading so wall-clock now.UnixMilli() and replay-cache now.Before(exp)
+	// always evaluate against the exact same wall-clock instant.
+	now := v.clock().UTC().Round(0)
+	nowMS := now.UnixMilli()
+	maxSkewMS := v.skewWindow.Milliseconds()
+	if !withinSkewMS(nowMS, tsMS, maxSkewMS) {
 		v.failureTotal.Add(1)
 		v.skewRejected.Add(1)
 		return Principal{}, fmt.Errorf("%w: %w", ErrUnauthenticated, ErrClockSkew)
@@ -364,7 +383,21 @@ func (v *Verifier) VerifyRequest(in VerifyInput) (Principal, error) {
 		return Principal{}, fmt.Errorf("%w: signature verification failed", ErrUnauthenticated)
 	}
 
-	// Bounded 60s TTL replay cache check & insertion (fail closed if saturated).
+	// Bounded replay cache check & insertion (fail closed if saturated).
+	// Retain each accepted (key_id, nonce) until strictly past the last
+	// millisecond that tsMS can pass withinSkewMS, preventing replay at the
+	// inclusive +skew boundary (e.g., ts=t0+30s replayed at t0+60.000s..+60.000999s).
+	var skewExp time.Time
+	if tsMS <= math.MaxInt64-maxSkewMS-1 {
+		skewExp = time.UnixMilli(tsMS + maxSkewMS + 1).UTC()
+	} else {
+		skewExp = time.UnixMilli(math.MaxInt64).UTC()
+	}
+	expiresAt := now.Add(v.nonceTTL)
+	if skewExp.After(expiresAt) {
+		expiresAt = skewExp
+	}
+
 	cacheKey := hdr.KeyID + "\x00" + hdr.Nonce
 	v.nonceMu.Lock()
 	for k, exp := range v.nonceCache {
@@ -383,7 +416,7 @@ func (v *Verifier) VerifyRequest(in VerifyInput) (Principal, error) {
 		v.failureTotal.Add(1)
 		return Principal{}, fmt.Errorf("%w: %w", ErrUnauthenticated, ErrReplayCacheFull)
 	}
-	v.nonceCache[cacheKey] = now.Add(v.nonceTTL)
+	v.nonceCache[cacheKey] = expiresAt
 	v.nonceMu.Unlock()
 
 	// Room ACL authorization check.

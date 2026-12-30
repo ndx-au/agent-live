@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -622,8 +623,8 @@ func TestVerifierConcurrencyAndLiveReloadRace(t *testing.T) {
 
 	verifier, err := auth.NewVerifierFromDir(cfgDir, auth.VerifierConfig{
 		Clock:         func() time.Time { return time.UnixMilli(unixMS.Load()).UTC() },
-		SkewWindow:    30 * time.Second,
-		NonceTTL:      5 * time.Second,
+		SkewWindow:    5 * time.Second,
+		NonceTTL:      10 * time.Second,
 		NonceCacheMax: 2048,
 	})
 	if err != nil {
@@ -657,7 +658,9 @@ func TestVerifierConcurrencyAndLiveReloadRace(t *testing.T) {
 					Body:    body,
 					Rooms:   []string{room},
 				})
-				// Deliberate duplicate replay check under concurrency.
+				// Deliberate duplicate replay check under concurrency: regardless of
+				// clock tick interleaving, NonceTTL >= 2*SkewWindow guarantees replay
+				// fails closed (ErrReplayDetected, ErrClockSkew, or ErrKeyRevoked).
 				if i%10 == 0 {
 					if _, err := verifier.VerifyRequest(auth.VerifyInput{
 						Headers: hdr,
@@ -665,15 +668,16 @@ func TestVerifierConcurrencyAndLiveReloadRace(t *testing.T) {
 						Target:  room,
 						Body:    body,
 						Rooms:   []string{room},
-					}); err == nil {
-						t.Errorf("expected error on concurrent replay")
+					}); !errors.Is(err, auth.ErrUnauthenticated) {
+						t.Errorf("expected ErrUnauthenticated on concurrent replay, got %v", err)
 					}
 				}
 			}
 		}(g)
 	}
 
-	// Concurrent live reloads + clock advancement triggering replay cache pruning.
+	// Concurrent live reloads + clock advancement (+1s x 15 = +15s > 10s NonceTTL)
+	// triggering real replay cache pruning concurrently with sign/verify/reload.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -691,13 +695,17 @@ func TestVerifierConcurrencyAndLiveReloadRace(t *testing.T) {
 			if err := verifier.Reload(); err != nil {
 				t.Errorf("Reload #%d failed: %v", i, err)
 			}
-			unixMS.Add(1000) // +1s triggers periodic pruning without tripping ±30s skew
+			unixMS.Add(1000)
 			_ = verifier.Stats()
 			time.Sleep(time.Millisecond)
 		}
 	}()
 
 	wg.Wait()
+
+	if stats := verifier.Stats(); stats.SuccessTotal == 0 {
+		t.Fatalf("expected non-zero successful verifications, got %+v", stats)
+	}
 
 	// Confirm agent-b is revoked after concurrent reload completed.
 	now := time.UnixMilli(unixMS.Load()).UTC()
@@ -714,5 +722,192 @@ func TestVerifierConcurrencyAndLiveReloadRace(t *testing.T) {
 	// Confirm key size sanity (unused ed25519 reference keeps import honest).
 	if len(kpA.PublicKey) != ed25519.PublicKeySize {
 		t.Fatal("unexpected key size")
+	}
+}
+
+func signWithRawTS(t *testing.T, kp *auth.KeyPair, method, target, rawTS string, body []byte) auth.RequestHeaders {
+	t.Helper()
+	nonce, err := auth.GenerateNonce()
+	if err != nil {
+		t.Fatalf("GenerateNonce: %v", err)
+	}
+	canonical, err := auth.CanonicalSigningInput(method, target, rawTS, nonce, body)
+	if err != nil {
+		t.Fatalf("CanonicalSigningInput: %v", err)
+	}
+	sig := ed25519.Sign(kp.PrivateKey, canonical)
+	return auth.RequestHeaders{
+		KeyID: kp.KeyID,
+		TS:    rawTS,
+		Nonce: nonce,
+		Sig:   base64.RawURLEncoding.EncodeToString(sig),
+	}
+}
+
+func TestReplayBoundaryAndVerifierConfigValidation(t *testing.T) {
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	kp, err := auth.GenerateKeyPair("codex", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := auth.NewRegistry()
+	if _, err := reg.Add("codex", "codex", kp.PublicKey, []string{"*"}, base); err != nil {
+		t.Fatal(err)
+	}
+
+	// F02: NewVerifier MUST reject NonceTTL < 2*SkewWindow and overflow-prone SkewWindow.
+	badConfigs := []struct {
+		name string
+		cfg  auth.VerifierConfig
+	}{
+		{
+			name: "nonce_ttl_5s_lt_2x_30s",
+			cfg:  auth.VerifierConfig{SkewWindow: 30 * time.Second, NonceTTL: 5 * time.Second},
+		},
+		{
+			name: "nonce_ttl_just_below_2x_skew",
+			cfg:  auth.VerifierConfig{SkewWindow: 30 * time.Second, NonceTTL: 60*time.Second - time.Millisecond},
+		},
+		{
+			name: "large_skew_with_default_60s_nonce_ttl",
+			cfg:  auth.VerifierConfig{SkewWindow: 31 * time.Second},
+		},
+		{
+			name: "skew_overflow_max_int64",
+			cfg:  auth.VerifierConfig{SkewWindow: time.Duration(math.MaxInt64), NonceTTL: time.Duration(math.MaxInt64)},
+		},
+	}
+	for _, tc := range badConfigs {
+		if _, err := auth.NewVerifier(reg, tc.cfg); !errors.Is(err, auth.ErrInvalidArgument) {
+			t.Errorf("NewVerifier(%s): got err=%v, want ErrInvalidArgument", tc.name, err)
+		}
+	}
+
+	// F02: Under default SkewWindow=30s, NonceTTL=60s, a valid request signed at ts=base+30s
+	// accepted at base MUST NOT be accepted a second time at base+60s or base+60s+500µs.
+	curTime := base
+	v, err := auth.NewVerifier(reg, auth.VerifierConfig{
+		Clock: func() time.Time { return curTime },
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier default: %v", err)
+	}
+
+	method := "/agentlive.v1.ChatService/Post"
+	target := "general"
+	body := []byte(`{"text":"boundary-probe"}`)
+	hdr, err := auth.SignRequest(kp, method, target, body, base.Add(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First verification at t = base succeeds (diff = +30000ms <= 30000ms).
+	if _, err := v.VerifyRequest(auth.VerifyInput{Headers: hdr, Method: method, Target: target, Body: body, Rooms: []string{target}}); err != nil {
+		t.Fatalf("initial verify at base failed: %v", err)
+	}
+
+	// Exact +60.000s, +60.000500s, and +60.000999999s all share UnixMilli() == base+60000ms
+	// (still within ±30000ms of ts=base+30000ms), so every replay MUST hit ErrReplayDetected!
+	for _, offset := range []time.Duration{
+		60 * time.Second,
+		60*time.Second + 500*time.Microsecond,
+		60*time.Second + 999999*time.Nanosecond,
+	} {
+		curTime = base.Add(offset)
+		if _, err := v.VerifyRequest(auth.VerifyInput{Headers: hdr, Method: method, Target: target, Body: body, Rooms: []string{target}}); !errors.Is(err, auth.ErrReplayDetected) {
+			t.Fatalf("replay at base+%s got %v, want ErrReplayDetected", offset, err)
+		}
+	}
+
+	// At +60.001s, now.UnixMilli() - tsMS == 30001ms > 30000ms -> rejected with ErrClockSkew,
+	// and a fresh request prunes the now-expired replay entry cleanly.
+	curTime = base.Add(60*time.Second + time.Millisecond)
+	if _, err := v.VerifyRequest(auth.VerifyInput{Headers: hdr, Method: method, Target: target, Body: body, Rooms: []string{target}}); !errors.Is(err, auth.ErrClockSkew) {
+		t.Fatalf("replay at base+60.001s got %v, want ErrClockSkew", err)
+	}
+	freshHdr, err := auth.SignRequest(kp, method, target, body, curTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.VerifyRequest(auth.VerifyInput{Headers: freshHdr, Method: method, Target: target, Body: body, Rooms: []string{target}}); err != nil {
+		t.Fatalf("fresh request after expiry failed: %v", err)
+	}
+	if gotSize := v.Stats().NonceCacheSize; gotSize != 1 {
+		t.Fatalf("expected old nonce pruned so NonceCacheSize=1, got %d", gotSize)
+	}
+
+	// Sub-millisecond acceptance offset: accepted at base+700µs with ts=base+30s,
+	// replayed at base+60s+800µs -> MUST still fail with ErrReplayDetected!
+	curTime = base.Add(700 * time.Microsecond)
+	hdrSub, err := auth.SignRequest(kp, method, target, body, base.Add(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.VerifyRequest(auth.VerifyInput{Headers: hdrSub, Method: method, Target: target, Body: body, Rooms: []string{target}}); err != nil {
+		t.Fatalf("sub-ms initial verify failed: %v", err)
+	}
+	curTime = base.Add(60*time.Second + 800*time.Microsecond)
+	if _, err := v.VerifyRequest(auth.VerifyInput{Headers: hdrSub, Method: method, Target: target, Body: body, Rooms: []string{target}}); !errors.Is(err, auth.ErrReplayDetected) {
+		t.Fatalf("sub-ms replay at base+60s+800µs got %v, want ErrReplayDetected", err)
+	}
+}
+
+func TestClockSkewInt64OverflowAndExtremeTimestamps(t *testing.T) {
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	curTime := base
+	kp, err := auth.GenerateKeyPair("codex", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := auth.NewRegistry()
+	if _, err := reg.Add("codex", "codex", kp.PublicKey, []string{"*"}, base); err != nil {
+		t.Fatal(err)
+	}
+	v, err := auth.NewVerifier(reg, auth.VerifierConfig{
+		Clock: func() time.Time { return curTime },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	method := "/agentlive.v1.ChatService/Post"
+	target := "general"
+	body := []byte(`{"text":"skew-overflow-probe"}`)
+	nowMS := base.UnixMilli()
+
+	// F03: Every extreme or negative signed int64 timestamp MUST fail closed with ErrClockSkew.
+	rejectCases := []struct {
+		name string
+		tsMS int64
+	}{
+		{"nowMS_minus_MinInt64_wrap", nowMS - math.MinInt64},
+		{"MinInt64", math.MinInt64},
+		{"MaxInt64", math.MaxInt64},
+		{"zero_epoch", 0},
+		{"negative_one", -1},
+		{"past_boundary_minus_30001ms", nowMS - 30001},
+		{"future_boundary_plus_30001ms", nowMS + 30001},
+	}
+	for _, tc := range rejectCases {
+		hdr := signWithRawTS(t, kp, method, target, strconv.FormatInt(tc.tsMS, 10), body)
+		_, err := v.VerifyRequest(auth.VerifyInput{Headers: hdr, Method: method, Target: target, Body: body, Rooms: []string{target}})
+		if !errors.Is(err, auth.ErrUnauthenticated) || !errors.Is(err, auth.ErrClockSkew) {
+			t.Errorf("%s (ts=%d): got err=%v, want ErrUnauthenticated+ErrClockSkew", tc.name, tc.tsMS, err)
+		}
+	}
+
+	// Exact inclusive ±30000ms boundaries still succeed.
+	for _, delta := range []int64{-30000, 0, 30000} {
+		hdr := signWithRawTS(t, kp, method, target, strconv.FormatInt(nowMS+delta, 10), body)
+		if _, err := v.VerifyRequest(auth.VerifyInput{Headers: hdr, Method: method, Target: target, Body: body, Rooms: []string{target}}); err != nil {
+			t.Errorf("valid boundary delta=%dms failed: %v", delta, err)
+		}
+	}
+
+	// Even when server clock is near Unix epoch (1000ms), negative tsMS=-1 MUST still fail closed.
+	curTime = time.UnixMilli(1000).UTC()
+	hdrNeg := signWithRawTS(t, kp, method, target, "-1", body)
+	if _, err := v.VerifyRequest(auth.VerifyInput{Headers: hdrNeg, Method: method, Target: target, Body: body, Rooms: []string{target}}); !errors.Is(err, auth.ErrClockSkew) {
+		t.Errorf("negative ts=-1 near epoch got %v, want ErrClockSkew", err)
 	}
 }
