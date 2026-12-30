@@ -22,6 +22,7 @@ import (
 	"github.com/ndx-au/agent-live/internal/hub"
 	"github.com/ndx-au/agent-live/internal/metrics"
 	"github.com/ndx-au/agent-live/internal/platform"
+	"github.com/ndx-au/agent-live/internal/pnx1"
 	"github.com/ndx-au/agent-live/internal/uds"
 )
 
@@ -156,6 +157,17 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		}
 		ts.httpTCP = httpTCPLn
 	}
+	if cfg.NDXIngressSocket != "" {
+		ndxIngressLn, err := uds.Listen(uds.ListenOptions{
+			SocketPath:  cfg.NDXIngressSocket,
+			SharedGroup: cfg.SharedGroup,
+			SocketMode:  cfg.SocketMode,
+		})
+		if err != nil {
+			return failStartup("bind ndx-ingress socket failed", err)
+		}
+		ts.ndxIngress = ndxIngressLn
+	}
 
 	endpoints := ts.endpoints()
 	peerPolicy := uds.PeerPolicy{
@@ -224,6 +236,22 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 			return failStartup("http socket server init failed", err)
 		}
 		servers = append(servers, runningServer{name: metrics.TransportHTTPUnix, srv: s, ln: ts.httpUnix})
+	}
+	if ts.ndxIngress != nil {
+		s, err := pnx1.NewServer(pnx1.ServerConfig{
+			Hub: h,
+			PeerPolicy: uds.PeerPolicy{
+				AllowedUIDs: cfg.NDXIngressUIDs,
+				AllowedGIDs: cfg.NDXIngressGIDs,
+			},
+			AllowPeers:     cfg.AllowPeers,
+			MaxConnections: cfg.MaxConnections,
+			Logger:         logger,
+		})
+		if err != nil {
+			return failStartup("pnx1 ingress server init failed", err)
+		}
+		servers = append(servers, runningServer{name: metrics.TransportPNX1, srv: s, ln: ts.ndxIngress})
 	}
 	for _, rs := range servers {
 		if err := reg.RegisterTransport(rs.name, rs.srv); err != nil {
@@ -410,10 +438,11 @@ type runningServer struct {
 
 // transportSet owns every bound listener for one alchat serve process.
 type transportSet struct {
-	primary  *uds.Listener
-	httpUnix *uds.Listener
-	grpcTCP  net.Listener
-	httpTCP  net.Listener
+	primary    *uds.Listener
+	httpUnix   *uds.Listener
+	ndxIngress *uds.Listener
+	grpcTCP    net.Listener
+	httpTCP    net.Listener
 }
 
 // endpoints returns the client-facing endpoint URIs of every active listener
@@ -432,6 +461,9 @@ func (t *transportSet) endpoints() []string {
 	if t.httpUnix != nil {
 		out = append(out, "http+unix://"+t.httpUnix.Path())
 	}
+	if t.ndxIngress != nil {
+		out = append(out, "pnx1://"+t.ndxIngress.Path())
+	}
 	return out
 }
 
@@ -443,6 +475,9 @@ func (t *transportSet) closeAll() {
 	}
 	if t.grpcTCP != nil {
 		_ = t.grpcTCP.Close()
+	}
+	if t.ndxIngress != nil {
+		_ = t.ndxIngress.Close()
 	}
 	if t.httpUnix != nil {
 		_ = t.httpUnix.Close()
@@ -470,6 +505,9 @@ func buildSandboxConfig(cfg *config.ServeConfig, t *transportSet) platform.Sandb
 	}
 	if t.httpUnix != nil && !t.httpUnix.ExternallyManaged() {
 		ownedDirs = append(ownedDirs, filepath.Dir(t.httpUnix.Path()))
+	}
+	if t.ndxIngress != nil && !t.ndxIngress.ExternallyManaged() {
+		ownedDirs = append(ownedDirs, filepath.Dir(t.ndxIngress.Path()))
 	}
 	if len(ownedDirs) > 0 {
 		sc.DaemonManagedSocket = true

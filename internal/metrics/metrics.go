@@ -33,12 +33,14 @@ const (
 	TransportLoopbackGRPC = "loopback_grpc"
 	TransportHTTPTCP      = "http_tcp"
 	TransportHTTPUnix     = "http_uds"
+	TransportPNX1         = "pnx1"
 )
 
 var fixedTransports = []string{
 	TransportHTTPTCP,
 	TransportHTTPUnix,
 	TransportLoopbackGRPC,
+	TransportPNX1,
 	TransportUDSGRPC,
 }
 
@@ -46,6 +48,7 @@ var allowedTransports = map[string]struct{}{
 	TransportHTTPTCP:      {},
 	TransportHTTPUnix:     {},
 	TransportLoopbackGRPC: {},
+	TransportPNX1:         {},
 	TransportUDSGRPC:      {},
 }
 

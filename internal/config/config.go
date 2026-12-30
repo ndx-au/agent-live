@@ -45,6 +45,10 @@ type ServeConfig struct {
 	GRPCListen        string
 	HTTPListen        string
 	HTTPSocket        string
+	NDXIngressSocket  string
+	NDXIngressUIDs    []uint32
+	NDXIngressGIDs    []uint32
+	AllowPeers        []string
 	SharedGroup       bool
 	AllowUIDs         []uint32
 	AllowGIDs         []uint32
@@ -69,22 +73,26 @@ type LoadOptions struct {
 }
 
 type jsonServeConfig struct {
-	ConfigDir         *string   `json:"config_dir"`
-	Socket            *string   `json:"socket"`
-	SocketMode        *string   `json:"socket_mode"`
-	GRPCListen        *string   `json:"grpc_listen"`
-	HTTPListen        *string   `json:"http_listen"`
-	HTTPSocket        *string   `json:"http_socket"`
-	AllowUIDs         *[]uint32 `json:"allow_uids"`
-	AllowGIDs         *[]uint32 `json:"allow_gids"`
-	Auth              *string   `json:"auth"`
-	InsecureNoAuth    *bool     `json:"insecure_no_auth"`
-	LogFormat         *string   `json:"log_format"`
-	LogLevel          *string   `json:"log_level"`
-	MaxConnections    *int      `json:"max_connections"`
-	DrainTimeout      *string   `json:"drain_timeout"`
-	MemoryLimit       *string   `json:"memory_limit"`
-	AuthNonceCacheMax *int      `json:"auth_nonce_cache_max"`
+	ConfigDir         *string         `json:"config_dir"`
+	Socket            *string         `json:"socket"`
+	SocketMode        *string         `json:"socket_mode"`
+	GRPCListen        *string         `json:"grpc_listen"`
+	HTTPListen        *string         `json:"http_listen"`
+	HTTPSocket        *string         `json:"http_socket"`
+	NDXIngressSocket  *string         `json:"ndx_ingress_socket"`
+	NDXIngressUID     *flexUint32List `json:"ndx_ingress_uid"`
+	NDXIngressGID     *flexUint32List `json:"ndx_ingress_gid"`
+	AllowPeer         *[]string       `json:"allow_peer"`
+	AllowUIDs         *[]uint32       `json:"allow_uids"`
+	AllowGIDs         *[]uint32       `json:"allow_gids"`
+	Auth              *string         `json:"auth"`
+	InsecureNoAuth    *bool           `json:"insecure_no_auth"`
+	LogFormat         *string         `json:"log_format"`
+	LogLevel          *string         `json:"log_level"`
+	MaxConnections    *int            `json:"max_connections"`
+	DrainTimeout      *string         `json:"drain_timeout"`
+	MemoryLimit       *string         `json:"memory_limit"`
+	AuthNonceCacheMax *int            `json:"auth_nonce_cache_max"`
 
 	MaxRooms         *int    `json:"max_rooms"`
 	MaxMsgsPerRoom   *int    `json:"max_msgs_per_room"`
@@ -192,6 +200,10 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 		cliGRPCListen        string
 		cliHTTPListen        string
 		cliHTTPSocket        string
+		cliNDXIngressSocket  string
+		cliNDXIngressUID     uint32ListFlag
+		cliNDXIngressGID     uint32ListFlag
+		cliAllowPeer         stringListFlag
 		cliAllowUID          uint32ListFlag
 		cliAllowGID          uint32ListFlag
 		cliAuth              string
@@ -223,6 +235,10 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 	fs.StringVar(&cliGRPCListen, "grpc-listen", "", "Optional fail-closed loopback TCP gRPC listen address (e.g. 127.0.0.1:18788 or [::1]:18788)")
 	fs.StringVar(&cliHTTPListen, "http-listen", "", "Optional fail-closed loopback TCP HTTP/1.1 + SSE listen address (e.g. 127.0.0.1:18789)")
 	fs.StringVar(&cliHTTPSocket, "http-socket", "", "Optional hardened AF_UNIX HTTP/1.1 + SSE socket path (< 104 bytes)")
+	fs.StringVar(&cliNDXIngressSocket, "ndx-ingress-socket", "", "Optional isolated AF_UNIX PNX1 ingress socket path (< 104 bytes)")
+	fs.Var(&cliNDXIngressUID, "ndx-ingress-uid", "Allowed peer UID(s) for --ndx-ingress-socket, comma-separated or repeatable")
+	fs.Var(&cliNDXIngressGID, "ndx-ingress-gid", "Allowed peer GID(s) for --ndx-ingress-socket, comma-separated or repeatable")
+	fs.Var(&cliAllowPeer, "allow-peer", "Allowed canonical ndi: device ID(s) for --ndx-ingress-socket, comma-separated or repeatable")
 	fs.Var(&cliAllowUID, "allow-uid", "Allowed peer UID(s), comma-separated or repeatable")
 	fs.Var(&cliAllowGID, "allow-gid", "Allowed peer GID(s), comma-separated or repeatable")
 	fs.StringVar(&cliAuth, "auth", DefaultAuthModeRequired, "Authentication mode (required)")
@@ -338,6 +354,10 @@ func LoadServeConfig(args []string, opts LoadOptions) (*ServeConfig, error) {
 		grpcListen:        cliGRPCListen,
 		httpListen:        cliHTTPListen,
 		httpSocket:        cliHTTPSocket,
+		ndxIngressSocket:  cliNDXIngressSocket,
+		ndxIngressUID:     cliNDXIngressUID.values,
+		ndxIngressGID:     cliNDXIngressGID.values,
+		allowPeer:         cliAllowPeer.values,
 		allowUID:          cliAllowUID.values,
 		allowGID:          cliAllowGID.values,
 		auth:              cliAuth,
@@ -512,6 +532,7 @@ func applyJSONConfig(cfg *ServeConfig, jc *jsonServeConfig) error {
 		cfg.Hub.TimeoutGrace = d
 	}
 	applyM2JSONConfig(cfg, jc)
+	applyM3JSONConfig(cfg, jc)
 	return nil
 }
 
@@ -699,6 +720,9 @@ func applyEnvConfig(cfg *ServeConfig, lookupEnv func(string) (string, bool)) err
 		cfg.Hub.TimeoutGrace = d
 	}
 	applyM2EnvConfig(cfg, lookupEnv)
+	if err := applyM3EnvConfig(cfg, lookupEnv); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -709,6 +733,10 @@ type cliValues struct {
 	grpcListen        string
 	httpListen        string
 	httpSocket        string
+	ndxIngressSocket  string
+	ndxIngressUID     []uint32
+	ndxIngressGID     []uint32
+	allowPeer         []string
 	allowUID          []uint32
 	allowGID          []uint32
 	auth              string
@@ -854,6 +882,7 @@ func applyCLIConfig(cfg *ServeConfig, set map[string]bool, v cliValues) error {
 		cfg.Hub.TimeoutGrace = d
 	}
 	applyM2CLIConfig(cfg, set, v)
+	applyM3CLIConfig(cfg, set, v)
 	return nil
 }
 
@@ -920,7 +949,10 @@ func (c *ServeConfig) Validate(isWSL2 func() bool) error {
 	if c.Hub.WorkingLease > hub.HardMaxWorkingLease {
 		return fmt.Errorf("working_lease %s exceeds hard ceiling %s", c.Hub.WorkingLease, hub.HardMaxWorkingLease)
 	}
-	return c.validateM2Transports(isWSL2)
+	if err := c.validateM2Transports(isWSL2); err != nil {
+		return err
+	}
+	return c.validateM3Ingress(isWSL2)
 }
 
 // EffectiveMemoryLimit returns (limitBytes, shouldApply) for debug.SetMemoryLimit.
