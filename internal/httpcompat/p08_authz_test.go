@@ -330,10 +330,11 @@ func TestReloadRevocationAndACLNarrowingTerminatesHTTPWaitAndSSE(t *testing.T) {
 		err    error
 		at     time.Time
 	}
-	startHTTPSSE := func(client *http.Client, base, room, from string, kp *auth.KeyPair) (chan sseOut, context.CancelFunc) {
+	startHTTPSSE := func(client *http.Client, base, room, from string, kp *auth.KeyPair) (chan sseOut, chan sseFrame, context.CancelFunc) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		resp, reader := th.openSSE(ctx, client, base, "/v1/rooms/"+room+"/stream?from="+from+"&since=latest&note="+secretNote, kp, "")
 		ch := make(chan sseOut, 1)
+		frameCh := make(chan sseFrame, 8)
 		go func() {
 			defer resp.Body.Close()
 			var frames []sseFrame
@@ -350,19 +351,23 @@ func TestReloadRevocationAndACLNarrowingTerminatesHTTPWaitAndSSE(t *testing.T) {
 					continue
 				}
 				frames = append(frames, f)
+				select {
+				case frameCh <- f:
+				default:
+				}
 			}
 		}()
-		return ch, cancel
+		return ch, frameCh, cancel
 	}
 
 	tcpWaitRev := startHTTPWait(th.tcpClient, th.tcpBase, "proj-a", "hw-tcp-rev", kpRev)
 	udsWaitRem := startHTTPWait(th.udsClient, "http://alchat.unix", "proj-a", "hw-uds-rem", kpRem)
 	tcpWaitNar := startHTTPWait(th.tcpClient, th.tcpBase, "proj-b", "hw-tcp-nar", kpNar)
-	tcpSSERev, _ := startHTTPSSE(th.tcpClient, th.tcpBase, "proj-a", "hs-tcp-rev", kpRev)
-	udsSSENar, _ := startHTTPSSE(th.udsClient, "http://alchat.unix", "proj-b", "hs-uds-nar", kpNar)
+	tcpSSERev, _, _ := startHTTPSSE(th.tcpClient, th.tcpBase, "proj-a", "hs-tcp-rev", kpRev)
+	udsSSENar, _, _ := startHTTPSSE(th.udsClient, "http://alchat.unix", "proj-b", "hs-uds-nar", kpNar)
 	// Unaffected control SSE & Wait using th.kpAll.
 	ctrlWait := startHTTPWait(th.tcpClient, th.tcpBase, "proj-a", "hw-ctrl", th.kpAll)
-	ctrlSSE, cancelCtrlSSE := startHTTPSSE(th.tcpClient, th.tcpBase, "proj-a", "hs-ctrl", th.kpAll)
+	ctrlSSE, ctrlSSEFrames, cancelCtrlSSE := startHTTPSSE(th.tcpClient, th.tcpBase, "proj-a", "hs-ctrl", th.kpAll)
 	defer cancelCtrlSSE()
 
 	// Confirm explicit listening presence for every subscriber before reload.
@@ -478,8 +483,17 @@ func TestReloadRevocationAndACLNarrowingTerminatesHTTPWaitAndSSE(t *testing.T) {
 		t.Fatalf("control HTTP /wait did not wake")
 	}
 
-	// Wait briefly for SSE delivery then cancel control SSE cleanly.
-	time.Sleep(50 * time.Millisecond)
+	// Wait deterministically for SSE delivery BEFORE canceling control SSE.
+	select {
+	case f := <-ctrlSSEFrames:
+		if f.Event != httpcompat.SSEEventMessage || !strings.Contains(f.Data, "after-reload-ok") {
+			t.Fatalf("control HTTP SSE received unexpected frame: %+v", f)
+		}
+	case out := <-ctrlSSE:
+		t.Fatalf("control HTTP SSE closed prematurely: frames=%+v err=%v", out.frames, out.err)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("control HTTP SSE did not receive post-reload message within 2s")
+	}
 	cancelCtrlSSE()
 	select {
 	case out := <-ctrlSSE:

@@ -498,8 +498,9 @@ func TestReloadRevocationAndACLNarrowingTerminatesLiveSubscriptions(t *testing.T
 		return ch
 	}
 
-	startWatch := func(c agentlivev1.ChatServiceClient, kp *auth.KeyPair, from string, rooms ...string) (chan watchRes, context.CancelFunc) {
+	startWatch := func(c agentlivev1.ChatServiceClient, kp *auth.KeyPair, from string, rooms ...string) (chan watchRes, chan *agentlivev1.Message, context.CancelFunc) {
 		ch := make(chan watchRes, 1)
+		msgCh := make(chan *agentlivev1.Message, 8)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		cursors := make([]*agentlivev1.RoomCursor, len(rooms))
 		for i, r := range rooms {
@@ -525,23 +526,27 @@ func TestReloadRevocationAndACLNarrowingTerminatesLiveSubscriptions(t *testing.T
 				}
 				if ev.GetMessage() != nil {
 					msgs = append(msgs, ev.GetMessage())
+					select {
+					case msgCh <- ev.GetMessage():
+					default:
+					}
 				}
 			}
 		}()
-		return ch, cancel
+		return ch, msgCh, cancel
 	}
 
 	udsWaitRevokeCh := startWait(udsRevoke, "w-uds-rev", "room-a")
 	tcpWaitRevokeCh := startWait(tcpRevoke, "w-tcp-rev", "room-a")
-	udsWatchRevokeCh, _ := startWatch(udsRevoke, kpRevoke, "s-uds-rev", "room-a")
-	tcpWatchRevokeCh, _ := startWatch(tcpRevoke, kpRevoke, "s-tcp-rev", "room-a")
+	udsWatchRevokeCh, _, _ := startWatch(udsRevoke, kpRevoke, "s-uds-rev", "room-a")
+	tcpWatchRevokeCh, _, _ := startWatch(tcpRevoke, kpRevoke, "s-tcp-rev", "room-a")
 	udsWaitRemoveCh := startWait(udsRemove, "w-uds-rem", "room-a")
 	// Multi-room subscription on room-a + room-b where room-b will be dropped!
 	udsWaitNarrowCh := startWait(udsNarrow, "w-uds-nar", "room-a", "room-b")
-	tcpWatchNarrowCh, _ := startWatch(tcpNarrow, kpNarrow, "s-tcp-nar", "room-a", "room-b")
+	tcpWatchNarrowCh, _, _ := startWatch(tcpNarrow, kpNarrow, "s-tcp-nar", "room-a", "room-b")
 	// Unaffected control subscriber that must remain connected and receive post.
 	controlWaitCh := startWait(udsControl, "w-ctrl", "room-a")
-	controlWatchCh, cancelControlWatch := startWatch(udsControl, kpControl, "s-ctrl", "room-a")
+	controlWatchCh, controlWatchMsgCh, cancelControlWatch := startWatch(udsControl, kpControl, "s-ctrl", "room-a")
 	defer cancelControlWatch()
 
 	// Confirm explicit listening readiness for every subscriber before reload.
@@ -682,6 +687,19 @@ func TestReloadRevocationAndACLNarrowingTerminatesLiveSubscriptions(t *testing.T
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("unaffected control Wait did not receive post-reload message")
+	}
+
+	// Wait deterministically for the unaffected control Watch stream to receive
+	// the post-reload message BEFORE canceling it.
+	select {
+	case m := <-controlWatchMsgCh:
+		if m.GetText() != "post-reload-delivery" {
+			t.Fatalf("unaffected control Watch received unexpected message %q", m.GetText())
+		}
+	case res := <-controlWatchCh:
+		t.Fatalf("unaffected control Watch terminated prematurely: msgs=%+v err=%v", res.msgs, res.err)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("unaffected control Watch did not receive post-reload message within 2s")
 	}
 
 	cancelControlWatch()
