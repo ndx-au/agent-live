@@ -273,7 +273,8 @@ func BuildEquivalentCommand(intent *InstallIntent, inv *HostInventory) string {
 		len(intent.Targets) > 0 ||
 		intent.InstallService ||
 		strings.TrimSpace(intent.WorkstationUnlockFile) != "" ||
-		intent.DisableWorkstationUnlock
+		intent.DisableWorkstationUnlock ||
+		strings.TrimSpace(intent.NdxBrokerSocket) != ""
 	if !hasAction {
 		return ""
 	}
@@ -306,6 +307,9 @@ func BuildEquivalentCommand(intent *InstallIntent, inv *HostInventory) string {
 			parts = append(parts, "--workstation-unlock-file", shellQuote(p))
 		} else if intent.DisableWorkstationUnlock {
 			parts = append(parts, "--disable-workstation-unlock")
+		}
+		if b := strings.TrimSpace(intent.NdxBrokerSocket); b != "" {
+			parts = append(parts, "--ndx-broker-socket", shellQuote(b))
 		}
 		if intent.InstallService {
 			parts = append(parts, "--install-service")

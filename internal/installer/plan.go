@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ndx-au/agent-live/internal/auth"
 	"github.com/ndx-au/agent-live/internal/skills"
@@ -154,6 +155,7 @@ type HostInventory struct {
 	DetectedHarnesses  []DetectedHarness           `json:"detected_harnesses"`
 	Identities         []IdentityRecord            `json:"identities"`
 	WorkstationUnlock  *WorkstationUnlockInventory `json:"workstation_unlock,omitempty"`
+	NdxBroker          *NdxBrokerInventory         `json:"ndx_broker,omitempty"`
 	Extensions         map[string]any              `json:"extensions,omitempty"`
 
 	configDirErr error
@@ -199,6 +201,7 @@ type InstallIntent struct {
 	SocketPath               string            `json:"socket_path,omitempty"`
 	WorkstationUnlockFile    string            `json:"workstation_unlock_file,omitempty"`
 	DisableWorkstationUnlock bool              `json:"disable_workstation_unlock,omitempty"`
+	NdxBrokerSocket          string            `json:"ndx_broker_socket,omitempty"`
 	MaintenanceOnly          bool              `json:"maintenance_only,omitempty"`
 	Extensions               map[string]any    `json:"extensions,omitempty"`
 
@@ -208,6 +211,9 @@ type InstallIntent struct {
 	skillsBundle           *skills.Bundle
 	skillsCapabilities     []skills.TargetCapability
 	serviceEUID            *int
+	brokerProbeTimeout     time.Duration
+	brokerProbeCtx         context.Context
+	isWSL2                 func() bool
 }
 
 // PlannedKey describes the validated action for one selected harness key_id.
@@ -258,6 +264,7 @@ type InstallPlan struct {
 	Skills             *PlannedSkills            `json:"skills,omitempty"`
 	Service            *PlannedService           `json:"service,omitempty"`
 	WorkstationUnlock  *PlannedWorkstationUnlock `json:"workstation_unlock,omitempty"`
+	NdxBroker          *PlannedNdxBroker         `json:"ndx_broker,omitempty"`
 	Warnings           []string                  `json:"warnings,omitempty"`
 	Extensions         map[string]any            `json:"extensions,omitempty"`
 
@@ -318,20 +325,24 @@ func InspectHost(opts Options) (*HostInventory, error) {
 	}
 
 	// 1. Inspect configDir read-only (0700, non-symlink, owner-only).
+	xdgRuntimeDir := strings.TrimSpace(getenv("XDG_RUNTIME_DIR"))
 	cfgExists, cfgErr := validateExistingDirReadOnly(configDir)
 	if cfgErr != nil {
 		inv.ConfigDirStatus = ConfigDirUnsafe
 		inv.ConfigDirReason = cfgErr.Error()
 		inv.configDirErr = cfgErr
 		inv.WorkstationUnlock = inspectWorkstationUnlockReadOnly(configDir, true, cfgErr)
+		inv.NdxBroker = inspectNdxBrokerReadOnly(configDir, true, cfgErr, opts.NdxBrokerDiscoveryPaths, xdgRuntimeDir, opts.IsWSL2)
 		return inv, nil
 	}
 	if !cfgExists {
 		inv.WorkstationUnlock = inspectWorkstationUnlockReadOnly(configDir, false, nil)
+		inv.NdxBroker = inspectNdxBrokerReadOnly(configDir, false, nil, opts.NdxBrokerDiscoveryPaths, xdgRuntimeDir, opts.IsWSL2)
 		return inv, nil
 	}
 	inv.ConfigDirStatus = ConfigDirValid
 	inv.WorkstationUnlock = inspectWorkstationUnlockReadOnly(configDir, true, nil)
+	inv.NdxBroker = inspectNdxBrokerReadOnly(configDir, true, nil, opts.NdxBrokerDiscoveryPaths, xdgRuntimeDir, opts.IsWSL2)
 
 	// 2. Inspect authorized_keys.json read-only (public keys only, zero passphrase).
 	regPath := inv.AuthorizedKeysFile
@@ -441,6 +452,9 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		if strings.TrimSpace(opts.WorkstationUnlockFile) != "" || opts.DisableWorkstationUnlock {
 			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --workstation-unlock-file or --disable-workstation-unlock", ErrInvalidOption)
 		}
+		if opts.NdxBrokerSocket != "" {
+			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --ndx-broker-socket", ErrInvalidOption)
+		}
 		if opts.Force {
 			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --force", ErrInvalidOption)
 		}
@@ -452,6 +466,14 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 			return nil, fmt.Errorf("%w: --workstation-unlock-file: %w", ErrInvalidOption, unlockErr)
 		}
 		validatedUnlockFile = cleanUnlock
+	}
+	var validatedBrokerSocket string
+	if opts.NdxBrokerSocket != "" {
+		cleanBroker, brokerErr := ValidateNdxBrokerSocketPath(opts.NdxBrokerSocket, opts.IsWSL2)
+		if brokerErr != nil {
+			return nil, brokerErr
+		}
+		validatedBrokerSocket = cleanBroker
 	}
 	if strings.TrimSpace(opts.ServiceDir) != "" && !opts.InstallService {
 		return nil, fmt.Errorf("%w: --service-dir requires --install-service", ErrInvalidOption)
@@ -509,12 +531,16 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 
 	topology := opts.Topology
 	if topology == "" {
-		topology = TopologyLocalOnly
+		if validatedBrokerSocket != "" {
+			topology = TopologyCrossHost
+		} else {
+			topology = TopologyLocalOnly
+		}
 	}
 
 	allowPrompt := effectiveAllowPrompt(opts)
 	scriptedProvisioning := opts.AllDetected || len(explicitTargets) > 0
-	explicitMaintenance := opts.InstallService || opts.ActivateService || opts.SkillsOnly || opts.MaintenanceRequested || validatedUnlockFile != "" || opts.DisableWorkstationUnlock
+	explicitMaintenance := opts.InstallService || opts.ActivateService || opts.SkillsOnly || opts.MaintenanceRequested || validatedUnlockFile != "" || opts.DisableWorkstationUnlock || validatedBrokerSocket != ""
 
 	// Fail closed on keystore permission/corruption errors before launching
 	// interactive prompts so operators aren't prompted against a broken keystore.
@@ -547,12 +573,16 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		SocketPath:               resolvedSockPath,
 		WorkstationUnlockFile:    validatedUnlockFile,
 		DisableWorkstationUnlock: opts.DisableWorkstationUnlock,
+		NdxBrokerSocket:          validatedBrokerSocket,
 		allowPrompt:              allowPrompt,
 		planExtensions:           append([]PlanExtension(nil), opts.Extensions...),
 		customServiceInstaller:   opts.ServiceInstaller != nil,
 		skillsBundle:             opts.SkillsBundle,
 		skillsCapabilities:       append([]skills.TargetCapability(nil), opts.SkillsCapabilities...),
 		serviceEUID:              opts.ServiceEUID,
+		brokerProbeTimeout:       opts.NdxBrokerProbeTimeout,
+		brokerProbeCtx:           opts.NdxBrokerContext,
+		isWSL2:                   opts.IsWSL2,
 	}
 
 	switch {
@@ -607,6 +637,9 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 			collected.WorkstationUnlockFile = validatedUnlockFile
 			collected.DisableWorkstationUnlock = opts.DisableWorkstationUnlock
 		}
+		if collected.NdxBrokerSocket == "" && validatedBrokerSocket != "" {
+			collected.NdxBrokerSocket = validatedBrokerSocket
+		}
 		if collected.skillsBundle == nil {
 			collected.skillsBundle = opts.SkillsBundle
 		}
@@ -615,6 +648,15 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		}
 		if collected.serviceEUID == nil {
 			collected.serviceEUID = opts.ServiceEUID
+		}
+		if collected.brokerProbeTimeout == 0 {
+			collected.brokerProbeTimeout = opts.NdxBrokerProbeTimeout
+		}
+		if collected.brokerProbeCtx == nil {
+			collected.brokerProbeCtx = opts.NdxBrokerContext
+		}
+		if collected.isWSL2 == nil {
+			collected.isWSL2 = opts.IsWSL2
 		}
 		collected.customServiceInstaller = opts.ServiceInstaller != nil
 		return collected, nil
@@ -655,6 +697,9 @@ func BuildPlan(inv *HostInventory, intent *InstallIntent) (*InstallPlan, error) 
 		}
 		if strings.TrimSpace(intent.WorkstationUnlockFile) != "" || intent.DisableWorkstationUnlock {
 			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --workstation-unlock-file or --disable-workstation-unlock", ErrInvalidOption)
+		}
+		if strings.TrimSpace(intent.NdxBrokerSocket) != "" {
+			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --ndx-broker-socket", ErrInvalidOption)
 		}
 		if intent.ConflictPolicy == ConflictForce {
 			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --force", ErrInvalidOption)
@@ -906,6 +951,10 @@ func BuildPlan(inv *HostInventory, intent *InstallIntent) (*InstallPlan, error) 
 		return nil, err
 	}
 
+	if err := planNdxBroker(inv, intent, plan); err != nil {
+		return nil, err
+	}
+
 	if err := planEmbeddedSkills(inv, intent, plan); err != nil {
 		return nil, err
 	}
@@ -941,11 +990,11 @@ func effectiveAllowPrompt(opts Options) bool {
 func nonInteractiveSelectionGuidance(opts Options) string {
 	switch {
 	case opts.NonInteractive:
-		return "--non-interactive requires --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
+		return "--non-interactive requires --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, --disable-workstation-unlock, or --ndx-broker-socket"
 	case opts.JSONOutput:
-		return "--json disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
+		return "--json disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, --disable-workstation-unlock, or --ndx-broker-socket"
 	case opts.DryRun:
-		return "--dry-run disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
+		return "--dry-run disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, --disable-workstation-unlock, or --ndx-broker-socket"
 	default:
 		return "interactive prompting requires a TTY on both stdin and stdout; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag with --non-interactive"
 	}

@@ -88,6 +88,13 @@ NON_ALCHAT_CMDS = {
     "python3",
     "mktemp",
     "tee",
+    "ndxctl",
+    "ndx-netd",
+    "ndx-ipd",
+    "curl",
+    "id",
+    "jq",
+    "sed",
 }
 
 def collect_flags(binary: str):

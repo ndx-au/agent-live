@@ -87,6 +87,7 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		serviceDir               string
 		workstationUnlockFile    string
 		disableWorkstationUnlock bool
+		ndxBrokerSocket          string
 		jsonFlag                 bool
 		humanFlag                bool
 	)
@@ -107,6 +108,7 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 	fs.StringVar(&serviceDir, "service-dir", "", "Override output directory for the rendered service unit (requires --install-service)")
 	fs.StringVar(&workstationUnlockFile, "workstation-unlock-file", "", "Explicitly opt into workstation unlock via an absolute 0600 credential file stored in <config-dir>/client.json (same-UID custody boundary)")
 	fs.BoolVar(&disableWorkstationUnlock, "disable-workstation-unlock", false, "Remove managed <config-dir>/client.json workstation unlock enrollment and restore strict mode")
+	fs.StringVar(&ndxBrokerSocket, "ndx-broker-socket", "", "Validate an outbound ndx-netd /broker/v1/* Unix socket fail-closed and persist ndx_broker_socket in <config-dir>/config.json")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit machine-readable JSON output")
 	fs.BoolVar(&humanFlag, "human", false, "Emit concise human-readable output")
 
@@ -156,6 +158,10 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 			fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --skills-only cannot be combined with --workstation-unlock-file or --disable-workstation-unlock\n", cmdName)
 			return 1
 		}
+		if setFlags["ndx-broker-socket"] {
+			fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --skills-only cannot be combined with --ndx-broker-socket\n", cmdName)
+			return 1
+		}
 		if force {
 			fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --skills-only cannot be combined with --force\n", cmdName)
 			return 1
@@ -180,6 +186,10 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 	}
 	if setFlags["workstation-unlock-file"] && disableWorkstationUnlock {
 		fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --workstation-unlock-file and --disable-workstation-unlock cannot be combined\n", cmdName)
+		return 1
+	}
+	if setFlags["ndx-broker-socket"] && strings.TrimSpace(ndxBrokerSocket) == "" {
+		fmt.Fprintf(ioCfg.Stderr, "alchat %s: --ndx-broker-socket must be a non-empty absolute Unix socket path\n", cmdName)
 		return 1
 	}
 
@@ -249,6 +259,7 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		ServiceDir:               strings.TrimSpace(serviceDir),
 		WorkstationUnlockFile:    workstationUnlockFile,
 		DisableWorkstationUnlock: disableWorkstationUnlock,
+		NdxBrokerSocket:          ndxBrokerSocket,
 		AllowPrompt:              &allowPrompt,
 		Stdin:                    ioCfg.Stdin,
 		PromptOut:                promptOut,
@@ -313,6 +324,7 @@ func printInitUsage(w io.Writer, cmdName string) {
 	fmt.Fprintln(w, "  --service-dir <dir>            Override directory for rendered service unit")
 	fmt.Fprintln(w, "  --workstation-unlock-file <p>  Explicitly opt into workstation unlock via 0600 file in <config-dir>/client.json")
 	fmt.Fprintln(w, "  --disable-workstation-unlock   Remove managed <config-dir>/client.json enrollment and restore strict mode")
+	fmt.Fprintln(w, "  --ndx-broker-socket <path>     Validate outbound ndx-netd Unix socket and persist ndx_broker_socket in config.json")
 	fmt.Fprintln(w, "  --json                         Emit machine-readable JSON output")
 	fmt.Fprintln(w, "  --human                        Emit concise human-readable output")
 	fmt.Fprintln(w)

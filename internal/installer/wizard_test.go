@@ -200,6 +200,7 @@ func TestWizardVsFlagInstallPlanParityFreshAndEditFlows(t *testing.T) {
 		customUnlockPath := filepath.Join(customSecDir, "custom-workstation.pass")
 		transcript := strings.Join([]string{
 			"2",                // Step 1: cross-host topology
+			"",                 // Step 1b: skip outbound broker socket (not yet provisioned)
 			"1,custom:ops-bot", // Step 2: claude-code + custom:ops-bot
 			"1",                // Step 3: strict initially
 			"3",                // Step 4: skip service
@@ -265,6 +266,142 @@ func TestWizardVsFlagInstallPlanParityFreshAndEditFlows(t *testing.T) {
 			t.Fatalf("BuildPlan(flags): %v", err)
 		}
 		assertNormalizedPlansEqual(t, "fresh_edit_loop", wizPlan, flagPlan)
+	})
+
+	// Case 4: Fresh cross-host branch with discovered outbound ndx-netd broker
+	// socket (Enter accepts discovered path) -> identical InstallPlan to scripted
+	// `--ndx-broker-socket <sock>`.
+	t.Run("fresh_cross_host_discovered_broker_parity", func(t *testing.T) {
+		brokerSock, expectedDevID := startMockNdxBroker(t, 7, 3)
+		discInv, err := InspectHost(Options{
+			Scanner:                 scanner,
+			ConfigDir:               cfgDir,
+			NdxBrokerDiscoveryPaths: []string{brokerSock},
+			LookupEnv:               func(string) (string, bool) { return "", false },
+			HomeDir:                 func() (string, error) { return fakeHome, nil },
+			GOOS:                    "linux",
+		})
+		if err != nil {
+			t.Fatalf("InspectHost(discovered broker): %v", err)
+		}
+		if discInv.NdxBroker == nil || len(discInv.NdxBroker.DiscoveredSockets) != 1 || discInv.NdxBroker.DiscoveredSockets[0] != brokerSock {
+			t.Fatalf("expected discovered broker socket %q, got %+v", brokerSock, discInv.NdxBroker)
+		}
+
+		// Step 1: 2 (cross-host), Enter (accept discovered broker socket)
+		// Step 2: 1 (claude-code)
+		// Step 3: 1 (strict)
+		// Step 4: 3 (skip service)
+		// Step 5: y (confirm)
+		var promptOut bytes.Buffer
+		wizIntent, err := ResolveIntent(discInv, Options{
+			Scanner:     scanner,
+			ConfigDir:   cfgDir,
+			ServiceEUID: &euid,
+			GOOS:        "linux",
+			Stdin:       strings.NewReader("2\n\n1\n1\n3\ny\n"),
+			PromptOut:   &promptOut,
+			LookupEnv:   func(string) (string, bool) { return "", false },
+			HomeDir:     func() (string, error) { return fakeHome, nil },
+			IsStdinTTY:  func() bool { return true },
+			IsStdoutTTY: func() bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("ResolveIntent(wizard cross-host discovered): %v\nout:\n%s", err, promptOut.String())
+		}
+		if !strings.Contains(promptOut.String(), brokerSock) {
+			t.Fatalf("expected wizard prompt to offer discovered socket %q:\n%s", brokerSock, promptOut.String())
+		}
+
+		flagIntent, err := ResolveIntent(discInv, Options{
+			Scanner:         scanner,
+			ConfigDir:       cfgDir,
+			Harnesses:       []string{"claude-code"},
+			NdxBrokerSocket: brokerSock,
+			ServiceEUID:     &euid,
+			NonInteractive:  true,
+			GOOS:            "linux",
+			LookupEnv:       func(string) (string, bool) { return "", false },
+			HomeDir:         func() (string, error) { return fakeHome, nil },
+		})
+		if err != nil {
+			t.Fatalf("ResolveIntent(flags cross-host): %v", err)
+		}
+
+		wizPlan, err := BuildPlan(discInv, wizIntent)
+		if err != nil {
+			t.Fatalf("BuildPlan(wizard): %v", err)
+		}
+		flagPlan, err := BuildPlan(discInv, flagIntent)
+		if err != nil {
+			t.Fatalf("BuildPlan(flags): %v", err)
+		}
+		assertNormalizedPlansEqual(t, "fresh_cross_host_discovered_broker", wizPlan, flagPlan)
+		if wizPlan.NdxBroker == nil || !wizPlan.NdxBroker.Probed || wizPlan.NdxBroker.DeviceID != expectedDevID {
+			t.Fatalf("expected probed NdxBroker plan with device_id %q, got %+v", expectedDevID, wizPlan.NdxBroker)
+		}
+	})
+
+	// Case 5: Fresh cross-host branch with manually entered outbound broker
+	// socket (no discovered paths) -> identical InstallPlan to scripted flags.
+	t.Run("fresh_cross_host_manual_broker_parity", func(t *testing.T) {
+		brokerSock, expectedDevID := startMockNdxBroker(t, 4, 2)
+		noDiscInv, err := InspectHost(Options{
+			Scanner:                 scanner,
+			ConfigDir:               cfgDir,
+			NdxBrokerDiscoveryPaths: []string{},
+			LookupEnv:               func(string) (string, bool) { return "", false },
+			HomeDir:                 func() (string, error) { return fakeHome, nil },
+			GOOS:                    "linux",
+		})
+		if err != nil {
+			t.Fatalf("InspectHost: %v", err)
+		}
+
+		var promptOut bytes.Buffer
+		wizIntent, err := ResolveIntent(noDiscInv, Options{
+			Scanner:     scanner,
+			ConfigDir:   cfgDir,
+			ServiceEUID: &euid,
+			GOOS:        "linux",
+			Stdin:       strings.NewReader("2\n" + brokerSock + "\n1,2\n1\n3\ny\n"),
+			PromptOut:   &promptOut,
+			LookupEnv:   func(string) (string, bool) { return "", false },
+			HomeDir:     func() (string, error) { return fakeHome, nil },
+			IsStdinTTY:  func() bool { return true },
+			IsStdoutTTY: func() bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("ResolveIntent(wizard cross-host manual): %v\nout:\n%s", err, promptOut.String())
+		}
+
+		flagIntent, err := ResolveIntent(noDiscInv, Options{
+			Scanner:         scanner,
+			ConfigDir:       cfgDir,
+			Harnesses:       []string{"claude-code", "codex"},
+			NdxBrokerSocket: brokerSock,
+			ServiceEUID:     &euid,
+			NonInteractive:  true,
+			GOOS:            "linux",
+			LookupEnv:       func(string) (string, bool) { return "", false },
+			HomeDir:         func() (string, error) { return fakeHome, nil },
+		})
+		if err != nil {
+			t.Fatalf("ResolveIntent(flags cross-host manual): %v", err)
+		}
+
+		wizPlan, err := BuildPlan(noDiscInv, wizIntent)
+		if err != nil {
+			t.Fatalf("BuildPlan(wizard): %v", err)
+		}
+		flagPlan, err := BuildPlan(noDiscInv, flagIntent)
+		if err != nil {
+			t.Fatalf("BuildPlan(flags): %v", err)
+		}
+		assertNormalizedPlansEqual(t, "fresh_cross_host_manual_broker", wizPlan, flagPlan)
+		if wizPlan.NdxBroker == nil || wizPlan.NdxBroker.DeviceID != expectedDevID {
+			t.Fatalf("unexpected NdxBroker plan: %+v", wizPlan.NdxBroker)
+		}
 	})
 }
 
@@ -591,6 +728,52 @@ func TestWizardVsFlagInstallPlanParityExistingHostDeltaMenu(t *testing.T) {
 			t.Fatalf("BuildPlan(flags): %v", err)
 		}
 		assertNormalizedPlansEqual(t, "delta_3_disable", wizPlan, flagPlan)
+	})
+
+	// Delta Action b (2 responses): configure outbound ndx-ip broker socket == --keep-existing --ndx-broker-socket <sock>.
+	t.Run("delta_b_configure_ndx_broker", func(t *testing.T) {
+		brokerSock, expectedDevID := startMockNdxBroker(t, 9, 5)
+		wizIntent, err := ResolveIntent(inv, Options{
+			Scanner:     scanner,
+			ConfigDir:   cfgDir,
+			ServiceEUID: &euid,
+			GOOS:        "linux",
+			Stdin:       strings.NewReader("b\n" + brokerSock + "\n"),
+			PromptOut:   io.Discard,
+			LookupEnv:   func(string) (string, bool) { return "", false },
+			HomeDir:     func() (string, error) { return fakeHome, nil },
+			IsStdinTTY:  func() bool { return true },
+			IsStdoutTTY: func() bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("ResolveIntent(delta b): %v", err)
+		}
+		flagIntent, err := ResolveIntent(inv, Options{
+			Scanner:         scanner,
+			ConfigDir:       cfgDir,
+			KeepExisting:    true,
+			NdxBrokerSocket: brokerSock,
+			ServiceEUID:     &euid,
+			NonInteractive:  true,
+			GOOS:            "linux",
+			LookupEnv:       func(string) (string, bool) { return "", false },
+			HomeDir:         func() (string, error) { return fakeHome, nil },
+		})
+		if err != nil {
+			t.Fatalf("ResolveIntent(flags delta b): %v", err)
+		}
+		wizPlan, err := BuildPlan(inv, wizIntent)
+		if err != nil {
+			t.Fatalf("BuildPlan(wizard): %v", err)
+		}
+		flagPlan, err := BuildPlan(inv, flagIntent)
+		if err != nil {
+			t.Fatalf("BuildPlan(flags): %v", err)
+		}
+		assertNormalizedPlansEqual(t, "delta_b_configure_ndx_broker", wizPlan, flagPlan)
+		if wizPlan.NdxBroker == nil || wizPlan.NdxBroker.DeviceID != expectedDevID {
+			t.Fatalf("unexpected delta_b NdxBroker plan: %+v", wizPlan.NdxBroker)
+		}
 	})
 }
 

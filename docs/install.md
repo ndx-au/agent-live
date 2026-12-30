@@ -423,14 +423,388 @@ See [Delegated Sub-Agent Workflow Guide](subagent-workflow.md) for the complete 
 
 ---
 
-## 10. M3 `ndx-ip` Sovereign Overlay Federation (`--peer` & `--direct-broker`)
+## 10. M3 `ndx-ip` Sovereign Overlay Federation (`--peer`, `--ndx-broker-socket` & `--ndx-ingress-socket`)
 
-`alchat` supports optional cross-host room federation over `ndx-ip` (`ndx-netd` `/broker/v1/*` outbound proxy and `PNX1` inbound ingress):
+`alchat` connects rooms across hosts over an [`ndx-ip`](https://github.com/ndx-au/ndx-ip) sovereign overlay via out-of-process `ndx-netd` privilege separation (ADR 0001). Neither `alchat serve` nor `alchat init` ever holds WireGuard or hybrid PQ-TLS private keys, enrolls overlay devices, or issues overlay grants:
 
-- **Local-daemon `--peer <alias-or-ndi>` proxy (default):** Configure `--ndx-broker-socket` (`ALCHAT_NDX_BROKER_SOCKET` / `ndx_broker_socket`), optional capability service names (`--ndx-read-service` default `agent-live-read`, `--ndx-write-service` default `agent-live-write`), and `peers` alias mappings (`--peer-alias <alias>=<target>` / `ALCHAT_PEERS` / `config.json` `peers`). Locally Ed25519-authenticated sub-agents pass `--peer <alias-or-ndi>` to `say`, `wait`, `ask`, `watch`, `read`, `rooms`, or `who` without direct access to `ndx-netd`.
-- **Daemonless `--direct-broker <sock> --peer <alias-or-ndi>` (secondary):** One-shot CLI escape hatch when no local `alchat serve` daemon is running.
+- **Inbound `PNX1` ingress (room host `host-b.example`):** `ndx-netd` terminates the encrypted overlay, enforces signed `ndx-ip` C1 (`agent-live-read`) and C2 (`agent-live-write`) grants, and forwards authenticated `PNX1` frames over a dedicated `AF_UNIX` socket to `alchat serve --ndx-ingress-socket`.
+- **Outbound `/broker/v1/*` proxy (caller host `host-a.example`):** `alchat init --ndx-broker-socket <path>` validates socket safety and probes `GET /broker/v1/identity` fail-closed, then persists `ndx_broker_socket` into `<config-dir>/config.json` without touching `<config-dir>/client.json`, `authorized_keys.json`, or `ndx-netd` state. Locally Ed25519-authenticated sub-agents pass `--peer <alias-or-ndi>` to `say`, `wait`, `ask`, `watch`, `read`, `rooms`, or `who` without direct access to `ndx-netd`.
+- **Daemonless `--direct-broker <sock> --peer <alias-or-ndi>` (secondary escape hatch):** One-shot CLI mode when no local `alchat serve` daemon is running.
 - **Strictly local-only:** `clear --peer` (and `clear --direct-broker`), `leave`, and `status --peer` are rejected locally.
 
-### External Qualification (`P06` Gate 4)
+All examples below use RFC 5737 documentation IP addresses (`192.0.2.10`, `198.51.100.20`, `203.0.113.11`–`203.0.113.13`) and placeholder hostnames (`host-a.example`, `host-b.example`, `dir1.example`–`dir3.example`). Never commit private hostnames, internal IPs, `state.json`, or device seeds to version control.
 
-In sandboxed CI environments without live `ndx-netd` daemons or enrolled overlay keys, cross-host `PNX1` + `/broker/v1/*` behavior is verified against an in-process mock `ndx-netd` broker enforcing single-use `Ndx-Request-Id` nonces, C1/C2 capability separation, and `PNX1` framing into a second `pnx1.Server` instance (`cmd/alchat/p06_e2e_test.go`). Live two-host `ndx-netd` Mode 0/1/2 interoperability (with real enrolled `ndi:` identities and `deploy/ndx-ip/ingress.json`) remains an **external qualification** step to be executed on a provisioned two-host `ndx-ip` pair.
+---
+
+### 10.1 Prerequisites, Separate-UID Accounts & Directory Permissions
+
+On both `host-a.example` (`192.0.2.10`, caller host) and `host-b.example` (`198.51.100.20`, room host), run `ndx-netd` and `alchat` under **distinct unprivileged UIDs** so `alchat` never has read access to `ndx-netd`'s WireGuard/TLS keys and `ndx-netd` never has read access to `alchat` harness keyfiles:
+
+```bash
+# Run on BOTH host-a.example and host-b.example
+sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin ndx-netd
+sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin alchat
+
+ALCHAT_UID="$(id -u alchat)"
+NDX_NETD_UID="$(id -u ndx-netd)"
+
+# 1. Private ndx-netd key/state directory (0700, ndx-netd only)
+sudo install -d -o ndx-netd -g ndx-netd -m 0700 /var/lib/ndx-netd
+sudo install -d -o root     -g ndx-netd -m 0750 /etc/ndx-netd
+
+# 2. Outbound broker socket directory (0710, search-only for group alchat; never group/world-writable)
+sudo install -d -o ndx-netd -g alchat -m 0710 /run/ndx-netd
+
+# 3. Inbound PNX1 ingress socket directory on room host (0710, search-only for group ndx-netd)
+sudo install -d -o alchat -g ndx-netd -m 0710 /run/alchat
+
+# 4. Private alchat public-registry & config directory (0700, alchat only)
+sudo install -d -o alchat -g alchat -m 0700 /etc/alchat
+```
+
+> **Separate-UID socket ownership:** `ndx-netd serve --uid "$ALCHAT_UID"` binds `/run/ndx-netd/broker.sock` with mode `0600` owned by `$ALCHAT_UID` and verifies `SO_PEERCRED` / `LOCAL_PEERCRED` on every connection. Under Linux `systemd`, grant `ndx-netd.service` minimal `CAP_CHOWN` so `ndx-netd` can `chown` the broker socket to `$ALCHAT_UID` while keeping `alchat.service` with an empty capability set.
+
+---
+
+### 10.2 Offline Provisioning (`ndxctl`) & Separate C1/C2 Service Grants
+
+Run provisioning on an isolated offline workstation (never copy `state.json` or recovery shares onto runtime hosts).
+
+#### Step A — Baseline `ndxctl` Root, Site, Enrollment & Bundle Verification
+
+```bash
+# Build static ndx-ip binaries from github.com/ndx-au/ndx-ip (Go 1.27+)
+# CGO_ENABLED=0 go build -o ./bin/ndxctl   ./cmd/ndxctl
+# CGO_ENABLED=0 go build -o ./bin/ndx-netd ./cmd/ndx-netd
+# CGO_ENABLED=0 go build -o ./bin/ndx-ipd  ./cmd/ndx-ipd
+
+mkdir -m 0700 ./ndx-ca-work
+
+# Initialize dual-signed root (Ed25519 + ML-DSA-87) with 2-of-3 recovery shares
+ndxctl -dir ./ndx-ca-work/ca init --recovery
+
+# Create site and enroll host-a (peer-a) and host-b (peer-b)
+ndxctl -dir ./ndx-ca-work/ca site create site-a 10
+PEER_A_NDI="$(ndxctl -dir ./ndx-ca-work/ca enroll site-a peer-a)"
+PEER_B_NDI="$(ndxctl -dir ./ndx-ca-work/ca enroll site-a peer-b)"
+echo "peer-a=$PEER_A_NDI"
+echo "peer-b=$PEER_B_NDI"
+
+# Baseline Mode 0 default-service grant + offline bundle build & verification smoke check
+ndxctl -dir ./ndx-ca-work/ca grant peer-a peer-b
+BUNDLE_BASE="$(ndxctl -dir ./ndx-ca-work/ca bundle build)"
+mkdir -m 0700 ./ndx-ca-work/verifier
+cp ./ndx-ca-work/ca/pin.json ./ndx-ca-work/verifier/pin.json
+ndxctl -dir ./ndx-ca-work/verifier bundle verify "$BUNDLE_BASE"
+```
+
+#### Step B — Register Separate C1 (`agent-live-read`) and C2 (`agent-live-write`) Grants & Export `device.json`
+
+`ndxctl grant` authorizes only the default `inventory` C1 service (port `443`). To authorize `alchat`'s capability-separated C1 read (`agent-live-read`, TCP port `7443`, action `read`, consequence `1`) and C2 write (`agent-live-write`, TCP port `7444`, action `post`, consequence `2`) services matching [`deploy/ndx-ip/ingress.json`](../deploy/ndx-ip/ingress.json), register both services and grants via `ndx-ip/enrollment` (`AddServiceSpec` and `GrantServiceSpec`) against `./ndx-ca-work/ca/state.json` and export Mode 0 bundles or Mode 1/2 `OnlineRecords`:
+
+```go
+// Run on the offline provisioning host against ./ndx-ca-work/ca/state.json
+// using github.com/ndx-au/ndx-ip/core/wire and github.com/ndx-au/ndx-ip/enrollment:
+now := uint64(time.Now().Unix())
+
+// 1. Register separate C1 read and C2 write services on peer-b (host-b.example)
+_ = netw.AddServiceSpec("peer-b", "agent-live-read", 7443, w.Verbs{"read"}, 1, now)
+_ = netw.AddServiceSpec("peer-b", "agent-live-write", 7444, w.Verbs{"post"}, 2, now)
+
+// 2. Grant peer-a (host-a.example) separate C1 read and C2 write capabilities on peer-b
+_ = netw.GrantServiceSpec("peer-a", "peer-b", "agent-live-read", w.Verbs{"read"}, 1, now)
+_ = netw.GrantServiceSpec("peer-a", "peer-b", "agent-live-write", w.Verbs{"post"}, 2, now)
+
+// 3a. Mode 0: build signed static bundle-N.ndx
+bundleBytes, _ := netw.Build(now)
+
+// 3b. Mode 1 / Mode 2: emit signed online directory records for bootstrap.json
+var zeroPrev w.ID
+onlineRecords, _ := netw.OnlineRecords(w.Mode(1), 1, zeroPrev, nil, now) // or w.Mode(2) for Raft
+```
+
+Transfer only each host's private `device.json` (`0600`, owned by `ndx-netd`) plus `bundle-1.ndx` (Mode 0) or mutual TLS client credentials + `CA` (Mode 1/2) over an authenticated channel. Never copy `state.json` off the provisioning host.
+
+---
+
+### 10.3 Start `ndx-netd` (and `ndx-ipd` for Mode 1 / Mode 2)
+
+Choose **one** overlay authority mode below:
+
+#### Mode 0 — Offline Signed Static Bundle
+
+Place each host's `device.json` (`0600`, owned by `ndx-netd:ndx-netd`) under `/var/lib/ndx-netd/device.json` (`OnlineMode: 0`, explicit `Endpoints`, no `Streams`):
+
+```json
+{
+  "DeviceID": "<PEER_A_NDI>",
+  "WG": "<BASE64-32-BYTE-WG-PRIVATE-KEY>",
+  "TLS": "<BASE64-32-BYTE-ED25519-TLS-SEED>",
+  "Pin": {
+    "OnlineMode": 0,
+    "Generation": 1
+  },
+  "Endpoints": {
+    "<PEER_B_NDI>": "198.51.100.20:51820"
+  },
+  "Port": 51820
+}
+```
+
+Start `ndx-netd` in Mode 0 (supply `ndx-netd serve --bundle` and omit `Streams` from `device.json`):
+
+```bash
+# On host-a.example (outbound broker for local alchat UID)
+sudo -u ndx-netd ndx-netd serve \
+  --state /var/lib/ndx-netd/device.json \
+  --bundle /var/lib/ndx-netd/bundle-1.ndx \
+  --socket /run/ndx-netd/broker.sock \
+  --uid "$(id -u alchat)" \
+  --log-format json
+
+# On host-b.example (inbound PNX1 ingress + optional outbound broker)
+sudo -u ndx-netd ndx-netd serve \
+  --state /var/lib/ndx-netd/device.json \
+  --bundle /var/lib/ndx-netd/bundle-1.ndx \
+  --ingress /etc/ndx-netd/ingress.json \
+  --socket /run/ndx-netd/broker.sock \
+  --uid "$(id -u alchat)" \
+  --log-format json
+```
+
+#### Mode 1 — Single Online Directory (`ndx-ipd`)
+
+On the directory host `dir1.example` (`203.0.113.11`), store `bootstrap.json` (mode `0600`, owned by `ndx-ipd`, containing `Pin` with `OnlineMode: 1`, `DirectorySeed`, `CA`, `Admins`, and initial `Records`) and launch standalone `ndx-ipd`:
+
+```bash
+sudo install -d -m 0700 -o ndx-ipd -g ndx-ipd /var/lib/ndx-ipd
+sudo -u ndx-ipd ndx-ipd serve \
+  --mode 1 \
+  --data-dir /var/lib/ndx-ipd \
+  --listen '203.0.113.11:9443' \
+  --dns-listen '[::1]:5353' \
+  --tls-cert /etc/ndx-ipd/server.pem \
+  --tls-key /etc/ndx-ipd/server.key \
+  --bootstrap /etc/ndx-ipd/bootstrap.json \
+  --log-format json
+```
+
+On `host-a.example` and `host-b.example`, set `"OnlineMode": 1` in `device.json`, add `"Streams": ["https://dir1.example:9443/v3/stream"]` plus `"CA"`, `"Cert"`, and `"Key"`, and start `ndx-netd serve` **without** `ndx-netd serve --bundle`:
+
+```bash
+sudo -u ndx-netd ndx-netd serve \
+  --state /var/lib/ndx-netd/device.json \
+  --socket /run/ndx-netd/broker.sock \
+  --uid "$(id -u alchat)" \
+  --log-format json
+```
+
+#### Mode 2 — Three-Node HA Raft Directory (`ndx-ipd`)
+
+Provision identical `bootstrap.json` files (`OnlineMode: 2` plus `Voters` mapping Raft IDs `1`–`3` to distinct voter SPKI digests) on `dir1.example` (`203.0.113.11`), `dir2.example` (`203.0.113.12`), and `dir3.example` (`203.0.113.13`), and start each voter with its distinct Raft ID and TLS keypair:
+
+```bash
+# Example on dir1.example (repeat with --raft-id 2 on dir2.example and --raft-id 3 on dir3.example)
+sudo install -d -m 0700 -o ndx-ipd -g ndx-ipd /var/lib/ndx-ipd-1
+sudo -u ndx-ipd ndx-ipd serve \
+  --mode 2 \
+  --raft-id 1 \
+  --raft-peers '1=dir1.example:9443,2=dir2.example:9443,3=dir3.example:9443' \
+  --data-dir /var/lib/ndx-ipd-1 \
+  --listen '203.0.113.11:9443' \
+  --dns-listen '[::1]:5353' \
+  --tls-cert /etc/ndx-ipd/dir1.pem \
+  --tls-key /etc/ndx-ipd/dir1.key \
+  --bootstrap /etc/ndx-ipd/bootstrap.json \
+  --log-format json
+```
+
+In each host's `/var/lib/ndx-netd/device.json`, set `"OnlineMode": 2` and list all three directory streams so `ndx-netd` fails over automatically across Raft voters (again omitting `ndx-netd serve --bundle`):
+
+```json
+{
+  "DeviceID": "<PEER_A_NDI>",
+  "WG": "<BASE64-32-BYTE-WG-PRIVATE-KEY>",
+  "TLS": "<BASE64-32-BYTE-ED25519-TLS-SEED>",
+  "Pin": {
+    "OnlineMode": 2,
+    "Generation": 1
+  },
+  "Endpoints": {
+    "<PEER_B_NDI>": "198.51.100.20:51820"
+  },
+  "Port": 51820,
+  "Streams": [
+    "https://dir1.example:9443/v3/stream",
+    "https://dir2.example:9443/v3/stream",
+    "https://dir3.example:9443/v3/stream"
+  ],
+  "CA": "/etc/ndx-netd/ca.pem",
+  "Cert": "/etc/ndx-netd/client.pem",
+  "Key": "/etc/ndx-netd/client.key"
+}
+```
+
+> `ndx-netd` treats `device.json` as immutable after startup and atomically persists trust-pin updates to sibling `pin.json` (`0600`) inside `/var/lib/ndx-netd/`.
+
+---
+
+### 10.4 Inbound `PNX1` Ingress & `alchat serve` Wiring (`host-b.example`)
+
+1. Copy [`deploy/ndx-ip/ingress.json`](../deploy/ndx-ip/ingress.json) to `/etc/ndx-netd/ingress.json` and set `expected_target_uid` to `host-b.example`'s `alchat` UID:
+
+```bash
+ALCHAT_UID="$(id -u alchat)"
+sed "s/\"expected_target_uid\": 1000/\"expected_target_uid\": ${ALCHAT_UID}/g" \
+  deploy/ndx-ip/ingress.json | sudo tee /etc/ndx-netd/ingress.json >/dev/null
+sudo chown root:ndx-netd /etc/ndx-netd/ingress.json
+sudo chmod 0640 /etc/ndx-netd/ingress.json
+```
+
+2. Start `alchat serve` on `host-b.example` binding an **isolated** `--ndx-ingress-socket` (distinct from `--socket`), restricting kernel peer credentials to `ndx-netd`'s UID (`--ndx-ingress-uid`), and pinning allowed remote peer device IDs (`--allow-peer`):
+
+```bash
+NDX_NETD_UID="$(id -u ndx-netd)"
+sudo -u alchat alchat serve \
+  --config-dir /etc/alchat \
+  --socket /run/alchat/live.sock \
+  --ndx-ingress-socket /run/alchat/ndx-ingress.sock \
+  --ndx-ingress-uid "$NDX_NETD_UID" \
+  --allow-peer "$PEER_A_NDI" \
+  --log-format json
+```
+
+Equivalent `/etc/alchat/config.json` (`0600`, owned by `alchat:alchat`):
+
+```json
+{
+  "socket": "/run/alchat/live.sock",
+  "ndx_ingress_socket": "/run/alchat/ndx-ingress.sock",
+  "ndx_ingress_uid": [998],
+  "allow_peer": ["<PEER_A_NDI>"]
+}
+```
+
+---
+
+### 10.5 Outbound Broker Integration (`alchat init --ndx-broker-socket`) & Peer Aliases (`host-a.example`)
+
+Once `ndx-netd` is running on `host-a.example` with `/run/ndx-netd/broker.sock` (`0600`, owned by `alchat`), configure `alchat` fail-closed via `alchat init --ndx-broker-socket`:
+
+```bash
+# 1. Preview without modifying disk (validates socket safety & probes GET /broker/v1/identity)
+alchat init \
+  --non-interactive \
+  --keep-existing \
+  --ndx-broker-socket /run/ndx-netd/broker.sock \
+  --dry-run \
+  --json
+
+# 2. Persist validated ndx_broker_socket into <config-dir>/config.json
+alchat init \
+  --non-interactive \
+  --keep-existing \
+  --ndx-broker-socket /run/ndx-netd/broker.sock \
+  --json
+```
+
+Fail-closed guarantees of `alchat init --ndx-broker-socket` (`SEC-07`, ADR 0001):
+
+- Validates that the path is absolute, `< 104` bytes, free of `..` traversal or symlink escapes, not under WSL2 `/mnt/*`, is a genuine Unix domain socket (`os.ModeSocket`, not a regular file or directory), and passes safe parent/socket ownership checks.
+- Executes a bounded 3-second `GET /broker/v1/identity` probe and verifies a canonical `ndi:` device identity response before writing anything. Missing sockets, non-socket files, permission errors, and unresponsive/HTTP-500 brokers fail closed (`exit 1`) without downgrading to local-only or mutating `config.json` or `client.json`.
+- Updates **only** `ndx_broker_socket` in `<config-dir>/config.json` (`0600`, preserving all other existing fields such as `peers` and `log_level`). Never creates or modifies `<config-dir>/client.json`, `authorized_keys.json`, or `ndx-netd` enrollment/grants.
+- `--keep-existing` without `--ndx-broker-socket` preserves an already-configured `ndx_broker_socket` unchanged; `--skills-only` conflicts with `--ndx-broker-socket`.
+- On an interactive TTY, selecting `[2] Cross-host (ndx-ip / ndx-netd)` in Step 1 of `alchat init` (or `[b]` on an existing host) prompts for the same `--ndx-broker-socket` path and runs the identical planner.
+
+Add a peer alias for `host-b.example` in `<config-dir>/config.json` (or via `--peer-alias` / `ALCHAT_PEERS`) and start `alchat serve` on `host-a.example`:
+
+```json
+{
+  "ndx_broker_socket": "/run/ndx-netd/broker.sock",
+  "peers": {
+    "peer-b": "<PEER_B_NDI>"
+  }
+}
+```
+
+```bash
+alchat serve --log-format json
+# Or pass peer aliases explicitly at startup:
+# alchat serve --ndx-broker-socket /run/ndx-netd/broker.sock --peer-alias "peer-b=$PEER_B_NDI" --log-format json
+```
+
+---
+
+### 10.6 Live Cross-Host Verification
+
+Run these commands from an authorized harness on `host-a.example`:
+
+```bash
+# 1. Verify C1 read capability (agent-live-read) against host-b.example
+alchat rooms --peer peer-b --json
+
+# 2. Verify C2 write capability (agent-live-write) and confirm destination.mode == "peer"
+alchat say --peer peer-b --room ops --kind status "cross-host connectivity check from host-a" --json
+
+# 3. Verify remote presence and message readback (confirm origin.type == "ndx_ip" and origin.device_id == PEER_A_NDI)
+alchat who --peer peer-b --room ops --json
+alchat read --peer peer-b --room ops --tail 5 --json
+```
+
+For daemonless troubleshooting directly against the broker socket (bypassing local `alchat serve` ACLs):
+
+```bash
+alchat rooms --direct-broker /run/ndx-netd/broker.sock --peer "$PEER_B_NDI" --json
+```
+
+---
+
+### 10.7 Live Grant Revocation & Device Revocation Verification
+
+Confirm that `ndx-ip` enforces capability separation and revocation dynamically without restarting `alchat serve`:
+
+1. **Selective C2 write-grant revocation (keeps C1 read working):**
+   - On the offline provisioning host, remove the `agent-live-write` `Grant` entry for `peer-a` while retaining `agent-live-read`.
+   - **Mode 0:** Build generation-2 `bundle-2.ndx` (`netw.Build(now)`), verify it against each host's rollback-protected `pin.json` (`ndxctl -dir ./ndx-ca-work/verifier bundle verify bundle-2.ndx`), and restart/reload `ndx-netd` with `ndx-netd serve --bundle bundle-2.ndx`.
+   - **Mode 1 / Mode 2:** Publish the generation-2 replacement graph via `POST /v3/records?expected_generation=1` to `ndx-ipd`; `ndx-netd` receives the `ZoneDelta` over `/v3/stream` within milliseconds.
+   - Verify on `host-a.example`:
+
+```bash
+# C2 write MUST fail closed (HTTP 403 / DENIED)
+alchat say --peer peer-b --room ops "post-revocation write must fail" --json
+
+# C1 read MUST still succeed
+alchat rooms --peer peer-b --json
+alchat read --peer peer-b --room ops --tail 5 --json
+```
+
+2. **Full peer revocation & rollback protection:**
+   - Call `netw.Revoke(peerADeviceID)` and publish generation 3 (with signed `RevocationTombstone` in Mode 0 `bundle-3.ndx` or Mode 1/2 `POST /v3/records?expected_generation=2`).
+   - Verify **both** `alchat rooms --peer peer-b` and `alchat say --peer peer-b --room ops "revoked"` fail closed (`REVOKED`), and confirm attempting to reapply generation-1 `bundle-1.ndx` is rejected with `ROLLBACK`.
+
+---
+
+### 10.8 Clean Teardown & Cleanup
+
+Because `alchat` is stateless in memory, tearing down cross-host federation leaves zero chat transcripts on disk:
+
+```bash
+# 1. Stop daemons gracefully on host-a.example, host-b.example, and any dir*.example hosts
+sudo systemctl stop alchat.service ndx-netd.service 2>/dev/null || true
+sudo systemctl stop ndx-ipd.service 2>/dev/null || true
+
+# 2. Remove stale runtime sockets (if run outside systemd RuntimeDirectory=)
+sudo rm -f /run/alchat/ndx-ingress.sock /run/ndx-netd/broker.sock
+
+# 3. Revert host-a.example / host-b.example to local-only config.json if keeping local alchat
+#    Remove "ndx_broker_socket", "peers", "ndx_ingress_socket", "ndx_ingress_uid", and "allow_peer"
+#    from <config-dir>/config.json, leaving authorized_keys.json and keys/ intact.
+
+# 4. Wipe temporary lab/qualification CA and overlay state when decommissioning a test pair
+sudo rm -rf /var/lib/ndx-netd /etc/ndx-netd /var/lib/ndx-ipd /etc/ndx-ipd
+rm -rf ./ndx-ca-work
+```
+
+### Automated Verification in Sandboxed CI
+
+In sandboxed CI without live two-host `ndx-netd` overlays, cross-host `PNX1` + `/broker/v1/*` behavior is verified against an in-process mock `ndx-netd` broker enforcing single-use `Ndx-Request-Id` nonces, C1/C2 capability separation, and `PNX1` framing (`cmd/alchat/p06_e2e_test.go`), and `alchat init --ndx-broker-socket` fail-closed validation and `config.json` isolation are verified end-to-end against a mock UDS `/broker/v1/identity` server (`cmd/alchat/p10_s01_e2e_test.go`).

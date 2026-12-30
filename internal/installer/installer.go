@@ -58,6 +58,11 @@ type Options struct {
 	SocketPath               string
 	WorkstationUnlockFile    string
 	DisableWorkstationUnlock bool
+	NdxBrokerSocket          string
+	NdxBrokerProbeTimeout    time.Duration
+	NdxBrokerContext         context.Context
+	NdxBrokerDiscoveryPaths  []string
+	IsWSL2                   func() bool
 
 	// MaintenanceRequested may be set by downstream extension slices (e.g.
 	// --skills-only, --workstation-unlock-file, --disable-workstation-unlock)
@@ -138,6 +143,7 @@ type InstallResult struct {
 	Service            *ServiceInstallResult    `json:"service,omitempty"`
 	ServiceActivation  *ServiceActivationResult `json:"service_activation,omitempty"`
 	WorkstationUnlock  *WorkstationUnlockResult `json:"workstation_unlock,omitempty"`
+	NdxBroker          *NdxBrokerResult         `json:"ndx_broker,omitempty"`
 	EquivalentCommand  string                   `json:"equivalent_command,omitempty"`
 	Plan               *InstallPlan             `json:"plan,omitempty"`
 	Warnings           []string                 `json:"warnings,omitempty"`
@@ -337,6 +343,10 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 		clientExistedPrior bool
 		clientWritten      bool
 		clientConfigPath   = auth.ClientConfigPath(plan.ConfigDir)
+		priorConfigBytes   []byte
+		configExistedPrior bool
+		configWritten      bool
+		configJSONPath     = configFilePath(plan.ConfigDir)
 	)
 	if regExistedPrior {
 		if raw, rErr := os.ReadFile(plan.AuthorizedKeysFile); rErr == nil {
@@ -352,10 +362,24 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 			clientExistedPrior = true
 		}
 	}
+	if plan.NdxBroker != nil && (plan.NdxBroker.Action == NdxBrokerActionConfigure ||
+		plan.NdxBroker.Action == NdxBrokerActionUpdate) {
+		if raw, rErr := os.ReadFile(configJSONPath); rErr == nil {
+			priorConfigBytes = raw
+			configExistedPrior = true
+		}
+	}
 
 	createdKeyPaths := make([]string, 0, len(toWrite))
 	overwrittenKeyBytes := make(map[string][]byte)
 	rollbackAll := func() {
+		if configWritten {
+			if configExistedPrior {
+				_ = os.WriteFile(configJSONPath, priorConfigBytes, 0o600)
+			} else {
+				_ = os.Remove(configJSONPath)
+			}
+		}
 		if clientWritten {
 			if clientExistedPrior {
 				_ = os.WriteFile(clientConfigPath, priorClientBytes, 0o600)
@@ -557,6 +581,43 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 				Enabled:               true,
 				ClientConfigFile:      plan.WorkstationUnlock.ClientConfigFile,
 				WorkstationUnlockFile: plan.WorkstationUnlock.WorkstationUnlockFile,
+			}
+		}
+	}
+
+	// Persist validated outbound ndx-netd broker socket into <config-dir>/config.json
+	// without altering client.json, authorized_keys.json, or ndx-netd enrollment.
+	if plan.NdxBroker != nil {
+		switch plan.NdxBroker.Action {
+		case NdxBrokerActionConfigure, NdxBrokerActionUpdate:
+			writtenCfgPath, err := saveNdxBrokerConfig(plan.ConfigDir, plan.NdxBroker.SocketPath)
+			if err != nil {
+				rollbackAll()
+				return nil, fmt.Errorf("save config.json ndx_broker_socket: %w", err)
+			}
+			configWritten = true
+			res.NdxBroker = &NdxBrokerResult{
+				Action:             plan.NdxBroker.Action,
+				ConfigFile:         writtenCfgPath,
+				SocketPath:         plan.NdxBroker.SocketPath,
+				PreviousSocketPath: plan.NdxBroker.PreviousSocketPath,
+				Probed:             plan.NdxBroker.Probed,
+				DeviceID:           plan.NdxBroker.DeviceID,
+				Generation:         plan.NdxBroker.Generation,
+				Peers:              plan.NdxBroker.Peers,
+				Written:            true,
+			}
+		case NdxBrokerActionUnchanged, NdxBrokerActionPreserve:
+			res.NdxBroker = &NdxBrokerResult{
+				Action:     plan.NdxBroker.Action,
+				ConfigFile: plan.NdxBroker.ConfigFile,
+				SocketPath: plan.NdxBroker.SocketPath,
+				Probed:     plan.NdxBroker.Probed,
+				DeviceID:   plan.NdxBroker.DeviceID,
+				Generation: plan.NdxBroker.Generation,
+				Peers:      plan.NdxBroker.Peers,
+				Written:    false,
+				Preserved:  true,
 			}
 		}
 	}
@@ -782,6 +843,34 @@ func FormatHuman(w io.Writer, res *InstallResult) error {
 		}
 	}
 
+	if res.NdxBroker != nil {
+		if _, err := fmt.Fprintf(w, "\nOutbound ndx-ip broker (%s):\n", res.NdxBroker.Action); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "  config_file: %s\n", res.NdxBroker.ConfigFile); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "  socket_path: %s\n", res.NdxBroker.SocketPath); err != nil {
+			return err
+		}
+		if res.NdxBroker.PreviousSocketPath != "" {
+			if _, err := fmt.Fprintf(w, "  previous:    %s\n", res.NdxBroker.PreviousSocketPath); err != nil {
+				return err
+			}
+		}
+		if res.NdxBroker.Probed && res.NdxBroker.DeviceID != "" {
+			if _, err := fmt.Fprintf(w, "  device_id:   %s (generation=%d, peers=%d)\n",
+				res.NdxBroker.DeviceID, res.NdxBroker.Generation, res.NdxBroker.Peers); err != nil {
+				return err
+			}
+		}
+		if res.NdxBroker.Written {
+			if _, err := fmt.Fprintln(w, "  boundary:    config.json updated only (client.json, authorized_keys.json, and ndx-netd enrollment untouched)"); err != nil {
+				return err
+			}
+		}
+	}
+
 	if res.Skills != nil {
 		if res.Skills.Skipped {
 			if _, err := fmt.Fprintln(w, "\nEmbedded skills: skipped (--no-skills)."); err != nil {
@@ -926,6 +1015,29 @@ func formatHumanDryRun(w io.Writer, res *InstallResult) error {
 		}
 		if plan.WorkstationUnlock.CreateCredentialFile {
 			if _, err := fmt.Fprintln(w, "  credential:    new exclusive 0600 high-entropy file will be created"); err != nil {
+				return err
+			}
+		}
+	}
+
+	if plan.NdxBroker != nil {
+		if _, err := fmt.Fprintf(w, "\nPlanned outbound ndx-ip broker: %s\n", plan.NdxBroker.Action); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "  config_file: %s\n", plan.NdxBroker.ConfigFile); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "  socket_path: %s\n", plan.NdxBroker.SocketPath); err != nil {
+			return err
+		}
+		if plan.NdxBroker.PreviousSocketPath != "" {
+			if _, err := fmt.Fprintf(w, "  previous:    %s\n", plan.NdxBroker.PreviousSocketPath); err != nil {
+				return err
+			}
+		}
+		if plan.NdxBroker.Probed && plan.NdxBroker.DeviceID != "" {
+			if _, err := fmt.Fprintf(w, "  device_id:   %s (generation=%d, peers=%d)\n",
+				plan.NdxBroker.DeviceID, plan.NdxBroker.Generation, plan.NdxBroker.Peers); err != nil {
 				return err
 			}
 		}

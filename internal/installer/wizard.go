@@ -192,25 +192,32 @@ func runFreshHostWizard(inv *HostInventory, opts Options, in io.Reader, out io.W
 		ServiceDir:             strings.TrimSpace(opts.ServiceDir),
 		BinaryPath:             strings.TrimSpace(opts.BinaryPath),
 		SocketPath:             strings.TrimSpace(opts.SocketPath),
+		NdxBrokerSocket:        strings.TrimSpace(opts.NdxBrokerSocket),
 		allowPrompt:            true,
 		planExtensions:         append([]PlanExtension(nil), opts.Extensions...),
 		customServiceInstaller: opts.ServiceInstaller != nil,
 		skillsBundle:           opts.SkillsBundle,
 		skillsCapabilities:     append([]skills.TargetCapability(nil), opts.SkillsCapabilities...),
 		serviceEUID:            opts.ServiceEUID,
+		brokerProbeTimeout:     opts.NdxBrokerProbeTimeout,
+		brokerProbeCtx:         opts.NdxBrokerContext,
+		isWSL2:                 opts.IsWSL2,
 	}
 	if opts.Topology != "" {
 		draft.Topology = opts.Topology
+	} else if draft.NdxBrokerSocket != "" {
+		draft.Topology = TopologyCrossHost
 	}
 
 	fmt.Fprintf(out, "alchat setup wizard — fresh host (%s)\n\n", inv.ConfigDir)
 
-	// Step 1/4: Topology (local-only vs. cross-host ndx-ip guidance).
-	topo, err := promptWizardTopology(in, out, draft.Topology)
+	// Step 1/4: Topology (local-only vs. cross-host ndx-ip outbound broker).
+	topo, brokerSock, err := promptWizardTopology(in, out, inv, draft.Topology, draft.NdxBrokerSocket, opts.IsWSL2)
 	if err != nil {
 		return nil, err
 	}
 	draft.Topology = topo
+	draft.NdxBrokerSocket = brokerSock
 
 	// Step 2/4: Harnesses (+ embedded 5-skill bundle enabled by default).
 	targets, err := promptWizardHarnesses(in, out, inv.DetectedHarnesses, draft.NoSkills)
@@ -265,22 +272,101 @@ func runFreshHostWizard(inv *HostInventory, opts Options, in io.Reader, out io.W
 	}
 }
 
-func promptWizardTopology(in io.Reader, out io.Writer, current TopologyMode) (TopologyMode, error) {
+func suggestedBrokerSocket(inv *HostInventory, current string) string {
+	if s := strings.TrimSpace(current); s != "" {
+		return s
+	}
+	if inv != nil && inv.NdxBroker != nil {
+		if s := strings.TrimSpace(inv.NdxBroker.ConfiguredSocket); s != "" {
+			return s
+		}
+		if len(inv.NdxBroker.DiscoveredSockets) > 0 {
+			return inv.NdxBroker.DiscoveredSockets[0]
+		}
+	}
+	return ""
+}
+
+func promptWizardBrokerSocket(in io.Reader, out io.Writer, inv *HostInventory, current string, required bool, isWSL2 func() bool) (string, error) {
+	suggested := suggestedBrokerSocket(inv, current)
+	if inv != nil && inv.NdxBroker != nil && len(inv.NdxBroker.DiscoveredSockets) > 0 {
+		fmt.Fprintf(out, "  Discovered outbound ndx-netd socket(s): %s\n", strings.Join(inv.NdxBroker.DiscoveredSockets, ", "))
+	}
+	for attempt := 1; attempt <= maxTTYAttempts; attempt++ {
+		if suggested != "" {
+			if required {
+				fmt.Fprintf(out, "Outbound ndx-netd broker socket path [%s] (Enter to use, enter another path, or 'cancel'): ", suggested)
+			} else {
+				fmt.Fprintf(out, "Outbound ndx-netd broker socket path [%s] (Enter to use, enter another path, or 'skip'): ", suggested)
+			}
+		} else {
+			if required {
+				fmt.Fprint(out, "Outbound ndx-netd broker socket path (e.g. /run/ndx-netd/broker.sock; blank to cancel): ")
+			} else {
+				fmt.Fprint(out, "Outbound ndx-netd broker socket path (e.g. /run/ndx-netd/broker.sock; Enter or 'skip' if not yet provisioned): ")
+			}
+		}
+		line, err := readLineNoOverread(in, maxPromptLineBytes)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return "", fmt.Errorf("%w: interactive input ended at broker socket step", ErrSelectionCancelled)
+			}
+			return "", err
+		}
+		trimmed := strings.TrimSpace(line)
+		lower := strings.ToLower(trimmed)
+		if required {
+			if lower == "cancel" || lower == "n" || lower == "no" || lower == "q" || lower == "quit" {
+				return "", fmt.Errorf("%w: cancelled", ErrSelectionCancelled)
+			}
+			if trimmed == "" {
+				if suggested == "" {
+					return "", fmt.Errorf("%w: cancelled", ErrSelectionCancelled)
+				}
+				trimmed = suggested
+			}
+		} else {
+			if lower == "skip" || lower == "none" {
+				fmt.Fprintln(out)
+				return "", nil
+			}
+			if trimmed == "" {
+				if suggested == "" {
+					fmt.Fprintln(out)
+					return "", nil
+				}
+				trimmed = suggested
+			}
+		}
+		clean, valErr := ValidateNdxBrokerSocketPath(trimmed, isWSL2)
+		if valErr == nil {
+			fmt.Fprintln(out)
+			return clean, nil
+		}
+		if attempt == maxTTYAttempts {
+			return "", valErr
+		}
+		fmt.Fprintf(out, "Invalid broker socket path: %v\n", valErr)
+	}
+	return "", fmt.Errorf("%w: too many invalid broker socket paths", ErrInvalidOption)
+}
+
+func promptWizardTopology(in io.Reader, out io.Writer, inv *HostInventory, current TopologyMode, currentBrokerSock string, isWSL2 func() bool) (TopologyMode, string, error) {
 	defaultChoice := "1"
 	if current == TopologyCrossHost {
 		defaultChoice = "2"
 	}
 	fmt.Fprintln(out, "[1/4] Communication topology:")
 	fmt.Fprintln(out, "  [1] Local-only (default) — agents on this host share a local AF_UNIX daemon")
-	fmt.Fprintln(out, "  [2] Cross-host (ndx-ip / ndx-netd) — local daemon setup + sovereign overlay federation guide")
+	fmt.Fprintln(out, "  [2] Cross-host (ndx-ip / ndx-netd) — configure outbound --ndx-broker-socket + overlay federation guide")
 	for attempt := 1; attempt <= maxTTYAttempts; attempt++ {
 		fmt.Fprintf(out, "Choose topology [%s]: ", defaultChoice)
 		line, err := readLineNoOverread(in, maxPromptLineBytes)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return "", fmt.Errorf("%w: interactive input ended at topology step", ErrSelectionCancelled)
+				return "", "", fmt.Errorf("%w: interactive input ended at topology step", ErrSelectionCancelled)
 			}
-			return "", err
+			return "", "", err
 		}
 		ans := strings.ToLower(strings.TrimSpace(line))
 		if ans == "" {
@@ -289,23 +375,27 @@ func promptWizardTopology(in io.Reader, out io.Writer, current TopologyMode) (To
 		switch ans {
 		case "1", "local", "local-only":
 			fmt.Fprintln(out)
-			return TopologyLocalOnly, nil
+			return TopologyLocalOnly, "", nil
 		case "2", "cross", "cross-host", "cross_host", "ndx-ip", "ndx-netd":
 			fmt.Fprintln(out)
-			fmt.Fprintln(out, "  Cross-host note: This wizard initializes your local keystore, skills, and local daemon only;")
-			fmt.Fprintln(out, "  it does NOT configure ndx-ip / ndx-netd federation automatically.")
+			fmt.Fprintln(out, "  Cross-host note: alchat init can validate and persist an outbound ndx-netd broker")
+			fmt.Fprintln(out, "  socket (--ndx-broker-socket) in config.json, but it does NOT configure ndx-ip /")
+			fmt.Fprintln(out, "  ndx-netd enrollment, grants, or inbound PNX1 ingress automatically.")
 			fmt.Fprintln(out, "  After setup, follow docs/install.md Section 10 (or the al-chat-setup skill) to wire")
-			fmt.Fprintln(out, "  --ndx-broker-socket, --ndx-ingress-socket, and deploy/ndx-ip/ingress.json.")
-			fmt.Fprintln(out)
-			return TopologyCrossHost, nil
+			fmt.Fprintln(out, "  --ndx-ingress-socket and deploy/ndx-ip/ingress.json.")
+			brokerSock, bErr := promptWizardBrokerSocket(in, out, inv, currentBrokerSock, false, isWSL2)
+			if bErr != nil {
+				return "", "", bErr
+			}
+			return TopologyCrossHost, brokerSock, nil
 		default:
 			if attempt == maxTTYAttempts {
-				return "", fmt.Errorf("%w: invalid topology selection %q", ErrInvalidOption, line)
+				return "", "", fmt.Errorf("%w: invalid topology selection %q", ErrInvalidOption, line)
 			}
 			fmt.Fprintln(out, "Invalid choice: enter 1 (local-only) or 2 (cross-host).")
 		}
 	}
-	return TopologyLocalOnly, nil
+	return TopologyLocalOnly, "", nil
 }
 
 func promptWizardHarnesses(in io.Reader, out io.Writer, detected []DetectedHarness, noSkills bool) ([]SelectionTarget, error) {
@@ -492,7 +582,11 @@ func printWizardReview(out io.Writer, inv *HostInventory, draft *InstallIntent) 
 	fmt.Fprintln(out, "Review planned changes:")
 	fmt.Fprintf(out, "  Config dir:      %s\n", draft.ConfigDir)
 	if draft.Topology == TopologyCrossHost {
-		fmt.Fprintln(out, "  Topology:        cross-host (local setup only; federation follows docs/install.md Section 10)")
+		if draft.NdxBrokerSocket != "" {
+			fmt.Fprintf(out, "  Topology:        cross-host (outbound broker: %s; full federation in docs/install.md Section 10)\n", draft.NdxBrokerSocket)
+		} else {
+			fmt.Fprintln(out, "  Topology:        cross-host (local setup only; federation follows docs/install.md Section 10)")
+		}
 	} else {
 		fmt.Fprintln(out, "  Topology:        local-only")
 	}
@@ -550,9 +644,13 @@ func runWizardEditStep(in io.Reader, out io.Writer, inv *HostInventory, opts Opt
 		}
 	}
 
+	topoLabel := string(draft.Topology)
+	if draft.NdxBrokerSocket != "" {
+		topoLabel += " (" + draft.NdxBrokerSocket + ")"
+	}
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, "Edit which setting?")
-	fmt.Fprintf(out, "  [1] Topology (%s)\n", draft.Topology)
+	fmt.Fprintf(out, "  [1] Topology / outbound broker (%s)\n", topoLabel)
 	fmt.Fprintf(out, "  [2] Harnesses (%s)\n", strings.Join(uniqueTargetKeyIDs(draft.Targets), ", "))
 	fmt.Fprintf(out, "  [3] Allowed room globs (%s)\n", strings.Join(draft.AllowedRooms, ","))
 	fmt.Fprintf(out, "  [4] Embedded skills (%s)\n", skillsLabel)
@@ -576,11 +674,12 @@ func runWizardEditStep(in io.Reader, out io.Writer, inv *HostInventory, opts Opt
 		return nil
 
 	case "1", "topology":
-		topo, tErr := promptWizardTopology(in, out, draft.Topology)
+		topo, brokerSock, tErr := promptWizardTopology(in, out, inv, draft.Topology, draft.NdxBrokerSocket, opts.IsWSL2)
 		if tErr != nil {
 			return tErr
 		}
 		draft.Topology = topo
+		draft.NdxBrokerSocket = brokerSock
 
 	case "2", "harnesses":
 		targets, hErr := promptWizardHarnesses(in, out, inv.DetectedHarnesses, draft.NoSkills)
@@ -725,6 +824,9 @@ func runExistingHostDeltaWizard(inv *HostInventory, opts Options, in io.Reader, 
 		fmt.Fprintf(out, "  Active keys: none (revoked: %d)\n", inv.RevokedKeyCount)
 	}
 	fmt.Fprintf(out, "  Unlock:      %s\n", unlockSummary)
+	if inv.NdxBroker != nil && inv.NdxBroker.ConfiguredSocket != "" {
+		fmt.Fprintf(out, "  Broker:      %s\n", inv.NdxBroker.ConfiguredSocket)
+	}
 	if len(missingDetected) > 0 {
 		missingNames := make([]string, 0, len(missingDetected))
 		for _, d := range missingDetected {
@@ -740,6 +842,7 @@ func runExistingHostDeltaWizard(inv *HostInventory, opts Options, in io.Reader, 
 	fmt.Fprintln(out, "  [2] Refresh embedded 5-skill bundle only (--skills-only)")
 	fmt.Fprintf(out, "  [3] %s\n", unlockMenuLabel)
 	fmt.Fprintln(out, "  [4] Install / activate OS daemon service")
+	fmt.Fprintln(out, "  [b] Configure outbound ndx-ip broker socket (--ndx-broker-socket)")
 	fmt.Fprintln(out, "  [5] Exit without changes")
 
 	baseIntent := func() *InstallIntent {
@@ -760,6 +863,9 @@ func runExistingHostDeltaWizard(inv *HostInventory, opts Options, in io.Reader, 
 			skillsBundle:           opts.SkillsBundle,
 			skillsCapabilities:     append([]skills.TargetCapability(nil), opts.SkillsCapabilities...),
 			serviceEUID:            opts.ServiceEUID,
+			brokerProbeTimeout:     opts.NdxBrokerProbeTimeout,
+			brokerProbeCtx:         opts.NdxBrokerContext,
+			isWSL2:                 opts.IsWSL2,
 		}
 	}
 
@@ -778,13 +884,13 @@ func runExistingHostDeltaWizard(inv *HostInventory, opts Options, in io.Reader, 
 			ans = "1"
 		}
 		switch ans {
-		case "1", "2", "3", "4", "5", "q", "quit", "exit", "n", "no":
+		case "1", "2", "3", "4", "b", "broker", "5", "q", "quit", "exit", "n", "no":
 			choice = ans
 		default:
 			if attempt == maxTTYAttempts {
 				return nil, fmt.Errorf("%w: invalid action %q", ErrInvalidOption, line)
 			}
-			fmt.Fprintln(out, "Invalid choice: enter 1, 2, 3, 4, or 5.")
+			fmt.Fprintln(out, "Invalid choice: enter 1, 2, 3, 4, b, or 5.")
 			continue
 		}
 		break
@@ -793,6 +899,18 @@ func runExistingHostDeltaWizard(inv *HostInventory, opts Options, in io.Reader, 
 	switch choice {
 	case "5", "q", "quit", "exit", "n", "no":
 		return nil, fmt.Errorf("%w: exited without changes", ErrSelectionCancelled)
+
+	case "b", "broker":
+		brokerSock, bErr := promptWizardBrokerSocket(in, out, inv, opts.NdxBrokerSocket, true, opts.IsWSL2)
+		if bErr != nil {
+			return nil, bErr
+		}
+		intent := baseIntent()
+		intent.Topology = TopologyCrossHost
+		intent.ConflictPolicy = ConflictKeepExisting
+		intent.NdxBrokerSocket = brokerSock
+		intent.MaintenanceOnly = true
+		return intent, nil
 
 	case "1":
 		// Default target set mirrors --all-detected --keep-existing when standard

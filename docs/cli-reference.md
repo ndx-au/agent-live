@@ -164,13 +164,14 @@ On eligible interactive TTYs (`stdin` and `stdout` both TTYs, without `--non-int
 | --- | --- | --- |
 | `--harnesses <list>` | none | Comma-separated or repeatable harness key IDs (detected or custom) |
 | `--all-detected` | `false` | Authorize all standard harnesses detected on this host |
-| `--non-interactive` | `false` | Disable prompts; requires `--harnesses`, `--all-detected`, or an explicit maintenance flag (`--skills-only`, `--install-service`, `--workstation-unlock-file`, `--disable-workstation-unlock`) |
-| `--keep-existing` | `false` | Preserve existing healthy identities, room ACLs, and revocations; generate keys only for missing harnesses (conflicts with `--force`) |
-| `--dry-run` | `false` | Validate and emit the install plan (`status: "planned"`) without mutating files or prompting for passphrases |
+| `--non-interactive` | `false` | Disable prompts; requires `--harnesses`, `--all-detected`, or an explicit maintenance flag (`--skills-only`, `--install-service`, `--workstation-unlock-file`, `--disable-workstation-unlock`, `--ndx-broker-socket`) |
+| `--keep-existing` | `false` | Preserve existing healthy identities, room ACLs, revocations, and `config.json` `ndx_broker_socket`; generate keys only for missing harnesses (conflicts with `--force`) |
+| `--dry-run` | `false` | Validate (including probing `--ndx-broker-socket` if requested) and emit the install plan (`status: "planned"`) without mutating files or prompting for passphrases |
 | `--no-skills` | `false` | Skip installing/reconciling the embedded canonical five-skill bundle (conflicts with `--skills-only`) |
-| `--skills-only` | `false` | Reconcile only the embedded five-skill bundle (zero key, passphrase, `authorized_keys.json`, or OS service mutations; conflicts with `--no-skills`) |
+| `--skills-only` | `false` | Reconcile only the embedded five-skill bundle (zero key, passphrase, `authorized_keys.json`, `config.json`, or OS service mutations; conflicts with `--no-skills` and `--ndx-broker-socket`) |
 | `--workstation-unlock-file <path>` | none | Explicitly enroll `FR-44` workstation convenience unlock in isolated `0600` `<config-dir>/client.json` (conflicts with `--disable-workstation-unlock`; see [Security Model](security.md) for `SEC-07` same-UID custody boundaries) |
 | `--disable-workstation-unlock` | `false` | Remove managed `<config-dir>/client.json` workstation unlock enrollment without altering keys or deleting credential files (conflicts with `--workstation-unlock-file`) |
+| `--ndx-broker-socket <path>` | none | Validate an outbound `ndx-netd` `/broker/v1/*` Unix domain socket fail-closed (socket safety + 3s `GET /broker/v1/identity` probe) and persist `ndx_broker_socket` into `<config-dir>/config.json` without altering `client.json`, `authorized_keys.json`, or `ndx-netd` enrollment (conflicts with `--skills-only`) |
 | `--config-dir <dir>` | `~/.config/alchat` | Config/keystore directory |
 | `--rooms <glob,...>` | `*` | Allowed room glob(s) for newly generated keys (CSV or repeatable) |
 | `--force` | `false` | Overwrite existing encrypted keyfiles and registry entries (conflicts with `--keep-existing`) |
@@ -179,10 +180,6 @@ On eligible interactive TTYs (`stdin` and `stdout` both TTYs, without `--non-int
 | `--service-scope <scope>` | OS default | `user` or `system` (requires `--install-service`) |
 | `--service-dir <dir>` | OS default | Override output directory for rendered service unit (requires `--install-service`) |
 | `--json` / `--human` | auto | Force JSON or human output |
-
-<!-- planned-flags:start -->
-> **Planned (`P10`):** Outbound `ndx-netd` broker configuration integration on `alchat init` (`--ndx-broker-socket`) is planned for `P10` (preserving ADR 0001 `ndx-netd` isolation). `--ndx-broker-socket` is already implemented on `alchat serve`.
-<!-- planned-flags:end -->
 
 ### `alchat key <subcommand> [flags]`
 
@@ -351,7 +348,7 @@ Strictly local-only (does not accept `--peer` or `--direct-broker`). Accepts com
 | `leave` | `status`, `epoch_id`, `room`, `from`, `removed` |
 | `clear` | `status`, `epoch_id`, `cleared_rooms`, `cleared_messages` |
 | `status` | `status`, `version`, `epoch_id`, `auth_required`, `auth_mode`, `endpoints`, `active_rooms`, `buffered_messages`, `buffered_bytes`, `active_waiters`, `active_peers`, `evictions_total`, `dedup_hits_total`, `uptime_ms`, `heap_alloc_bytes`, `registry_generation`, `registry_hash`, `registry_loaded_at`, `client` (`ClientStatus`) |
-| `init` / `install` | `status` (`ok` \| `planned` \| `partial_failure`), `dry_run?`, `config_dir`, `authorized_keys_file?`, `detected_harnesses`, `selected_harnesses`, `provisioned`, `preserved?`, `skills?`, `service?`, `service_activation?`, `workstation_unlock?`, `equivalent_command?`, `plan?`, `warnings?`, `extensions?` |
+| `init` / `install` | `status` (`ok` \| `planned` \| `partial_failure`), `dry_run?`, `config_dir`, `authorized_keys_file?`, `detected_harnesses`, `selected_harnesses`, `provisioned`, `preserved?`, `skills?`, `service?`, `service_activation?`, `workstation_unlock?`, `ndx_broker?`, `equivalent_command?`, `plan?`, `warnings?`, `extensions?` |
 | `key gen` | `status`, `key_id`, `harness?`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked`, `key_file`, `authorized_keys_file` |
 | `key list` | `status`, `authorized_keys_file`, `keys` |
 | `key revoke` | `status`, `key_id`, `revoked`, `disk_updated`, `authorized_keys_file`, `reload_signaled`, `reload_pid?`, `wait_applied?`, `applied`, `expected_registry_hash`, `observed_registry_hash?`, `registry_generation?`, `registry_loaded_at?`, `error?` |

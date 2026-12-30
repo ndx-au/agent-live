@@ -15,9 +15,8 @@ Decide **before** configuring the daemon whether agents on this host will coordi
 - **Cross-host coordination (`ndx-ip` / `ndx-netd` sovereign overlay):** When agents on Host A need to participate in rooms hosted on Host B, keep each host's local `alchat serve` bound locally and connect them through `ndx-netd` (`PNX1` inbound ingress + `/broker/v1/*` outbound proxy) instead of exposing raw network ports:
   - Follow `docs/install.md` Section 10 (`ndx-ip` Sovereign Overlay Federation).
   - Configure capability-separated C1 read (`agent-live-read`) and C2 write (`agent-live-write`) ingress services using `deploy/ndx-ip/ingress.json`.
-  - Wire `alchat serve` (via CLI flags, `ALCHAT_*` env vars, or `~/.config/alchat/config.json`) with:
-    - **Outbound `--peer` proxy (caller host):** `--ndx-broker-socket <path>` (`ndx_broker_socket`), optional `--ndx-read-service` / `--ndx-write-service`, and peer alias mappings via `--peer-alias <alias>=<target>` (`ALCHAT_PEERS` or `"peers"` map in `~/.config/alchat/config.json`).
-    - **Inbound `PNX1` ingress (room host):** isolated `--ndx-ingress-socket <path>` (`ndx_ingress_socket`, distinct from `--socket`), `--ndx-ingress-uid` / `--ndx-ingress-gid`, and optional `--allow-peer <ndi:...>` defense-in-depth allowlist.
+  - Wire outbound `--peer` proxy on the caller host via `alchat init --non-interactive --keep-existing --ndx-broker-socket /run/ndx-netd/broker.sock` (validates socket safety and live `/broker/v1/identity` reachability fail-closed and writes `ndx_broker_socket` into `<config-dir>/config.json` without touching `client.json`, `authorized_keys.json`, or `ndx-netd` enrollment), plus optional `--ndx-read-service` / `--ndx-write-service` and peer alias mappings via `--peer-alias <alias>=<target>` (`ALCHAT_PEERS` or `"peers"` map in `~/.config/alchat/config.json`).
+  - Wire inbound `PNX1` ingress on the room host via `alchat serve` (CLI flags, `ALCHAT_*` env vars, or `~/.config/alchat/config.json`): isolated `--ndx-ingress-socket <path>` (`ndx_ingress_socket`, distinct from `--socket`), `--ndx-ingress-uid` / `--ndx-ingress-gid`, and optional `--allow-peer <ndi:...>` defense-in-depth allowlist.
 
 Both topologies complete Steps 1–5 below on each participating host.
 
@@ -111,16 +110,21 @@ alchat init --non-interactive --skills-only --json
 
 # Provision keys/service while skipping skill installation
 alchat init --non-interactive --harnesses claude-code --keep-existing --no-skills
+
+# Validate and persist an existing outbound ndx-netd broker socket into config.json
+# (probes GET /broker/v1/identity fail-closed; leaves client.json and authorized_keys.json untouched)
+alchat init --non-interactive --keep-existing --ndx-broker-socket /run/ndx-netd/broker.sock --json
 ```
 
 Key `alchat init` flags:
 - `--harnesses <list>` — comma-separated or repeatable harness key IDs (detected or custom).
 - `--all-detected` — authorize all standard harnesses detected on this host.
-- `--non-interactive` — disable prompting; requires `--harnesses`, `--all-detected`, or an explicit maintenance flag (`--skills-only`, `--install-service`, `--workstation-unlock-file`, `--disable-workstation-unlock`).
-- `--keep-existing` — preserve existing healthy identities, ACLs, and revocations; generate keys only for missing harnesses (conflicts with `--force`).
-- `--dry-run` — validate and emit the install plan (`status: "planned"`) with zero mutations and zero passphrase prompts.
-- `--skills-only` / `--no-skills` — reconcile only embedded skills (zero key/passphrase/registry/service writes), or skip skill installation entirely (mutually exclusive).
+- `--non-interactive` — disable prompting; requires `--harnesses`, `--all-detected`, or an explicit maintenance flag (`--skills-only`, `--install-service`, `--workstation-unlock-file`, `--disable-workstation-unlock`, `--ndx-broker-socket`).
+- `--keep-existing` — preserve existing healthy identities, ACLs, revocations, and `config.json` `ndx_broker_socket`; generate keys only for missing harnesses (conflicts with `--force`).
+- `--dry-run` — validate (including live broker probe when `--ndx-broker-socket` is passed) and emit the install plan (`status: "planned"`) with zero mutations and zero passphrase prompts.
+- `--skills-only` / `--no-skills` — reconcile only embedded skills (zero key/passphrase/registry/service/config writes; conflicts with `--ndx-broker-socket`), or skip skill installation entirely (mutually exclusive).
 - `--workstation-unlock-file <path>` / `--disable-workstation-unlock` — explicitly enroll or disable `FR-44` workstation unlock in isolated `0600` `<config-dir>/client.json` (mutually exclusive).
+- `--ndx-broker-socket <path>` — validate an outbound `ndx-netd` `/broker/v1/*` Unix socket fail-closed (path safety + 3s `GET /broker/v1/identity` probe) and persist `ndx_broker_socket` into `<config-dir>/config.json` without modifying `client.json`, `authorized_keys.json`, or `ndx-netd` enrollment (conflicts with `--skills-only`).
 - `--config-dir <dir>` — override keystore directory (default `$XDG_CONFIG_HOME/alchat` or `~/.config/alchat`).
 - `--rooms <glob,...>` — restrict newly generated keys to matching room globs (default `*`).
 - `--force` — overwrite existing encrypted keyfiles and registry entries (conflicts with `--keep-existing`).
