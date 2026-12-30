@@ -1,7 +1,7 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T09:37:44Z",
+  "reconciled_at": "2026-12-30T10:18:59Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "314cbc5cd6bdb1a1e90189c5c27d4b8dd09fce9e45b45a2a7cd1e4653d9beec9",
   "fetch_complete": true,
@@ -609,9 +609,10 @@
           ],
           "state": "closed",
           "state_reason": "completed",
-          "updated_at": "2026-12-30T09:03:15Z",
+          "updated_at": "2026-12-30T10:18:32Z",
           "evidence_links": [
-            "https://github.com/ndx-au/agent-live/issues/29#issuecomment-8215823908"
+            "https://github.com/ndx-au/agent-live/issues/29#issuecomment-8215823908",
+            "https://github.com/ndx-au/agent-live/issues/29#issuecomment-8217674969"
           ],
           "blocking_links": [],
           "anomalies": []
@@ -626,9 +627,10 @@
           ],
           "state": "closed",
           "state_reason": "completed",
-          "updated_at": "2026-12-30T09:32:19Z",
+          "updated_at": "2026-12-30T10:18:34Z",
           "evidence_links": [
-            "https://github.com/ndx-au/agent-live/issues/30#issuecomment-8216541703"
+            "https://github.com/ndx-au/agent-live/issues/30#issuecomment-8216541703",
+            "https://github.com/ndx-au/agent-live/issues/30#issuecomment-8217675918"
           ],
           "blocking_links": [],
           "anomalies": []
@@ -644,9 +646,10 @@
           ],
           "state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-30T09:32:21Z",
+          "updated_at": "2026-12-30T10:18:35Z",
           "evidence_links": [
-            "https://github.com/ndx-au/agent-live/issues/31#issuecomment-8216542656"
+            "https://github.com/ndx-au/agent-live/issues/31#issuecomment-8216542656",
+            "https://github.com/ndx-au/agent-live/issues/31#issuecomment-8217676826"
           ],
           "blocking_links": [],
           "anomalies": [],
@@ -688,7 +691,7 @@
           ],
           "state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-30T09:37:40Z",
+          "updated_at": "2026-12-30T10:08:07Z",
           "evidence_links": [],
           "blocking_links": [],
           "anomalies": []
@@ -704,7 +707,7 @@
           ],
           "state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-30T09:37:42Z",
+          "updated_at": "2026-12-30T10:08:09Z",
           "evidence_links": [],
           "blocking_links": [],
           "anomalies": []
