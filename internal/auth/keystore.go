@@ -28,11 +28,11 @@ const (
 	Argon2SaltBytes         = 16
 	XChaChaNonceSize        = chacha20poly1305.NonceSizeX // 24 bytes
 
-	KeysSubdir          = "keys"
-	KeyFileSuffix       = ".key.enc"
-	AuthorizedKeysFile  = "authorized_keys.json"
-	KeyTimestampFormat  = "2006-01-02T15:04:05.000Z"
-	maxPassphraseBytes  = 4096
+	KeysSubdir         = "keys"
+	KeyFileSuffix      = ".key.enc"
+	AuthorizedKeysFile = "authorized_keys.json"
+	KeyTimestampFormat = "2006-01-02T15:04:05.000Z"
+	maxPassphraseBytes = 4096
 )
 
 // KeyPair represents an in-memory Ed25519 harness identity.
@@ -377,17 +377,35 @@ func ReencryptKey(configDir, keyID string, oldPassphrase, newPassphrase []byte) 
 	return err
 }
 
+// PassphraseSource classifies which FR-33 credential channel supplied (or would
+// supply) a keystore passphrase without disclosing secret bytes or file paths
+// (FR-33, FR-42, SEC-07).
+type PassphraseSource string
+
+const (
+	PassphraseSourceFD                    PassphraseSource = "fd"
+	PassphraseSourceFile                  PassphraseSource = "file"
+	PassphraseSourceEnv                   PassphraseSource = "env"
+	PassphraseSourceWorkstationUnlockFile PassphraseSource = "workstation_unlock_file"
+	PassphraseSourceTTY                   PassphraseSource = "tty"
+	PassphraseSourceNone                  PassphraseSource = "none"
+)
+
 // PassphraseOptions configures passphrase acquisition precedence (FR-33):
-// 1. ALCHAT_PASSPHRASE_FD
-// 2. ALCHAT_PASSPHRASE_FILE (strict 0600 owner-only regular non-symlink file)
-// 3. ALCHAT_PASSPHRASE
-// 4. Interactive TTY prompt callback (fails closed when non-TTY).
+//  1. ALCHAT_PASSPHRASE_FD
+//  2. ALCHAT_PASSPHRASE_FILE (strict 0600 owner-only regular non-symlink file)
+//  3. ALCHAT_PASSPHRASE
+//  4. Explicitly enrolled <ConfigDir>/client.json workstation_unlock_file
+//     (only when AllowWorkstationUnlock is true and ConfigDir is non-empty)
+//  5. Interactive TTY prompt callback (fails closed when non-TTY).
 type PassphraseOptions struct {
-	Getenv    func(string) string
-	OpenFD    func(fd int) (io.ReadCloser, error)
-	IsTTY     func() bool
-	PromptTTY func(prompt string) ([]byte, error)
-	Prompt    string
+	Getenv                 func(string) string
+	OpenFD                 func(fd int) (io.ReadCloser, error)
+	IsTTY                  func() bool
+	PromptTTY              func(prompt string) ([]byte, error)
+	Prompt                 string
+	ConfigDir              string
+	AllowWorkstationUnlock bool
 }
 
 func defaultIsTTY() bool {
@@ -418,6 +436,16 @@ func trimSingleTrailingNewline(b []byte) []byte {
 // ResolvePassphrase acquires a keystore passphrase following FR-33 precedence.
 // It never reads passphrases from CLI argv and never echoes passphrase bytes in errors.
 func ResolvePassphrase(opts PassphraseOptions) ([]byte, error) {
+	pass, _, err := ResolvePassphraseWithSource(opts)
+	return pass, err
+}
+
+// ResolvePassphraseWithSource acquires a keystore passphrase following exact
+// FR-33 5-step precedence and reports the resolved PassphraseSource without
+// disclosing secret bytes or credential file paths. An invalid or unavailable
+// explicitly selected source always fails closed without falling through to
+// weaker channels (FR-33, FR-44, SEC-07).
+func ResolvePassphraseWithSource(opts PassphraseOptions) ([]byte, PassphraseSource, error) {
 	getenv := opts.Getenv
 	if getenv == nil {
 		getenv = os.Getenv
@@ -435,43 +463,43 @@ func ResolvePassphrase(opts PassphraseOptions) ([]byte, error) {
 	if fdStr := strings.TrimSpace(getenv(EnvPassphraseFD)); fdStr != "" {
 		fd, err := strconv.Atoi(fdStr)
 		if err != nil || fd < 0 {
-			return nil, fmt.Errorf("%w: %s must be a non-negative integer", ErrInvalidArgument, EnvPassphraseFD)
+			return nil, PassphraseSourceFD, fmt.Errorf("%w: %s must be a non-negative integer", ErrInvalidArgument, EnvPassphraseFD)
 		}
 		rc, err := openFD(fd)
 		if err != nil {
-			return nil, fmt.Errorf("open %s: %w", EnvPassphraseFD, err)
+			return nil, PassphraseSourceFD, fmt.Errorf("open %s: %w", EnvPassphraseFD, err)
 		}
 		defer rc.Close()
 		raw, err := io.ReadAll(io.LimitReader(rc, maxPassphraseBytes+1))
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", EnvPassphraseFD, err)
+			return nil, PassphraseSourceFD, fmt.Errorf("read %s: %w", EnvPassphraseFD, err)
 		}
 		if len(raw) > maxPassphraseBytes {
 			zeroBytes(raw)
-			return nil, fmt.Errorf("%w: passphrase from %s exceeds maximum size", ErrInvalidArgument, EnvPassphraseFD)
+			return nil, PassphraseSourceFD, fmt.Errorf("%w: passphrase from %s exceeds maximum size", ErrInvalidArgument, EnvPassphraseFD)
 		}
 		pass := trimSingleTrailingNewline(raw)
 		if len(pass) == 0 {
-			return nil, fmt.Errorf("%w: empty passphrase from %s", ErrPassphraseRequired, EnvPassphraseFD)
+			return nil, PassphraseSourceFD, fmt.Errorf("%w: empty passphrase from %s", ErrPassphraseRequired, EnvPassphraseFD)
 		}
-		return pass, nil
+		return pass, PassphraseSourceFD, nil
 	}
 
 	// 2. ALCHAT_PASSPHRASE_FILE (strict 0600 non-symlink owner-only file)
 	if filePath := strings.TrimSpace(getenv(EnvPassphraseFile)); filePath != "" {
 		raw, err := readSecureFile(filePath)
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", EnvPassphraseFile, err)
+			return nil, PassphraseSourceFile, fmt.Errorf("read %s: %w", EnvPassphraseFile, err)
 		}
 		if len(raw) > maxPassphraseBytes {
 			zeroBytes(raw)
-			return nil, fmt.Errorf("%w: passphrase from %s exceeds maximum size", ErrInvalidArgument, EnvPassphraseFile)
+			return nil, PassphraseSourceFile, fmt.Errorf("%w: passphrase from %s exceeds maximum size", ErrInvalidArgument, EnvPassphraseFile)
 		}
 		pass := trimSingleTrailingNewline(raw)
 		if len(pass) == 0 {
-			return nil, fmt.Errorf("%w: empty passphrase in %s", ErrPassphraseRequired, EnvPassphraseFile)
+			return nil, PassphraseSourceFile, fmt.Errorf("%w: empty passphrase in %s", ErrPassphraseRequired, EnvPassphraseFile)
 		}
-		return pass, nil
+		return pass, PassphraseSourceFile, nil
 	}
 
 	// 3. ALCHAT_PASSPHRASE
@@ -479,12 +507,28 @@ func ResolvePassphrase(opts PassphraseOptions) ([]byte, error) {
 		pass := []byte(envPass)
 		if len(pass) > maxPassphraseBytes {
 			zeroBytes(pass)
-			return nil, fmt.Errorf("%w: %s exceeds maximum size", ErrInvalidArgument, EnvPassphrase)
+			return nil, PassphraseSourceEnv, fmt.Errorf("%w: %s exceeds maximum size", ErrInvalidArgument, EnvPassphrase)
 		}
-		return pass, nil
+		return pass, PassphraseSourceEnv, nil
 	}
 
-	// 4. Interactive TTY prompt (fails closed if non-TTY)
+	// 4. Explicitly enrolled <ConfigDir>/client.json workstation_unlock_file
+	// (strictly resolved from managed ConfigDir, never arbitrary --config).
+	if opts.AllowWorkstationUnlock && strings.TrimSpace(opts.ConfigDir) != "" {
+		cfg, err := LoadClientConfig(opts.ConfigDir)
+		if err == nil {
+			pass, readErr := ReadWorkstationUnlockFile(cfg.WorkstationUnlockFile)
+			if readErr != nil {
+				return nil, PassphraseSourceWorkstationUnlockFile, readErr
+			}
+			return pass, PassphraseSourceWorkstationUnlockFile, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, PassphraseSourceWorkstationUnlockFile, err
+		}
+	}
+
+	// 5. Interactive TTY prompt (fails closed if non-TTY)
 	if isTTY() && opts.PromptTTY != nil {
 		prompt := opts.Prompt
 		if prompt == "" {
@@ -492,17 +536,50 @@ func ResolvePassphrase(opts PassphraseOptions) ([]byte, error) {
 		}
 		pass, err := opts.PromptTTY(prompt)
 		if err != nil {
-			return nil, err
+			return nil, PassphraseSourceTTY, err
 		}
 		pass = trimSingleTrailingNewline(pass)
 		if len(pass) == 0 {
-			return nil, fmt.Errorf("%w: empty passphrase", ErrPassphraseRequired)
+			return nil, PassphraseSourceTTY, fmt.Errorf("%w: empty passphrase", ErrPassphraseRequired)
 		}
-		return pass, nil
+		return pass, PassphraseSourceTTY, nil
 	}
 
-	return nil, fmt.Errorf("%w: no passphrase source available (stdin is not a TTY; set %s, %s, or %s)",
+	return nil, PassphraseSourceNone, fmt.Errorf("%w: no passphrase source available (stdin is not a TTY; set %s, %s, or %s)",
 		ErrPassphraseRequired, EnvPassphraseFD, EnvPassphraseFile, EnvPassphrase)
+}
+
+// ClassifyPassphraseSource reports the highest-precedence FR-33 credential
+// channel applicable to opts without reading or disclosing any secret bytes
+// or credential file paths (FR-33, FR-42, SEC-07).
+func ClassifyPassphraseSource(opts PassphraseOptions) PassphraseSource {
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	isTTY := opts.IsTTY
+	if isTTY == nil {
+		isTTY = defaultIsTTY
+	}
+
+	if strings.TrimSpace(getenv(EnvPassphraseFD)) != "" {
+		return PassphraseSourceFD
+	}
+	if strings.TrimSpace(getenv(EnvPassphraseFile)) != "" {
+		return PassphraseSourceFile
+	}
+	if getenv(EnvPassphrase) != "" {
+		return PassphraseSourceEnv
+	}
+	if opts.AllowWorkstationUnlock && strings.TrimSpace(opts.ConfigDir) != "" {
+		if _, err := LoadClientConfig(opts.ConfigDir); err == nil {
+			return PassphraseSourceWorkstationUnlockFile
+		}
+	}
+	if isTTY() {
+		return PassphraseSourceTTY
+	}
+	return PassphraseSourceNone
 }
 
 // IsInsecurePermissions reports whether err represents a file/dir permission or symlink violation.

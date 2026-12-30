@@ -71,6 +71,7 @@ func registerClientFlags(fs *flag.FlagSet, v *clientFlagValues, includePeer bool
 
 type resolvedClientConfig struct {
 	configDir       string
+	unlockConfigDir string // managed <config-dir> ONLY (--config-dir > ALCHAT_CONFIG_DIR > XDG > ~/.config/alchat); never overridden by --config/ALCHAT_CONFIG (FR-44, OPS-02)
 	socketPath      string
 	keyID           string
 	keySource       KeySource
@@ -89,18 +90,20 @@ func (c resolvedClientConfig) hasAuthenticatedLocalKey() bool {
 }
 
 // jsonClientConfig reads only client-relevant fields from shared config.json,
-// tolerating server-only knobs while still rejecting malformed JSON or conflicts.
+// tolerating server-only knobs while rejecting malformed JSON, conflicts, and
+// forbidden workstation_unlock_file fields (FR-44, OPS-02).
 type jsonClientConfig struct {
-	ConfigDir       *string           `json:"config_dir"`
-	Socket          *string           `json:"socket"`
-	Auth            *string           `json:"auth"`
-	InsecureNoAuth  *bool             `json:"insecure_no_auth"`
-	NDXBrokerSocket *string           `json:"ndx_broker_socket"`
-	NDXReadService  *string           `json:"ndx_read_service"`
-	NDXC1Service    *string           `json:"ndx_c1_service"`
-	NDXWriteService *string           `json:"ndx_write_service"`
-	NDXC2Service    *string           `json:"ndx_c2_service"`
-	Peers           map[string]string `json:"peers"`
+	ConfigDir             *string           `json:"config_dir"`
+	Socket                *string           `json:"socket"`
+	Auth                  *string           `json:"auth"`
+	InsecureNoAuth        *bool             `json:"insecure_no_auth"`
+	NDXBrokerSocket       *string           `json:"ndx_broker_socket"`
+	NDXReadService        *string           `json:"ndx_read_service"`
+	NDXC1Service          *string           `json:"ndx_c1_service"`
+	NDXWriteService       *string           `json:"ndx_write_service"`
+	NDXC2Service          *string           `json:"ndx_c2_service"`
+	Peers                 map[string]string `json:"peers"`
+	WorkstationUnlockFile *json.RawMessage  `json:"workstation_unlock_file"`
 }
 
 func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO) (resolvedClientConfig, error) {
@@ -181,6 +184,7 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	}
 	res := resolvedClientConfig{
 		configDir:       cfgDir,
+		unlockConfigDir: cfgDir,
 		socketPath:      sockPath,
 		keySource:       KeySourceNone,
 		insecureNoAuth:  false,
@@ -435,6 +439,9 @@ func loadClientJSONConfig(path string) (*jsonClientConfig, error) {
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse config file %q: unexpected trailing content", path)
 	}
+	if jc.WorkstationUnlockFile != nil {
+		return nil, fmt.Errorf("config file %q: workstation_unlock_file is not permitted in config.json (workstation unlock enrollment is isolated to managed %s)", path, auth.ClientConfigFile)
+	}
 	return &jc, nil
 }
 
@@ -509,7 +516,11 @@ func buildStatusClientDiagnostics(cfg resolvedClientConfig, conn *chatConn, ioCf
 	if conn != nil && conn.unlockSource != "" {
 		unlockSource = conn.unlockSource
 	} else if !cfg.insecureNoAuth && cfg.directBroker == "" {
-		unlockSource = ClassifyUnlockSource(cfg.configDir, false, ioCfg)
+		unlockDir := cfg.unlockConfigDir
+		if unlockDir == "" {
+			unlockDir = cfg.configDir
+		}
+		unlockSource = ClassifyUnlockSource(unlockDir, false, ioCfg)
 	}
 
 	return &ClientStatusJSON{
@@ -587,12 +598,16 @@ func dialChat(cfg resolvedClientConfig, ioCfg IO) (*chatConn, error) {
 		if cfg.keyID == "" {
 			return nil, errors.New("authentication required: no --key, ALCHAT_KEY, or qualified runtime harness identity found; specify --key <key_id> or ALCHAT_KEY (or pass --insecure-no-auth for an unauthenticated local daemon)")
 		}
-		unlockSource = ClassifyUnlockSource(cfg.configDir, false, ioCfg)
-		unlocked, err := UnlockKey(cfg.configDir, cfg.keyID, ioCfg)
+		unlockDir := cfg.unlockConfigDir
+		if unlockDir == "" {
+			unlockDir = cfg.configDir
+		}
+		unlocked, resolvedSrc, err := UnlockKeyWithConfigDirs(cfg.configDir, unlockDir, cfg.keyID, ioCfg)
 		if err != nil {
 			return nil, fmt.Errorf("unlock key %q: %w", cfg.keyID, err)
 		}
 		kp = unlocked
+		unlockSource = resolvedSrc
 	}
 
 	cc, err := grpcserver.DialUnix(cfg.socketPath, kp)

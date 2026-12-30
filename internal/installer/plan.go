@@ -135,22 +135,23 @@ type IdentityRecord struct {
 // InspectHost. InspectHost performs zero filesystem mutations and zero
 // passphrase prompts or reads.
 type HostInventory struct {
-	Platform           PlatformInventory `json:"platform"`
-	ConfigDir          string            `json:"config_dir"`
-	ConfigDirStatus    ConfigDirStatus   `json:"config_dir_status"`
-	ConfigDirReason    string            `json:"config_dir_reason,omitempty"`
-	AuthorizedKeysFile string            `json:"authorized_keys_file"`
-	RegistryExists     bool              `json:"registry_exists"`
-	RegistryValid      bool              `json:"registry_valid"`
-	RegistryReason     string            `json:"registry_reason,omitempty"`
-	KeysDirExists      bool              `json:"keys_dir_exists"`
-	KeysDirValid       bool              `json:"keys_dir_valid"`
-	KeysDirReason      string            `json:"keys_dir_reason,omitempty"`
-	ActiveKeyCount     int               `json:"active_key_count"`
-	RevokedKeyCount    int               `json:"revoked_key_count"`
-	DetectedHarnesses  []DetectedHarness `json:"detected_harnesses"`
-	Identities         []IdentityRecord  `json:"identities"`
-	Extensions         map[string]any    `json:"extensions,omitempty"`
+	Platform           PlatformInventory           `json:"platform"`
+	ConfigDir          string                      `json:"config_dir"`
+	ConfigDirStatus    ConfigDirStatus             `json:"config_dir_status"`
+	ConfigDirReason    string                      `json:"config_dir_reason,omitempty"`
+	AuthorizedKeysFile string                      `json:"authorized_keys_file"`
+	RegistryExists     bool                        `json:"registry_exists"`
+	RegistryValid      bool                        `json:"registry_valid"`
+	RegistryReason     string                      `json:"registry_reason,omitempty"`
+	KeysDirExists      bool                        `json:"keys_dir_exists"`
+	KeysDirValid       bool                        `json:"keys_dir_valid"`
+	KeysDirReason      string                      `json:"keys_dir_reason,omitempty"`
+	ActiveKeyCount     int                         `json:"active_key_count"`
+	RevokedKeyCount    int                         `json:"revoked_key_count"`
+	DetectedHarnesses  []DetectedHarness           `json:"detected_harnesses"`
+	Identities         []IdentityRecord            `json:"identities"`
+	WorkstationUnlock  *WorkstationUnlockInventory `json:"workstation_unlock,omitempty"`
+	Extensions         map[string]any              `json:"extensions,omitempty"`
 
 	configDirErr error
 	registryErr  error
@@ -179,19 +180,21 @@ func (inv *HostInventory) Classify(keyID string) IdentityRecord {
 // reconciliation against HostInventory. Both scripted flags and interactive
 // prompts/wizards converge onto this struct (FR-45).
 type InstallIntent struct {
-	ConfigDir       string            `json:"config_dir"`
-	Topology        TopologyMode      `json:"topology,omitempty"`
-	Targets         []SelectionTarget `json:"targets"`
-	AllowedRooms    []string          `json:"allowed_rooms"`
-	ConflictPolicy  ConflictPolicy    `json:"conflict_policy"`
-	DryRun          bool              `json:"dry_run"`
-	InstallService  bool              `json:"install_service"`
-	ServiceScope    ServiceScope      `json:"service_scope,omitempty"`
-	ServiceDir      string            `json:"service_dir,omitempty"`
-	BinaryPath      string            `json:"binary_path,omitempty"`
-	SocketPath      string            `json:"socket_path,omitempty"`
-	MaintenanceOnly bool              `json:"maintenance_only,omitempty"`
-	Extensions      map[string]any    `json:"extensions,omitempty"`
+	ConfigDir                string            `json:"config_dir"`
+	Topology                 TopologyMode      `json:"topology,omitempty"`
+	Targets                  []SelectionTarget `json:"targets"`
+	AllowedRooms             []string          `json:"allowed_rooms"`
+	ConflictPolicy           ConflictPolicy    `json:"conflict_policy"`
+	DryRun                   bool              `json:"dry_run"`
+	InstallService           bool              `json:"install_service"`
+	ServiceScope             ServiceScope      `json:"service_scope,omitempty"`
+	ServiceDir               string            `json:"service_dir,omitempty"`
+	BinaryPath               string            `json:"binary_path,omitempty"`
+	SocketPath               string            `json:"socket_path,omitempty"`
+	WorkstationUnlockFile    string            `json:"workstation_unlock_file,omitempty"`
+	DisableWorkstationUnlock bool              `json:"disable_workstation_unlock,omitempty"`
+	MaintenanceOnly          bool              `json:"maintenance_only,omitempty"`
+	Extensions               map[string]any    `json:"extensions,omitempty"`
 
 	allowPrompt            bool
 	planExtensions         []PlanExtension
@@ -228,20 +231,21 @@ type PlannedService struct {
 // InstallPlan is the complete, validated, mutation-free execution plan produced
 // by BuildPlan and consumed by ApplyPlan (or returned directly under --dry-run).
 type InstallPlan struct {
-	ConfigDir          string            `json:"config_dir"`
-	AuthorizedKeysFile string            `json:"authorized_keys_file"`
-	Topology           TopologyMode      `json:"topology,omitempty"`
-	ConflictPolicy     ConflictPolicy    `json:"conflict_policy"`
-	DryRun             bool              `json:"dry_run"`
-	MaintenanceOnly    bool              `json:"maintenance_only,omitempty"`
-	NeedsPassphrase    bool              `json:"needs_passphrase"`
-	WillMutate         bool              `json:"will_mutate"`
-	DetectedHarnesses  []DetectedHarness `json:"detected_harnesses"`
-	SelectedHarnesses  []string          `json:"selected_harnesses"`
-	Keys               []PlannedKey      `json:"keys"`
-	Service            *PlannedService   `json:"service,omitempty"`
-	Warnings           []string          `json:"warnings,omitempty"`
-	Extensions         map[string]any    `json:"extensions,omitempty"`
+	ConfigDir          string                    `json:"config_dir"`
+	AuthorizedKeysFile string                    `json:"authorized_keys_file"`
+	Topology           TopologyMode              `json:"topology,omitempty"`
+	ConflictPolicy     ConflictPolicy            `json:"conflict_policy"`
+	DryRun             bool                      `json:"dry_run"`
+	MaintenanceOnly    bool                      `json:"maintenance_only,omitempty"`
+	NeedsPassphrase    bool                      `json:"needs_passphrase"`
+	WillMutate         bool                      `json:"will_mutate"`
+	DetectedHarnesses  []DetectedHarness         `json:"detected_harnesses"`
+	SelectedHarnesses  []string                  `json:"selected_harnesses"`
+	Keys               []PlannedKey              `json:"keys"`
+	Service            *PlannedService           `json:"service,omitempty"`
+	WorkstationUnlock  *PlannedWorkstationUnlock `json:"workstation_unlock,omitempty"`
+	Warnings           []string                  `json:"warnings,omitempty"`
+	Extensions         map[string]any            `json:"extensions,omitempty"`
 
 	inventory      *HostInventory
 	intent         *InstallIntent
@@ -303,12 +307,15 @@ func InspectHost(opts Options) (*HostInventory, error) {
 		inv.ConfigDirStatus = ConfigDirUnsafe
 		inv.ConfigDirReason = cfgErr.Error()
 		inv.configDirErr = cfgErr
+		inv.WorkstationUnlock = inspectWorkstationUnlockReadOnly(configDir, true, cfgErr)
 		return inv, nil
 	}
 	if !cfgExists {
+		inv.WorkstationUnlock = inspectWorkstationUnlockReadOnly(configDir, false, nil)
 		return inv, nil
 	}
 	inv.ConfigDirStatus = ConfigDirValid
+	inv.WorkstationUnlock = inspectWorkstationUnlockReadOnly(configDir, true, nil)
 
 	// 2. Inspect authorized_keys.json read-only (public keys only, zero passphrase).
 	regPath := inv.AuthorizedKeysFile
@@ -401,6 +408,17 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 	// Validate explicit option conflicts and bounds BEFORE any prompting.
 	if opts.KeepExisting && opts.Force {
 		return nil, fmt.Errorf("%w: conflicting options: --keep-existing and --force cannot be combined", ErrInvalidOption)
+	}
+	if strings.TrimSpace(opts.WorkstationUnlockFile) != "" && opts.DisableWorkstationUnlock {
+		return nil, fmt.Errorf("%w: conflicting options: --workstation-unlock-file and --disable-workstation-unlock cannot be combined", ErrInvalidOption)
+	}
+	var validatedUnlockFile string
+	if opts.WorkstationUnlockFile != "" {
+		cleanUnlock, unlockErr := auth.ValidateWorkstationUnlockPath(opts.WorkstationUnlockFile)
+		if unlockErr != nil {
+			return nil, fmt.Errorf("%w: --workstation-unlock-file: %w", ErrInvalidOption, unlockErr)
+		}
+		validatedUnlockFile = cleanUnlock
 	}
 	if strings.TrimSpace(opts.ServiceDir) != "" && !opts.InstallService {
 		return nil, fmt.Errorf("%w: --service-dir requires --install-service", ErrInvalidOption)
@@ -505,7 +523,7 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 
 	allowPrompt := effectiveAllowPrompt(opts)
 	scriptedProvisioning := opts.AllDetected || len(explicitTargets) > 0
-	explicitMaintenance := opts.InstallService || opts.MaintenanceRequested
+	explicitMaintenance := opts.InstallService || opts.MaintenanceRequested || validatedUnlockFile != "" || opts.DisableWorkstationUnlock
 
 	// Fail closed on keystore permission/corruption errors before launching
 	// interactive prompts so operators aren't prompted against a broken keystore.
@@ -522,20 +540,22 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 	}
 
 	intent := &InstallIntent{
-		ConfigDir:              inv.ConfigDir,
-		Topology:               topology,
-		Targets:                []SelectionTarget{},
-		AllowedRooms:           allowedRooms,
-		ConflictPolicy:         policy,
-		DryRun:                 opts.DryRun,
-		InstallService:         opts.InstallService,
-		ServiceScope:           resolvedScope,
-		ServiceDir:             resolvedServiceDir,
-		BinaryPath:             resolvedBinPath,
-		SocketPath:             resolvedSockPath,
-		allowPrompt:            allowPrompt,
-		planExtensions:         append([]PlanExtension(nil), opts.Extensions...),
-		customServiceInstaller: opts.ServiceInstaller != nil,
+		ConfigDir:                inv.ConfigDir,
+		Topology:                 topology,
+		Targets:                  []SelectionTarget{},
+		AllowedRooms:             allowedRooms,
+		ConflictPolicy:           policy,
+		DryRun:                   opts.DryRun,
+		InstallService:           opts.InstallService,
+		ServiceScope:             resolvedScope,
+		ServiceDir:               resolvedServiceDir,
+		BinaryPath:               resolvedBinPath,
+		SocketPath:               resolvedSockPath,
+		WorkstationUnlockFile:    validatedUnlockFile,
+		DisableWorkstationUnlock: opts.DisableWorkstationUnlock,
+		allowPrompt:              allowPrompt,
+		planExtensions:           append([]PlanExtension(nil), opts.Extensions...),
+		customServiceInstaller:   opts.ServiceInstaller != nil,
 	}
 
 	switch {
@@ -581,6 +601,10 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		}
 		if len(collected.planExtensions) == 0 && len(opts.Extensions) > 0 {
 			collected.planExtensions = append([]PlanExtension(nil), opts.Extensions...)
+		}
+		if collected.WorkstationUnlockFile == "" && !collected.DisableWorkstationUnlock {
+			collected.WorkstationUnlockFile = validatedUnlockFile
+			collected.DisableWorkstationUnlock = opts.DisableWorkstationUnlock
 		}
 		collected.customServiceInstaller = opts.ServiceInstaller != nil
 		return collected, nil
@@ -816,6 +840,10 @@ func BuildPlan(inv *HostInventory, intent *InstallIntent) (*InstallPlan, error) 
 		plan.WillMutate = true
 	}
 
+	if err := planWorkstationUnlock(inv, intent, plan); err != nil {
+		return nil, err
+	}
+
 	for _, ext := range intent.planExtensions {
 		if ext == nil {
 			continue
@@ -847,11 +875,11 @@ func effectiveAllowPrompt(opts Options) bool {
 func nonInteractiveSelectionGuidance(opts Options) string {
 	switch {
 	case opts.NonInteractive:
-		return "--non-interactive requires --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --install-service"
+		return "--non-interactive requires --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
 	case opts.JSONOutput:
-		return "--json disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --install-service"
+		return "--json disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
 	case opts.DryRun:
-		return "--dry-run disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --install-service"
+		return "--dry-run disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --install-service, --workstation-unlock-file, or --disable-workstation-unlock"
 	default:
 		return "interactive prompting requires a TTY on both stdin and stdout; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag with --non-interactive"
 	}

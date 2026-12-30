@@ -27,23 +27,25 @@ var (
 
 // Options configures one invocation of the harness-scanning installer.
 type Options struct {
-	Scanner          Scanner
-	ConfigDir        string
-	Topology         TopologyMode
-	Harnesses        []string
-	AllDetected      bool
-	NonInteractive   bool
-	JSONOutput       bool
-	DryRun           bool
-	KeepExisting     bool
-	AllowedRooms     []string
-	Force            bool
-	InstallService   bool
-	ServiceScope     ServiceScope
-	ServiceDir       string
-	ServiceInstaller ServiceInstaller
-	BinaryPath       string
-	SocketPath       string
+	Scanner                  Scanner
+	ConfigDir                string
+	Topology                 TopologyMode
+	Harnesses                []string
+	AllDetected              bool
+	NonInteractive           bool
+	JSONOutput               bool
+	DryRun                   bool
+	KeepExisting             bool
+	AllowedRooms             []string
+	Force                    bool
+	InstallService           bool
+	ServiceScope             ServiceScope
+	ServiceDir               string
+	ServiceInstaller         ServiceInstaller
+	BinaryPath               string
+	SocketPath               string
+	WorkstationUnlockFile    string
+	DisableWorkstationUnlock bool
 
 	// MaintenanceRequested may be set by downstream extension slices (e.g.
 	// --skills-only, --workstation-unlock-file, --disable-workstation-unlock)
@@ -112,18 +114,19 @@ type PreservedKey struct {
 // InstallResult is the structured summary returned by ApplyPlan and Run (safe
 // for JSON serialization; zero passphrases or private key bytes).
 type InstallResult struct {
-	Status             string                `json:"status"`
-	DryRun             bool                  `json:"dry_run,omitempty"`
-	ConfigDir          string                `json:"config_dir"`
-	AuthorizedKeysFile string                `json:"authorized_keys_file,omitempty"`
-	DetectedHarnesses  []DetectedHarness     `json:"detected_harnesses"`
-	SelectedHarnesses  []string              `json:"selected_harnesses"`
-	Provisioned        []ProvisionedKey      `json:"provisioned"`
-	Preserved          []PreservedKey        `json:"preserved,omitempty"`
-	Service            *ServiceInstallResult `json:"service,omitempty"`
-	Plan               *InstallPlan          `json:"plan,omitempty"`
-	Warnings           []string              `json:"warnings,omitempty"`
-	Extensions         map[string]any        `json:"extensions,omitempty"`
+	Status             string                   `json:"status"`
+	DryRun             bool                     `json:"dry_run,omitempty"`
+	ConfigDir          string                   `json:"config_dir"`
+	AuthorizedKeysFile string                   `json:"authorized_keys_file,omitempty"`
+	DetectedHarnesses  []DetectedHarness        `json:"detected_harnesses"`
+	SelectedHarnesses  []string                 `json:"selected_harnesses"`
+	Provisioned        []ProvisionedKey         `json:"provisioned"`
+	Preserved          []PreservedKey           `json:"preserved,omitempty"`
+	Service            *ServiceInstallResult    `json:"service,omitempty"`
+	WorkstationUnlock  *WorkstationUnlockResult `json:"workstation_unlock,omitempty"`
+	Plan               *InstallPlan             `json:"plan,omitempty"`
+	Warnings           []string                 `json:"warnings,omitempty"`
+	Extensions         map[string]any           `json:"extensions,omitempty"`
 }
 
 // Result is a backward-compatible alias for InstallResult.
@@ -198,6 +201,10 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 		Warnings:          warnings,
 	}
 
+	willHaveWorkstationUnlock := plan.WorkstationUnlock != nil && (plan.WorkstationUnlock.Action == WorkstationUnlockActionCreateAndEnroll ||
+		plan.WorkstationUnlock.Action == WorkstationUnlockActionEnrollExisting ||
+		plan.WorkstationUnlock.Action == WorkstationUnlockActionPreserve)
+
 	toWrite := make([]PlannedKey, 0, len(plan.Keys))
 	preserved := make([]PreservedKey, 0, len(plan.Keys))
 	for _, pk := range plan.Keys {
@@ -221,7 +228,7 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 				KeyFile:      pk.KeyFile,
 			}
 			if pk.Action == KeyActionPreserve {
-				snippet := buildUsageSnippet(pk.KeyID, plan.ConfigDir)
+				snippet := buildUsageSnippet(pk.KeyID, plan.ConfigDir, willHaveWorkstationUnlock)
 				item.Usage = &snippet
 			}
 			preserved = append(preserved, item)
@@ -229,6 +236,48 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 	}
 	if len(preserved) > 0 {
 		res.Preserved = preserved
+	}
+
+	var (
+		unlockPass              []byte
+		createdUnlockCredPath   string
+		rollbackCreatedCredFile = func() {
+			if createdUnlockCredPath != "" {
+				_ = os.Remove(createdUnlockCredPath)
+			}
+		}
+	)
+	defer func() {
+		if unlockPass != nil {
+			zeroBytes(unlockPass)
+		}
+	}()
+
+	// Pre-acquire/validate explicit workstation unlock credential BEFORE mutating
+	// keys or authorized_keys.json so incompatible existing credentials or
+	// permission violations fail closed with zero partial writes (FR-44).
+	if plan.WorkstationUnlock != nil {
+		switch plan.WorkstationUnlock.Action {
+		case WorkstationUnlockActionEnrollExisting:
+			p, err := auth.ReadWorkstationUnlockFile(plan.WorkstationUnlock.WorkstationUnlockFile)
+			if err != nil {
+				return nil, err
+			}
+			unlockPass = p
+			if len(plan.WorkstationUnlock.VerifiedKeyIDs) > 0 {
+				if err := auth.VerifyPassphraseForKeys(plan.ConfigDir, plan.WorkstationUnlock.VerifiedKeyIDs, unlockPass); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	createdKeyPaths := make([]string, 0, len(toWrite))
+	rollbackAll := func() {
+		for _, p := range createdKeyPaths {
+			_ = os.Remove(p)
+		}
+		rollbackCreatedCredFile()
 	}
 
 	if len(toWrite) > 0 {
@@ -281,29 +330,45 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 			writeIDs = append(writeIDs, pk.KeyID)
 		}
 
-		// Acquire passphrase strictly via FR-33 precedence (never argv;
-		// ALCHAT_PASSPHRASE_FD=0 rejected in unattended init/install) BEFORE
-		// touching configDir, keys/, or authorized_keys.json.
-		pass, err := resolveBatchPassphrase(opts, getenv, writeIDs, allowPrompt)
-		if err != nil {
-			return nil, err
+		// Acquire passphrase:
+		//  - When explicitly enrolling a new workstation unlock credential file
+		//    on a fresh install, create it exclusively (O_CREAT|O_EXCL|O_NOFOLLOW,
+		//    0600, crypto/rand) and encrypt provisioned keys with it.
+		//  - When explicitly enrolling an existing validated workstation unlock
+		//    credential file, encrypt provisioned keys with that validated secret.
+		//  - Otherwise follow strict FR-33 precedence (allowing step 4 client.json
+		//    ONLY when --keep-existing preserves an already-enrolled client.json).
+		var pass []byte
+		switch {
+		case plan.WorkstationUnlock != nil && plan.WorkstationUnlock.Action == WorkstationUnlockActionCreateAndEnroll:
+			createdPass, createErr := auth.CreateWorkstationUnlockFile(plan.WorkstationUnlock.WorkstationUnlockFile)
+			if createErr != nil {
+				return nil, createErr
+			}
+			createdUnlockCredPath = plan.WorkstationUnlock.WorkstationUnlockFile
+			unlockPass = createdPass
+			pass = createdPass
+		case plan.WorkstationUnlock != nil && plan.WorkstationUnlock.Action == WorkstationUnlockActionEnrollExisting:
+			pass = unlockPass
+		default:
+			allowExistingEnrollment := plan.ConflictPolicy == ConflictKeepExisting &&
+				plan.WorkstationUnlock != nil &&
+				plan.WorkstationUnlock.Action == WorkstationUnlockActionPreserve
+			resolvedPass, passErr := resolveBatchPassphrase(opts, getenv, writeIDs, allowPrompt, plan.ConfigDir, allowExistingEnrollment)
+			if passErr != nil {
+				return nil, passErr
+			}
+			defer zeroBytes(resolvedPass)
+			pass = resolvedPass
 		}
-		defer zeroBytes(pass)
 
 		// Persist encrypted keyfiles (0600 inside 0700 dirs) and public-only
-		// authorized_keys.json (0600). Roll back newly created keyfiles on error.
-		createdKeyPaths := make([]string, 0, len(staged))
-		rollbackNewKeys := func() {
-			for _, p := range createdKeyPaths {
-				_ = os.Remove(p)
-			}
-		}
-
+		// authorized_keys.json (0600). Roll back newly created files on error.
 		provisioned := make([]ProvisionedKey, 0, len(staged))
 		for _, sk := range staged {
 			savedKeyPath, err := auth.SaveEncryptedKey(plan.ConfigDir, sk.kp, pass)
 			if err != nil {
-				rollbackNewKeys()
+				rollbackAll()
 				return nil, fmt.Errorf("save encrypted key %q: %w", sk.planned.KeyID, err)
 			}
 			if !sk.existedPrior {
@@ -317,13 +382,13 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 				CreatedAt:    sk.entry.CreatedAt,
 				AllowedRooms: append([]string(nil), sk.entry.AllowedRooms...),
 				KeyFile:      savedKeyPath,
-				Usage:        buildUsageSnippet(sk.entry.KeyID, plan.ConfigDir),
+				Usage:        buildUsageSnippet(sk.entry.KeyID, plan.ConfigDir, willHaveWorkstationUnlock),
 			})
 		}
 
 		regPath, err := auth.SaveRegistry(plan.ConfigDir, baseReg)
 		if err != nil {
-			rollbackNewKeys()
+			rollbackAll()
 			return nil, fmt.Errorf("save authorized_keys.json: %w", err)
 		}
 
@@ -331,6 +396,56 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 		res.Provisioned = provisioned
 	} else if plan.inventory != nil && plan.inventory.RegistryExists {
 		res.AuthorizedKeysFile = plan.AuthorizedKeysFile
+	}
+
+	// Apply planned workstation unlock enrollment or disablement atomically.
+	if plan.WorkstationUnlock != nil {
+		switch plan.WorkstationUnlock.Action {
+		case WorkstationUnlockActionCreateAndEnroll, WorkstationUnlockActionEnrollExisting:
+			savedClientPath, err := auth.SaveClientConfig(plan.ConfigDir, &auth.ClientConfig{
+				WorkstationUnlockFile: plan.WorkstationUnlock.WorkstationUnlockFile,
+			})
+			if err != nil {
+				rollbackAll()
+				if plan.inventory != nil && !plan.inventory.RegistryExists && res.AuthorizedKeysFile != "" {
+					_ = os.Remove(res.AuthorizedKeysFile)
+				}
+				return nil, fmt.Errorf("save %s: %w", auth.ClientConfigFile, err)
+			}
+			res.WorkstationUnlock = &WorkstationUnlockResult{
+				Action:                plan.WorkstationUnlock.Action,
+				Enabled:               true,
+				ClientConfigFile:      savedClientPath,
+				WorkstationUnlockFile: plan.WorkstationUnlock.WorkstationUnlockFile,
+				CredentialCreated:     createdUnlockCredPath != "",
+				VerifiedKeyIDs:        append([]string(nil), plan.WorkstationUnlock.VerifiedKeyIDs...),
+			}
+		case WorkstationUnlockActionDisable:
+			removed, err := auth.DisableWorkstationUnlock(plan.ConfigDir)
+			if err != nil {
+				return nil, fmt.Errorf("disable workstation unlock: %w", err)
+			}
+			res.WorkstationUnlock = &WorkstationUnlockResult{
+				Action:           WorkstationUnlockActionDisable,
+				Enabled:          false,
+				ClientConfigFile: plan.WorkstationUnlock.ClientConfigFile,
+				Removed:          removed,
+			}
+		case WorkstationUnlockActionNone:
+			res.WorkstationUnlock = &WorkstationUnlockResult{
+				Action:           WorkstationUnlockActionNone,
+				Enabled:          false,
+				ClientConfigFile: plan.WorkstationUnlock.ClientConfigFile,
+				Removed:          false,
+			}
+		case WorkstationUnlockActionPreserve:
+			res.WorkstationUnlock = &WorkstationUnlockResult{
+				Action:                WorkstationUnlockActionPreserve,
+				Enabled:               true,
+				ClientConfigFile:      plan.WorkstationUnlock.ClientConfigFile,
+				WorkstationUnlockFile: plan.WorkstationUnlock.WorkstationUnlockFile,
+			}
+		}
 	}
 
 	if plan.Service != nil && plan.Service.Action == ServiceActionWrite {
@@ -452,6 +567,36 @@ func FormatHuman(w io.Writer, res *InstallResult) error {
 		}
 	}
 
+	if res.WorkstationUnlock != nil {
+		switch res.WorkstationUnlock.Action {
+		case WorkstationUnlockActionCreateAndEnroll, WorkstationUnlockActionEnrollExisting:
+			if _, err := fmt.Fprintf(w, "\nWorkstation unlock enrolled (%s):\n", res.WorkstationUnlock.Action); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(w, "  client_config: %s (mode 0600, client-only)\n", res.WorkstationUnlock.ClientConfigFile); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(w, "  unlock_file:   %s (mode 0600)\n", res.WorkstationUnlock.WorkstationUnlockFile); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintln(w, "  custody note:  same-OS-user opt-in; other processes running as your UID with filesystem access can read this 0600 credential file. Daemon authentication (--auth=required) remains mandatory."); err != nil {
+				return err
+			}
+		case WorkstationUnlockActionDisable:
+			if _, err := fmt.Fprintf(w, "\nWorkstation unlock disabled (removed %s; existing keys and credential file preserved).\n", res.WorkstationUnlock.ClientConfigFile); err != nil {
+				return err
+			}
+		case WorkstationUnlockActionNone:
+			if _, err := fmt.Fprintln(w, "\nWorkstation unlock was already disabled (strict unlock mode active)."); err != nil {
+				return err
+			}
+		case WorkstationUnlockActionPreserve:
+			if _, err := fmt.Fprintf(w, "\nWorkstation unlock enrollment preserved (%s).\n", res.WorkstationUnlock.ClientConfigFile); err != nil {
+				return err
+			}
+		}
+	}
+
 	if res.Service != nil {
 		if _, err := fmt.Fprintf(w, "\nInstalled %s service unit (%s):\n", res.Service.Manager, res.Service.Scope); err != nil {
 			return err
@@ -525,6 +670,25 @@ func formatHumanDryRun(w io.Writer, res *InstallResult) error {
 		}
 	}
 
+	if plan.WorkstationUnlock != nil {
+		if _, err := fmt.Fprintf(w, "\nPlanned workstation unlock: %s\n", plan.WorkstationUnlock.Action); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "  client_config: %s\n", plan.WorkstationUnlock.ClientConfigFile); err != nil {
+			return err
+		}
+		if plan.WorkstationUnlock.WorkstationUnlockFile != "" {
+			if _, err := fmt.Fprintf(w, "  unlock_file:   %s\n", plan.WorkstationUnlock.WorkstationUnlockFile); err != nil {
+				return err
+			}
+		}
+		if plan.WorkstationUnlock.CreateCredentialFile {
+			if _, err := fmt.Fprintln(w, "  credential:    new exclusive 0600 high-entropy file will be created"); err != nil {
+				return err
+			}
+		}
+	}
+
 	if plan.Service != nil && plan.Service.Action == ServiceActionWrite {
 		if _, err := fmt.Fprintf(w, "\nPlanned %s service unit (%s):\n", plan.Service.Manager, plan.Service.Scope); err != nil {
 			return err
@@ -547,12 +711,16 @@ func formatHumanDryRun(w io.Writer, res *InstallResult) error {
 	return nil
 }
 
-func buildUsageSnippet(keyID, configDir string) UsageSnippet {
+func buildUsageSnippet(keyID, configDir string, workstationUnlockEnabled bool) UsageSnippet {
 	quotedDir := shellQuote(configDir)
+	envExample := fmt.Sprintf("export ALCHAT_KEY=%s ALCHAT_CONFIG_DIR=%s ALCHAT_PASSPHRASE_FILE=/path/to/passphrase", keyID, quotedDir)
+	if workstationUnlockEnabled {
+		envExample = fmt.Sprintf("export ALCHAT_KEY=%s ALCHAT_CONFIG_DIR=%s", keyID, quotedDir)
+	}
 	return UsageSnippet{
 		KeyID:         keyID,
 		ConfigDir:     configDir,
-		EnvExample:    fmt.Sprintf("export ALCHAT_KEY=%s ALCHAT_CONFIG_DIR=%s ALCHAT_PASSPHRASE_FILE=/path/to/passphrase", keyID, quotedDir),
+		EnvExample:    envExample,
 		StatusCommand: fmt.Sprintf("ALCHAT_KEY=%s ALCHAT_CONFIG_DIR=%s alchat status", keyID, quotedDir),
 		SayCommand:    fmt.Sprintf("ALCHAT_KEY=%s ALCHAT_CONFIG_DIR=%s alchat say --room general --from %s \"hello\"", keyID, quotedDir, keyID),
 	}
@@ -595,7 +763,7 @@ func validateRoomGlobs(rooms []string) ([]string, error) {
 	return out, nil
 }
 
-func resolveBatchPassphrase(opts Options, getenv func(string) string, selectedIDs []string, allowPrompt bool) ([]byte, error) {
+func resolveBatchPassphrase(opts Options, getenv func(string) string, selectedIDs []string, allowPrompt bool, configDir string, allowWorkstationUnlock bool) ([]byte, error) {
 	// FR-33 / FR-45 / Control 6e: reject ALCHAT_PASSPHRASE_FD=0 fail-closed in
 	// unattended init/install before opening any FD so ordinary stdin can never
 	// be accidentally consumed as a passphrase channel. Preserves FD >= 3 and
@@ -645,11 +813,13 @@ func resolveBatchPassphrase(opts Options, getenv func(string) string, selectedID
 	}
 
 	return auth.ResolvePassphrase(auth.PassphraseOptions{
-		Getenv:    getenv,
-		OpenFD:    opts.OpenFD,
-		IsTTY:     isTTY,
-		PromptTTY: promptTTY,
-		Prompt:    firstPrompt,
+		Getenv:                 getenv,
+		OpenFD:                 opts.OpenFD,
+		IsTTY:                  isTTY,
+		PromptTTY:              promptTTY,
+		Prompt:                 firstPrompt,
+		ConfigDir:              configDir,
+		AllowWorkstationUnlock: allowWorkstationUnlock,
 	})
 }
 

@@ -307,19 +307,11 @@ func ClassifyUnlockSource(configDir string, insecureNoAuth bool, ioCfg IO) Unloc
 		return UnlockSourceNone
 	}
 	ioCfg = ioCfg.normalize()
-	if strings.TrimSpace(ioCfg.getenv(auth.EnvPassphraseFD)) != "" {
-		return UnlockSourceFD
-	}
-	if strings.TrimSpace(ioCfg.getenv(auth.EnvPassphraseFile)) != "" {
-		return UnlockSourceFile
-	}
-	if ioCfg.getenv(auth.EnvPassphrase) != "" {
-		return UnlockSourceEnv
-	}
-	// FR-33 step 4 (workstation_unlock_file via <configDir>/client.json) plugs in here in P09-S04.
-	_ = configDir
-	if ioCfg.IsStdinTTY() {
-		return UnlockSourceTTY
-	}
-	return UnlockSourceNone
+	trimmedDir := strings.TrimSpace(configDir)
+	return passphraseSourceToUnlockSource(auth.ClassifyPassphraseSource(auth.PassphraseOptions{
+		Getenv:                 ioCfg.getenv,
+		IsTTY:                  ioCfg.IsStdinTTY,
+		ConfigDir:              trimmedDir,
+		AllowWorkstationUnlock: trimmedDir != "",
+	}))
 }

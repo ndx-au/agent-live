@@ -839,7 +839,7 @@ func runKeyPasswd(args []string, ioCfg IO) int {
 		return 1
 	}
 
-	oldPass, err := ResolveUnlockPassphrase(ioCfg, fmt.Sprintf("Enter current passphrase for key %q: ", name))
+	oldPass, _, err := ResolveUnlockPassphraseWithSource(resolvedDir, ioCfg, fmt.Sprintf("Enter current passphrase for key %q: ", name))
 	if err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat key passwd: %v\n", err)
 		return 1

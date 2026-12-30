@@ -543,6 +543,8 @@ func TestInitRealBinaryKnownBadControls(t *testing.T) {
 				"--install-service",
 				"--service-scope",
 				"--service-dir",
+				"--workstation-unlock-file",
+				"--disable-workstation-unlock",
 				"--json",
 				"--human",
 			} {

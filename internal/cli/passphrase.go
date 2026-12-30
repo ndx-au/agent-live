@@ -27,17 +27,17 @@ const (
 
 // IO holds injectable streams and environment accessors for CLI execution and testing.
 type IO struct {
-	Stdin     io.Reader
-	Stdout    io.Writer
-	Stderr    io.Writer
-	LookupEnv func(string) (string, bool)
-	HomeDir   func() (string, error)
-	Geteuid   func() int
-	IsWSL2    func() bool
-	OpenFD    func(int) (io.ReadCloser, error)
+	Stdin      io.Reader
+	Stdout     io.Writer
+	Stderr     io.Writer
+	LookupEnv  func(string) (string, bool)
+	HomeDir    func() (string, error)
+	Geteuid    func() int
+	IsWSL2     func() bool
+	OpenFD     func(int) (io.ReadCloser, error)
 	IsStdinTTY func() bool
-	PromptTTY func(prompt string) ([]byte, error)
-	StdoutTTY *bool // optional override for tests
+	PromptTTY  func(prompt string) ([]byte, error)
+	StdoutTTY  *bool // optional override for tests
 }
 
 func (ioCfg IO) normalize() IO {
@@ -98,25 +98,59 @@ func ZeroBytes(b []byte) {
 	}
 }
 
+func passphraseSourceToUnlockSource(src auth.PassphraseSource) UnlockSource {
+	switch src {
+	case auth.PassphraseSourceFD:
+		return UnlockSourceFD
+	case auth.PassphraseSourceFile:
+		return UnlockSourceFile
+	case auth.PassphraseSourceEnv:
+		return UnlockSourceEnv
+	case auth.PassphraseSourceWorkstationUnlockFile:
+		return UnlockSourceWorkstationUnlockFile
+	case auth.PassphraseSourceTTY:
+		return UnlockSourceTTY
+	default:
+		return UnlockSourceNone
+	}
+}
+
 // ResolveUnlockPassphrase acquires an existing key passphrase strictly following
-// FR-33 precedence:
+// FR-33 steps 1-3 and TTY prompt when no managed configDir is supplied.
+func ResolveUnlockPassphrase(ioCfg IO, prompt string) ([]byte, error) {
+	pass, _, err := ResolveUnlockPassphraseWithSource("", ioCfg, prompt)
+	return pass, err
+}
+
+// ResolveUnlockPassphraseWithSource acquires an existing key passphrase
+// strictly following exact FR-33 5-step precedence:
 //  1. ALCHAT_PASSPHRASE_FD
 //  2. ALCHAT_PASSPHRASE_FILE (0600 owner-only regular non-symlink file)
 //  3. ALCHAT_PASSPHRASE
-//  4. Interactive no-echo TTY prompt (fails closed when stdin is non-TTY).
-func ResolveUnlockPassphrase(ioCfg IO, prompt string) ([]byte, error) {
+//  4. Explicitly enrolled <configDir>/client.json workstation_unlock_file
+//     (only when configDir is non-empty; resolved strictly from managed configDir)
+//  5. Interactive no-echo TTY prompt (fails closed when stdin is non-TTY).
+//
+// Invalid or unavailable higher-priority sources fail closed without falling
+// through to client.json or TTY (FR-33, FR-44, SEC-07).
+func ResolveUnlockPassphraseWithSource(configDir string, ioCfg IO, prompt string) ([]byte, UnlockSource, error) {
 	ioCfg = ioCfg.normalize()
-	return auth.ResolvePassphrase(auth.PassphraseOptions{
-		Getenv:    ioCfg.getenv,
-		OpenFD:    ioCfg.OpenFD,
-		IsTTY:     ioCfg.IsStdinTTY,
-		PromptTTY: ioCfg.PromptTTY,
-		Prompt:    prompt,
+	trimmedDir := strings.TrimSpace(configDir)
+	pass, src, err := auth.ResolvePassphraseWithSource(auth.PassphraseOptions{
+		Getenv:                 ioCfg.getenv,
+		OpenFD:                 ioCfg.OpenFD,
+		IsTTY:                  ioCfg.IsStdinTTY,
+		PromptTTY:              ioCfg.PromptTTY,
+		Prompt:                 prompt,
+		ConfigDir:              trimmedDir,
+		AllowWorkstationUnlock: trimmedDir != "",
 	})
+	return pass, passphraseSourceToUnlockSource(src), err
 }
 
 // ResolveCreatePassphrase acquires a passphrase for newly generated keys using
-// FR-33 precedence, adding double-entry confirmation when prompting on a TTY.
+// strict FR-33 steps 1-3 + double-entry TTY confirmation. Strict non-enrolled
+// key generation NEVER silently consumes client.json (FR-33, FR-44).
 func ResolveCreatePassphrase(ioCfg IO, keyID string) ([]byte, error) {
 	ioCfg = ioCfg.normalize()
 	prompt := fmt.Sprintf("Enter passphrase for new key %q: ", keyID)
@@ -128,7 +162,8 @@ func ResolveCreatePassphrase(ioCfg IO, keyID string) ([]byte, error) {
 		PromptTTY: func(p string) ([]byte, error) {
 			return promptDoubleEntry(ioCfg.PromptTTY, p, confirmPrompt)
 		},
-		Prompt: prompt,
+		Prompt:                 prompt,
+		AllowWorkstationUnlock: false,
 	})
 }
 
@@ -136,6 +171,7 @@ func ResolveCreatePassphrase(ioCfg IO, keyID string) ([]byte, error) {
 // using the exact same secure precedence on ALCHAT_NEW_PASSPHRASE_FD >
 // ALCHAT_NEW_PASSPHRASE_FILE (0600 owner-only non-symlink) >
 // ALCHAT_NEW_PASSPHRASE > interactive double-entry no-echo TTY prompt.
+// Replacement passphrases NEVER silently consume client.json (FR-33, FR-44).
 func ResolveNewPassphrase(ioCfg IO, keyID string) ([]byte, error) {
 	ioCfg = ioCfg.normalize()
 
@@ -167,7 +203,8 @@ func ResolveNewPassphrase(ioCfg IO, keyID string) ([]byte, error) {
 		PromptTTY: func(p string) ([]byte, error) {
 			return promptDoubleEntry(ioCfg.PromptTTY, p, confirmPrompt)
 		},
-		Prompt: prompt,
+		Prompt:                 prompt,
+		AllowWorkstationUnlock: false,
 	})
 	if err != nil {
 		// Rewrite env var names in error messages so diagnostics point accurately
@@ -201,19 +238,34 @@ func promptDoubleEntry(promptFn func(string) ([]byte, error), firstPrompt, secon
 	return first, nil
 }
 
-// UnlockKey acquires the passphrase via FR-33 precedence, decrypts
+// UnlockKey acquires the passphrase via FR-33 5-step precedence (including
+// managed <configDir>/client.json when explicitly enrolled), decrypts
 // <configDir>/keys/<keyID>.key.enc, and zeroes the passphrase buffer before
 // returning the unlocked KeyPair.
 func UnlockKey(configDir, keyID string, ioCfg IO) (*auth.KeyPair, error) {
+	kp, _, err := UnlockKeyWithConfigDirs(configDir, configDir, keyID, ioCfg)
+	return kp, err
+}
+
+// UnlockKeyWithConfigDirs acquires the passphrase using FR-33 5-step precedence
+// with client.json strictly scoped to unlockConfigDir (isolated from arbitrary
+// --config / ALCHAT_CONFIG overrides per FR-44/OPS-02), decrypts
+// <keyConfigDir>/keys/<keyID>.key.enc, zeroes the passphrase buffer, and
+// returns the unlocked KeyPair along with the resolved non-secret UnlockSource.
+func UnlockKeyWithConfigDirs(keyConfigDir, unlockConfigDir, keyID string, ioCfg IO) (*auth.KeyPair, UnlockSource, error) {
 	if err := auth.ValidateKeyID(keyID); err != nil {
-		return nil, err
+		return nil, UnlockSourceNone, err
 	}
 	prompt := fmt.Sprintf("Enter passphrase for key %q: ", keyID)
-	pass, err := ResolveUnlockPassphrase(ioCfg, prompt)
+	pass, src, err := ResolveUnlockPassphraseWithSource(unlockConfigDir, ioCfg, prompt)
 	if err != nil {
-		return nil, err
+		return nil, src, err
 	}
 	defer ZeroBytes(pass)
 
-	return auth.LoadEncryptedKey(configDir, keyID, pass)
+	kp, err := auth.LoadEncryptedKey(keyConfigDir, keyID, pass)
+	if err != nil {
+		return nil, src, err
+	}
+	return kp, src, nil
 }
