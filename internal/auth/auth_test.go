@@ -1,0 +1,718 @@
+package auth_test
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ndx-au/agent-live/internal/auth"
+)
+
+func makeSecureConfigDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "alchat")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatalf("mkdir %q: %v", dir, err)
+	}
+	return dir
+}
+
+func TestConfigDirAndKeyIDValidation(t *testing.T) {
+	fakeEnv := map[string]string{
+		auth.EnvConfigDir:     "/custom/env/alchat",
+		auth.EnvXDGConfigHome: "/custom/xdg",
+	}
+	getenv := func(k string) string { return fakeEnv[k] }
+	home := func() (string, error) { return "/home/tester", nil }
+
+	// 1. Explicit override wins.
+	if got, err := auth.ResolveConfigDir("/explicit/dir", getenv, home); err != nil || got != "/explicit/dir" {
+		t.Fatalf("override got (%q, %v)", got, err)
+	}
+	// 2. ALCHAT_CONFIG_DIR next.
+	if got, err := auth.ResolveConfigDir("", getenv, home); err != nil || got != "/custom/env/alchat" {
+		t.Fatalf("ALCHAT_CONFIG_DIR got (%q, %v)", got, err)
+	}
+	// 3. $XDG_CONFIG_HOME/alchat next.
+	delete(fakeEnv, auth.EnvConfigDir)
+	if got, err := auth.ResolveConfigDir("", getenv, home); err != nil || got != "/custom/xdg/alchat" {
+		t.Fatalf("XDG_CONFIG_HOME got (%q, %v)", got, err)
+	}
+	// 4. ~/.config/alchat fallback.
+	delete(fakeEnv, auth.EnvXDGConfigHome)
+	if got, err := auth.ResolveConfigDir("", getenv, home); err != nil || got != "/home/tester/.config/alchat" {
+		t.Fatalf("home fallback got (%q, %v)", got, err)
+	}
+
+	// Key ID validation.
+	for _, valid := range []string{"codex", "claude-code", "a", "agent_01.v2", strings.Repeat("k", 64)} {
+		if err := auth.ValidateKeyID(valid); err != nil {
+			t.Errorf("ValidateKeyID(%q) unexpected error: %v", valid, err)
+		}
+	}
+	for _, bad := range []string{"", "UPPER", "../escape", "a..b", "a/b", ".dot", "-dash", "has space", strings.Repeat("k", 65)} {
+		if err := auth.ValidateKeyID(bad); !errors.Is(err, auth.ErrInvalidKeyID) {
+			t.Errorf("ValidateKeyID(%q) got %v, want ErrInvalidKeyID", bad, err)
+		}
+	}
+}
+
+func TestEncryptedKeystoreRoundTripPermissionsAndReencrypt(t *testing.T) {
+	cfgDir := makeSecureConfigDir(t)
+	createdAt := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	kp, err := auth.GenerateKeyPair("codex", createdAt)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	if !strings.HasPrefix(kp.Fingerprint, "SHA256:") {
+		t.Fatalf("unexpected fingerprint format: %q", kp.Fingerprint)
+	}
+
+	pass1 := []byte("synthetic-passphrase-alpha-1")
+	keyPath, err := auth.SaveEncryptedKey(cfgDir, kp, pass1)
+	if err != nil {
+		t.Fatalf("SaveEncryptedKey: %v", err)
+	}
+
+	// Verify 0700 directories and 0600 keyfile.
+	for _, dir := range []string{cfgDir, filepath.Join(cfgDir, auth.KeysSubdir)} {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat %q: %v", dir, err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Fatalf("dir %q mode = %04o, want 0700", dir, fi.Mode().Perm())
+		}
+	}
+	kfi, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("stat %q: %v", keyPath, err)
+	}
+	if kfi.Mode().Perm() != 0o600 {
+		t.Fatalf("keyfile mode = %04o, want 0600", kfi.Mode().Perm())
+	}
+
+	// Inspect raw encrypted file: Argon2id/XChaCha20-Poly1305 params exact, zero plaintext seed/passphrase.
+	rawKeyFile, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read keyfile: %v", err)
+	}
+	if bytes.Contains(rawKeyFile, pass1) ||
+		bytes.Contains(rawKeyFile, kp.PrivateKey.Seed()) ||
+		strings.Contains(string(rawKeyFile), base64.StdEncoding.EncodeToString(kp.PrivateKey.Seed())) {
+		t.Fatalf("keyfile leaked plaintext passphrase or private seed!")
+	}
+	var env auth.EncryptedKeyEnvelope
+	if err := json.Unmarshal(rawKeyFile, &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	if env.Version != auth.KeyFormatVersion ||
+		env.KeyID != "codex" ||
+		env.Algorithm != "ed25519" ||
+		env.Cipher != "xchacha20-poly1305" ||
+		env.KDF.Name != "argon2id" ||
+		env.KDF.Time != 3 ||
+		env.KDF.MemoryKiB != 64*1024 ||
+		env.KDF.Threads != 4 {
+		t.Fatalf("unexpected envelope metadata: %+v", env)
+	}
+	salt1, _ := base64.StdEncoding.DecodeString(env.KDF.SaltB64)
+	nonce1, _ := base64.StdEncoding.DecodeString(env.NonceB64)
+	if len(salt1) != 16 || len(nonce1) != 24 {
+		t.Fatalf("unexpected salt/nonce lengths: salt=%d nonce=%d", len(salt1), len(nonce1))
+	}
+
+	// Decrypt with matching passphrase.
+	loaded, err := auth.LoadEncryptedKey(cfgDir, "codex", pass1)
+	if err != nil {
+		t.Fatalf("LoadEncryptedKey: %v", err)
+	}
+	if !bytes.Equal(loaded.PrivateKey, kp.PrivateKey) || !bytes.Equal(loaded.PublicKey, kp.PublicKey) {
+		t.Fatalf("decrypted keypair mismatch")
+	}
+
+	// Atomic passphrase re-encryption rotates salt & nonce while preserving keypair.
+	pass2 := []byte("synthetic-passphrase-beta-2")
+	if err := auth.ReencryptKey(cfgDir, "codex", pass1, pass2); err != nil {
+		t.Fatalf("ReencryptKey: %v", err)
+	}
+	// Old passphrase MUST fail closed now.
+	if _, err := auth.LoadEncryptedKey(cfgDir, "codex", pass1); !errors.Is(err, auth.ErrDecryptionFailed) {
+		t.Fatalf("expected ErrDecryptionFailed for old passphrase after ReencryptKey, got %v", err)
+	}
+	reloaded, err := auth.LoadEncryptedKey(cfgDir, "codex", pass2)
+	if err != nil {
+		t.Fatalf("LoadEncryptedKey with new passphrase: %v", err)
+	}
+	if !bytes.Equal(reloaded.PrivateKey, kp.PrivateKey) {
+		t.Fatalf("re-encrypted keypair changed private key")
+	}
+	var env2 auth.EncryptedKeyEnvelope
+	raw2, _ := os.ReadFile(keyPath)
+	_ = json.Unmarshal(raw2, &env2)
+	if env2.KDF.SaltB64 == env.KDF.SaltB64 || env2.NonceB64 == env.NonceB64 {
+		t.Fatalf("ReencryptKey reused salt or nonce")
+	}
+}
+
+func TestAuthorizedKeysPublicOnlyAndRoomACLs(t *testing.T) {
+	cfgDir := makeSecureConfigDir(t)
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+
+	kpAll, err := auth.GenerateKeyPair("codex", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kpProj, err := auth.GenerateKeyPair("claude-code", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := auth.NewRegistry()
+	if _, err := reg.Add("codex", "codex", kpAll.PublicKey, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Add("claude-code", "claude-code", kpProj.PublicKey, []string{"proj-*", "general"}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	regPath, err := auth.SaveRegistry(cfgDir, reg)
+	if err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	fi, err := os.Stat(regPath)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("authorized_keys.json mode = %04o (err=%v), want 0600", fi.Mode().Perm(), err)
+	}
+
+	// Verify authorized_keys.json contains PUBLIC keys ONLY (zero private key bytes/fields).
+	rawReg, err := os.ReadFile(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawStr := string(rawReg)
+	for _, forbidden := range []string{
+		"private_key",
+		"ciphertext",
+		"salt_b64",
+		base64.StdEncoding.EncodeToString(kpAll.PrivateKey),
+		base64.StdEncoding.EncodeToString(kpAll.PrivateKey.Seed()),
+		base64.StdEncoding.EncodeToString(kpProj.PrivateKey),
+		base64.StdEncoding.EncodeToString(kpProj.PrivateKey.Seed()),
+	} {
+		if strings.Contains(rawStr, forbidden) {
+			t.Fatalf("authorized_keys.json leaked private material substring %q", forbidden)
+		}
+	}
+
+	// Verify NewVerifierFromDir works with NO keys/ subdirectory present (daemon never touches private keys).
+	if _, err := os.Stat(filepath.Join(cfgDir, auth.KeysSubdir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected keys/ subdir not to exist in daemon-only dir")
+	}
+	verifier, err := auth.NewVerifierFromDir(cfgDir, auth.VerifierConfig{
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewVerifierFromDir: %v", err)
+	}
+	if verifier.ActiveKeyCount() != 2 {
+		t.Fatalf("ActiveKeyCount = %d, want 2", verifier.ActiveKeyCount())
+	}
+
+	// Test allowed_rooms ACL matching: wildcard "*", exact "general", prefix "proj-*", multi-room.
+	signAndVerify := func(kp *auth.KeyPair, method, target string, body []byte, rooms []string) (auth.Principal, error) {
+		hdr, err := auth.SignRequest(kp, method, target, body, now)
+		if err != nil {
+			t.Fatalf("SignRequest: %v", err)
+		}
+		return verifier.VerifyRequest(auth.VerifyInput{
+			Headers: hdr,
+			Method:  method,
+			Target:  target,
+			Body:    body,
+			Rooms:   rooms,
+		})
+	}
+
+	// codex has default ["*"] -> allowed on any room and non-room RPCs.
+	p, err := signAndVerify(kpAll, "/agentlive.v1.ChatService/Post", "any-room", []byte(`{"text":"hi"}`), []string{"any-room"})
+	if err != nil || p.KeyID != "codex" || p.Fingerprint != kpAll.Fingerprint {
+		t.Fatalf("codex verify failed: principal=%+v err=%v", p, err)
+	}
+	// Streaming Watch method check.
+	if _, err := signAndVerify(kpProj, "/agentlive.v1.ChatService/Watch", "general,proj-alpha", nil, []string{"general", "proj-alpha"}); err != nil {
+		t.Fatalf("claude-code allowed multi-room watch failed: %v", err)
+	}
+	// Disallowed room in multi-room request MUST fail closed with ErrPermissionDenied!
+	if _, err := signAndVerify(kpProj, "/agentlive.v1.ChatService/Wait", "proj-alpha,secret-room", nil, []string{"proj-alpha", "secret-room"}); !errors.Is(err, auth.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied for disallowed room in multi-room wait, got %v", err)
+	}
+}
+
+func TestCanonicalSigningInputAndPassphrasePrecedence(t *testing.T) {
+	// Golden check on exact FR-32 / ADR 0002 canonical signing string.
+	body := []byte(`{"room":"alpha","text":"hello"}`)
+	sum := sha256.Sum256(body)
+	nonce := "0123456789abcdef0123456789abcdef"
+	got, err := auth.CanonicalSigningInput("/agentlive.v1.ChatService/Post", "alpha", "1798588800000", nonce, body)
+	if err != nil {
+		t.Fatalf("CanonicalSigningInput: %v", err)
+	}
+	want := "alchat-auth-v1\n/agentlive.v1.ChatService/Post\nalpha\n1798588800000\n" + nonce + "\n" + hex.EncodeToString(sum[:])
+	if string(got) != want {
+		t.Fatalf("canonical input mismatch:\ngot:  %q\nwant: %q", string(got), want)
+	}
+
+	// Passphrase acquisition precedence: FD -> FILE -> ENV -> TTY -> fail closed on non-TTY.
+	tmpDir := t.TempDir()
+	passFile := filepath.Join(tmpDir, "pass.txt")
+	if err := os.WriteFile(passFile, []byte("from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Real OS pipe for ALCHAT_PASSPHRASE_FD beats FILE and ENV.
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = wPipe.Write([]byte("from-fd\r\n"))
+	_ = wPipe.Close()
+	envAll := map[string]string{
+		auth.EnvPassphraseFD:   strconv.Itoa(int(rPipe.Fd())),
+		auth.EnvPassphraseFile: passFile,
+		auth.EnvPassphrase:     "from-env",
+	}
+	pFD, err := auth.ResolvePassphrase(auth.PassphraseOptions{
+		Getenv: func(k string) string { return envAll[k] },
+		IsTTY:  func() bool { return false },
+	})
+	if err != nil || string(pFD) != "from-fd" {
+		t.Fatalf("FD precedence got (%q, %v), want from-fd", string(pFD), err)
+	}
+
+	// 2. FILE beats ENV.
+	delete(envAll, auth.EnvPassphraseFD)
+	pFile, err := auth.ResolvePassphrase(auth.PassphraseOptions{
+		Getenv: func(k string) string { return envAll[k] },
+		IsTTY:  func() bool { return false },
+	})
+	if err != nil || string(pFile) != "from-file" {
+		t.Fatalf("FILE precedence got (%q, %v), want from-file", string(pFile), err)
+	}
+
+	// 3. ENV beats TTY.
+	delete(envAll, auth.EnvPassphraseFile)
+	pEnv, err := auth.ResolvePassphrase(auth.PassphraseOptions{
+		Getenv:    func(k string) string { return envAll[k] },
+		IsTTY:     func() bool { return true },
+		PromptTTY: func(string) ([]byte, error) { return []byte("from-tty"), nil },
+	})
+	if err != nil || string(pEnv) != "from-env" {
+		t.Fatalf("ENV precedence got (%q, %v), want from-env", string(pEnv), err)
+	}
+
+	// 4. TTY prompt used when TTY and no env/file/fd.
+	delete(envAll, auth.EnvPassphrase)
+	pTTY, err := auth.ResolvePassphrase(auth.PassphraseOptions{
+		Getenv:    func(k string) string { return envAll[k] },
+		IsTTY:     func() bool { return true },
+		PromptTTY: func(string) ([]byte, error) { return []byte("from-tty\n"), nil },
+	})
+	if err != nil || string(pTTY) != "from-tty" {
+		t.Fatalf("TTY prompt got (%q, %v), want from-tty", string(pTTY), err)
+	}
+
+	// 5. Non-TTY with no source fails closed with actionable ErrPassphraseRequired.
+	if _, err := auth.ResolvePassphrase(auth.PassphraseOptions{
+		Getenv: func(string) string { return "" },
+		IsTTY:  func() bool { return false },
+	}); !errors.Is(err, auth.ErrPassphraseRequired) {
+		t.Fatalf("non-TTY with no source got %v, want ErrPassphraseRequired", err)
+	}
+}
+
+func TestKnownBadControlsGate4c(t *testing.T) {
+	cfgDir := makeSecureConfigDir(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	curTime := now
+
+	kp, err := auth.GenerateKeyPair("codex", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realPass := []byte("real-secret-passphrase-999")
+	wrongPass := []byte("wrong-secret-passphrase-000")
+	keyPath, err := auth.SaveEncryptedKey(cfgDir, kp, realPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := auth.NewRegistry()
+	if _, err := reg.Add("codex", "codex", kp.PublicKey, []string{"proj-*"}, now); err != nil {
+		t.Fatal(err)
+	}
+	regPath, err := auth.SaveRegistry(cfgDir, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	verifier, err := auth.NewVerifierFromDir(cfgDir, auth.VerifierConfig{
+		Clock:         func() time.Time { return curTime },
+		SkewWindow:    30 * time.Second,
+		NonceTTL:      60 * time.Second,
+		NonceCacheMax: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// --- Control 1: Wrong passphrase fails closed with ZERO passphrase leakage ---
+	if _, err := auth.LoadEncryptedKey(cfgDir, "codex", wrongPass); !errors.Is(err, auth.ErrDecryptionFailed) {
+		t.Fatalf("wrong passphrase got %v, want ErrDecryptionFailed", err)
+	} else if strings.Contains(err.Error(), string(wrongPass)) || strings.Contains(err.Error(), string(realPass)) {
+		t.Fatalf("error leaked passphrase: %q", err.Error())
+	}
+
+	// --- Control 2: Keyfile renamed to mismatch AAD key_id (both raw rename and rewritten key_id JSON) ---
+	rawKey, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamedPath := filepath.Join(cfgDir, auth.KeysSubdir, "imposter.key.enc")
+	if err := os.WriteFile(renamedPath, rawKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.LoadEncryptedKey(cfgDir, "imposter", realPass); !errors.Is(err, auth.ErrDecryptionFailed) {
+		t.Fatalf("renamed keyfile got %v, want ErrDecryptionFailed", err)
+	}
+	// Even if attacker edits plaintext JSON key_id to "imposter", XChaCha20-Poly1305 AAD rejects it!
+	tamperedJSON := bytes.Replace(rawKey, []byte(`"key_id": "codex"`), []byte(`"key_id": "imposter"`), 1)
+	if err := os.WriteFile(renamedPath, tamperedJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.LoadEncryptedKey(cfgDir, "imposter", realPass); !errors.Is(err, auth.ErrDecryptionFailed) {
+		t.Fatalf("AAD-mismatched rewritten keyfile got %v, want ErrDecryptionFailed", err)
+	}
+	_ = os.Remove(renamedPath)
+
+	// --- Control 3: Loose permissions (0644 / 0755) & symlinks all fail closed ---
+	// 3a. 0644 keyfile
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.LoadEncryptedKey(cfgDir, "codex", realPass); !errors.Is(err, auth.ErrInsecurePermissions) {
+		t.Fatalf("0644 keyfile got %v, want ErrInsecurePermissions", err)
+	}
+	_ = os.Chmod(keyPath, 0o600)
+
+	// 3b. Symlinked keyfile
+	symKeyPath := filepath.Join(cfgDir, auth.KeysSubdir, "symkey.key.enc")
+	if err := os.Symlink(keyPath, symKeyPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.LoadEncryptedKey(cfgDir, "symkey", realPass); !errors.Is(err, auth.ErrSymlinkRejected) {
+		t.Fatalf("symlinked keyfile got %v, want ErrSymlinkRejected", err)
+	}
+	_ = os.Remove(symKeyPath)
+
+	// 3c. 0755 keystore directory
+	if err := os.Chmod(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.LoadEncryptedKey(cfgDir, "codex", realPass); !errors.Is(err, auth.ErrInsecurePermissions) {
+		t.Fatalf("0755 keystore dir got %v, want ErrInsecurePermissions", err)
+	}
+	if _, err := auth.LoadRegistry(cfgDir); !errors.Is(err, auth.ErrInsecurePermissions) {
+		t.Fatalf("0755 dir on LoadRegistry got %v, want ErrInsecurePermissions", err)
+	}
+	_ = os.Chmod(cfgDir, 0o700)
+
+	// 3d. 0644 authorized_keys.json
+	if err := os.Chmod(regPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifier.Reload(); !errors.Is(err, auth.ErrInsecurePermissions) {
+		t.Fatalf("0644 authorized_keys.json Reload got %v, want ErrInsecurePermissions", err)
+	}
+	_ = os.Chmod(regPath, 0o600)
+
+	// 3e. 0644 passphrase file & symlinked passphrase file
+	pfDir := t.TempDir()
+	pf := filepath.Join(pfDir, "secret.pass")
+	if err := os.WriteFile(pf, []byte("file-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Explicitly chmod 0644 (os.WriteFile masks by process umask, e.g. 0077).
+	if err := os.Chmod(pf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if pfi, err := os.Stat(pf); err != nil || pfi.Mode().Perm() != 0o644 {
+		t.Fatalf("failed to stage 0644 passphrase file control: mode=%04o err=%v", pfi.Mode().Perm(), err)
+	}
+	if _, err := auth.ResolvePassphrase(auth.PassphraseOptions{
+		Getenv: func(k string) string {
+			if k == auth.EnvPassphraseFile {
+				return pf
+			}
+			return ""
+		},
+		IsTTY: func() bool { return false },
+	}); !errors.Is(err, auth.ErrInsecurePermissions) {
+		t.Fatalf("0644 ALCHAT_PASSPHRASE_FILE got %v, want ErrInsecurePermissions", err)
+	}
+	_ = os.Chmod(pf, 0o600)
+	symPF := filepath.Join(pfDir, "sym.pass")
+	if err := os.Symlink(pf, symPF); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.ResolvePassphrase(auth.PassphraseOptions{
+		Getenv: func(k string) string {
+			if k == auth.EnvPassphraseFile {
+				return symPF
+			}
+			return ""
+		},
+		IsTTY: func() bool { return false },
+	}); !errors.Is(err, auth.ErrSymlinkRejected) {
+		t.Fatalf("symlinked ALCHAT_PASSPHRASE_FILE got %v, want ErrSymlinkRejected", err)
+	}
+
+	// --- Control 4: Tampered sig / method / target / body / ts / nonce all fail closed ---
+	method := "/agentlive.v1.ChatService/Post"
+	target := "proj-1"
+	body := []byte(`{"text":"authentic"}`)
+	hdr, err := auth.SignRequest(kp, method, target, body, curTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tampered signature byte.
+	sigRaw, _ := base64.RawURLEncoding.DecodeString(hdr.Sig)
+	sigRaw[0] ^= 0xff
+	badSigHdr := hdr
+	badSigHdr.Sig = base64.RawURLEncoding.EncodeToString(sigRaw)
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: badSigHdr, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("tampered sig got %v, want ErrUnauthenticated", err)
+	}
+	// Tampered method.
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hdr, Method: "/agentlive.v1.ChatService/Clear", Target: target, Body: body, Rooms: []string{"proj-1"}}); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("tampered method got %v, want ErrUnauthenticated", err)
+	}
+	// Tampered target.
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hdr, Method: method, Target: "proj-2", Body: body, Rooms: []string{"proj-2"}}); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("tampered target got %v, want ErrUnauthenticated", err)
+	}
+	// Tampered body.
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hdr, Method: method, Target: target, Body: []byte(`{"text":"forged"}`), Rooms: []string{"proj-1"}}); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("tampered body got %v, want ErrUnauthenticated", err)
+	}
+	// Tampered ts (shifted by 1ms without re-signing).
+	badTSHdr := hdr
+	badTSHdr.TS = strconv.FormatInt(curTime.UnixMilli()+1, 10)
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: badTSHdr, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("tampered ts got %v, want ErrUnauthenticated", err)
+	}
+	// Tampered nonce.
+	badNonceHdr := hdr
+	badNonceHdr.Nonce = "ffffffffffffffffffffffffffffffff"
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: badNonceHdr, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("tampered nonce got %v, want ErrUnauthenticated", err)
+	}
+
+	// --- Control 5: Clock skew > ±30s fails closed (past and future), ±30s passes ---
+	hdrPast, _ := auth.SignRequest(kp, method, target, body, curTime.Add(-31*time.Second))
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hdrPast, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); !errors.Is(err, auth.ErrClockSkew) {
+		t.Fatalf("expired (-31s) ts got %v, want ErrClockSkew", err)
+	}
+	hdrFuture, _ := auth.SignRequest(kp, method, target, body, curTime.Add(31*time.Second))
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hdrFuture, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); !errors.Is(err, auth.ErrClockSkew) {
+		t.Fatalf("future (+31s) ts got %v, want ErrClockSkew", err)
+	}
+
+	// --- Control 6: Passing request + immediate replay rejection + saturated nonce cache ---
+	// Original hdr is still valid (failed attempts above did NOT pollute nonce cache!).
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hdr, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); err != nil {
+		t.Fatalf("valid signed request failed: %v", err)
+	}
+	// Replay within 60s window MUST fail closed.
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hdr, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); !errors.Is(err, auth.ErrReplayDetected) {
+		t.Fatalf("replayed nonce got %v, want ErrReplayDetected", err)
+	}
+	// Fill remaining 2 slots of NonceCacheMax=3.
+	for i := 0; i < 2; i++ {
+		hN, _ := auth.SignRequest(kp, method, target, body, curTime)
+		if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hN, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); err != nil {
+			t.Fatalf("cache fill %d failed: %v", i, err)
+		}
+	}
+	// 4th unexpired request MUST fail closed with ErrReplayCacheFull!
+	hOverflow, _ := auth.SignRequest(kp, method, target, body, curTime)
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hOverflow, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); !errors.Is(err, auth.ErrReplayCacheFull) {
+		t.Fatalf("saturated nonce cache got %v, want ErrReplayCacheFull", err)
+	}
+	// Advance clock past 60s TTL -> expired entries prune -> new valid request succeeds!
+	curTime = curTime.Add(61 * time.Second)
+	hAfterTTL, _ := auth.SignRequest(kp, method, target, body, curTime)
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hAfterTTL, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); err != nil {
+		t.Fatalf("post-TTL request failed: %v", err)
+	}
+
+	// --- Control 7: Unknown key_id, disallowed room, and live Reload() revocation ---
+	kpUnknown, _ := auth.GenerateKeyPair("rogue", curTime)
+	hUnknown, _ := auth.SignRequest(kpUnknown, method, target, body, curTime)
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hUnknown, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); !errors.Is(err, auth.ErrKeyNotFound) {
+		t.Fatalf("unknown key got %v, want ErrKeyNotFound", err)
+	}
+
+	// Disallowed room.
+	hBadRoom, _ := auth.SignRequest(kp, method, "private-room", body, curTime)
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hBadRoom, Method: method, Target: "private-room", Body: body, Rooms: []string{"private-room"}}); !errors.Is(err, auth.ErrPermissionDenied) {
+		t.Fatalf("disallowed room got %v, want ErrPermissionDenied", err)
+	}
+
+	// Revoke key in authorized_keys.json and call Reload() -> next valid signed request immediately fails closed!
+	if err := reg.Revoke("codex"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.SaveRegistry(cfgDir, reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifier.Reload(); err != nil {
+		t.Fatalf("Reload after revoke failed: %v", err)
+	}
+	hAfterRevoke, _ := auth.SignRequest(kp, method, target, body, curTime)
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{Headers: hAfterRevoke, Method: method, Target: target, Body: body, Rooms: []string{"proj-1"}}); !errors.Is(err, auth.ErrKeyRevoked) {
+		t.Fatalf("revoked key after Reload got %v, want ErrKeyRevoked", err)
+	}
+
+	stats := verifier.Stats()
+	if stats.SuccessTotal == 0 || stats.ReplayRejectedTotal == 0 || stats.SkewRejectedTotal == 0 || stats.RevokedRejected == 0 || stats.RoomDeniedTotal == 0 {
+		t.Fatalf("expected non-zero verifier counters, got %+v", stats)
+	}
+}
+
+func TestVerifierConcurrencyAndLiveReloadRace(t *testing.T) {
+	cfgDir := makeSecureConfigDir(t)
+	var unixMS atomic.Int64
+	baseTime := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	unixMS.Store(baseTime.UnixMilli())
+
+	kpA, _ := auth.GenerateKeyPair("agent-a", baseTime)
+	kpB, _ := auth.GenerateKeyPair("agent-b", baseTime)
+
+	reg := auth.NewRegistry()
+	_, _ = reg.Add("agent-a", "codex", kpA.PublicKey, []string{"*"}, baseTime)
+	_, _ = reg.Add("agent-b", "pi", kpB.PublicKey, []string{"proj-*"}, baseTime)
+	if _, err := auth.SaveRegistry(cfgDir, reg); err != nil {
+		t.Fatal(err)
+	}
+
+	verifier, err := auth.NewVerifierFromDir(cfgDir, auth.VerifierConfig{
+		Clock:         func() time.Time { return time.UnixMilli(unixMS.Load()).UTC() },
+		SkewWindow:    30 * time.Second,
+		NonceTTL:      5 * time.Second,
+		NonceCacheMax: 2048,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	// Concurrent signers + verifiers.
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			kp := kpA
+			room := "general"
+			if id%2 == 1 {
+				kp = kpB
+				room = "proj-race"
+			}
+			for i := 0; i < 60; i++ {
+				now := time.UnixMilli(unixMS.Load()).UTC()
+				body := []byte(fmt.Sprintf(`{"g":%d,"i":%d}`, id, i))
+				hdr, err := auth.SignRequest(kp, "/agentlive.v1.ChatService/Post", room, body, now)
+				if err != nil {
+					t.Errorf("SignRequest: %v", err)
+					return
+				}
+				_, _ = verifier.VerifyRequest(auth.VerifyInput{
+					Headers: hdr,
+					Method:  "/agentlive.v1.ChatService/Post",
+					Target:  room,
+					Body:    body,
+					Rooms:   []string{room},
+				})
+				// Deliberate duplicate replay check under concurrency.
+				if i%10 == 0 {
+					if _, err := verifier.VerifyRequest(auth.VerifyInput{
+						Headers: hdr,
+						Method:  "/agentlive.v1.ChatService/Post",
+						Target:  room,
+						Body:    body,
+						Rooms:   []string{room},
+					}); err == nil {
+						t.Errorf("expected error on concurrent replay")
+					}
+				}
+			}
+		}(g)
+	}
+
+	// Concurrent live reloads + clock advancement triggering replay cache pruning.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			if i == 7 {
+				// Revoke agent-b mid-flight and reload atomically.
+				reg2 := auth.NewRegistry()
+				_, _ = reg2.Add("agent-a", "codex", kpA.PublicKey, []string{"*"}, baseTime)
+				_, _ = reg2.Add("agent-b", "pi", kpB.PublicKey, []string{"proj-*"}, baseTime)
+				_ = reg2.Revoke("agent-b")
+				if _, err := auth.SaveRegistry(cfgDir, reg2); err != nil {
+					t.Errorf("SaveRegistry during concurrent reload: %v", err)
+				}
+			}
+			if err := verifier.Reload(); err != nil {
+				t.Errorf("Reload #%d failed: %v", i, err)
+			}
+			unixMS.Add(1000) // +1s triggers periodic pruning without tripping ±30s skew
+			_ = verifier.Stats()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	wg.Wait()
+
+	// Confirm agent-b is revoked after concurrent reload completed.
+	now := time.UnixMilli(unixMS.Load()).UTC()
+	hdrB, _ := auth.SignRequest(kpB, "/agentlive.v1.ChatService/Post", "proj-race", nil, now)
+	if _, err := verifier.VerifyRequest(auth.VerifyInput{
+		Headers: hdrB,
+		Method:  "/agentlive.v1.ChatService/Post",
+		Target:  "proj-race",
+		Rooms:   []string{"proj-race"},
+	}); !errors.Is(err, auth.ErrKeyRevoked) {
+		t.Fatalf("expected agent-b revoked after concurrent reload, got %v", err)
+	}
+
+	// Confirm key size sanity (unused ed25519 reference keeps import honest).
+	if len(kpA.PublicKey) != ed25519.PublicKeySize {
+		t.Fatal("unexpected key size")
+	}
+}
