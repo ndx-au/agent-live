@@ -630,15 +630,133 @@ func (p *BrokerProxy) Post(ctx context.Context, req *agentlivev1.PostRequest) (*
 	}, nil
 }
 
+type proxyWaitRoomState struct {
+	room        string
+	since       uint64
+	oldestSeq   uint64
+	latestSeq   uint64
+	evicted     bool
+	cursorReset bool
+	hasMore     bool
+	peers       []pnx1PeerJSON
+}
+
+func buildWaitCursors(states []proxyWaitRoomState) map[string]*agentlivev1.RoomCursorState {
+	cursors := make(map[string]*agentlivev1.RoomCursorState, len(states))
+	for _, st := range states {
+		cursors[st.room] = &agentlivev1.RoomCursorState{
+			Room:        st.room,
+			OldestSeq:   st.oldestSeq,
+			LatestSeq:   st.latestSeq,
+			NextSeq:     st.since,
+			Evicted:     st.evicted,
+			CursorReset: st.cursorReset,
+			HasMore:     st.hasMore,
+			Peers:       pnx1PeersToProto(st.peers),
+		}
+	}
+	return cursors
+}
+
+func collectWaitAggregates(states []proxyWaitRoomState) (anyEvicted, anyReset, anyHasMore bool, allPeers []*agentlivev1.PeerPresence) {
+	for _, st := range states {
+		if st.evicted {
+			anyEvicted = true
+		}
+		if st.cursorReset {
+			anyReset = true
+		}
+		if st.hasMore {
+			anyHasMore = true
+		}
+		allPeers = append(allPeers, pnx1PeersToProto(st.peers)...)
+	}
+	return anyEvicted, anyReset, anyHasMore, allPeers
+}
+
+func buildWaitOKResponse(states []proxyWaitRoomState, resp pnx1WaitJSON, filtered []pnx1MessageJSON) *agentlivev1.WaitResponse {
+	anyEvicted, anyReset, anyHasMore, allPeers := collectWaitAggregates(states)
+	out := &agentlivev1.WaitResponse{
+		Status:      agentlivev1.ResponseStatus_RESPONSE_STATUS_OK,
+		EpochId:     resp.EpochID,
+		Evicted:     anyEvicted,
+		CursorReset: anyReset,
+		HasMore:     anyHasMore,
+		Messages:    pnx1MessagesToProto(filtered),
+		Peers:       allPeers,
+		Cursors:     buildWaitCursors(states),
+	}
+	if len(states) == 1 {
+		out.Room = states[0].room
+		out.OldestSeq = states[0].oldestSeq
+		out.LatestSeq = states[0].latestSeq
+		out.NextSeq = states[0].since
+	}
+	return out
+}
+
+func buildWaitResetResponse(states []proxyWaitRoomState, resp pnx1WaitJSON) *agentlivev1.WaitResponse {
+	anyEvicted, _, _, allPeers := collectWaitAggregates(states)
+	out := &agentlivev1.WaitResponse{
+		Status:      agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET,
+		EpochId:     resp.EpochID,
+		Evicted:     anyEvicted,
+		CursorReset: true,
+		Peers:       allPeers,
+		Cursors:     buildWaitCursors(states),
+	}
+	if len(states) == 1 {
+		out.Room = states[0].room
+		out.OldestSeq = states[0].oldestSeq
+		out.LatestSeq = states[0].latestSeq
+		out.NextSeq = states[0].since
+	}
+	return out
+}
+
+func buildWaitShuttingDownResponse(states []proxyWaitRoomState, resp pnx1WaitJSON) *agentlivev1.WaitResponse {
+	anyEvicted, _, _, allPeers := collectWaitAggregates(states)
+	out := &agentlivev1.WaitResponse{
+		Status:  agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN,
+		EpochId: resp.EpochID,
+		Evicted: anyEvicted,
+		Peers:   allPeers,
+		Cursors: buildWaitCursors(states),
+	}
+	if len(states) == 1 {
+		out.Room = states[0].room
+		out.OldestSeq = states[0].oldestSeq
+		out.LatestSeq = states[0].latestSeq
+		out.NextSeq = states[0].since
+	}
+	return out
+}
+
+func buildWaitTimeoutResponse(states []proxyWaitRoomState, last pnx1WaitJSON) *agentlivev1.WaitResponse {
+	anyEvicted, anyReset, anyHasMore, allPeers := collectWaitAggregates(states)
+	out := &agentlivev1.WaitResponse{
+		Status:      agentlivev1.ResponseStatus_RESPONSE_STATUS_TIMEOUT,
+		EpochId:     last.EpochID,
+		Evicted:     anyEvicted,
+		CursorReset: anyReset,
+		HasMore:     anyHasMore,
+		Peers:       allPeers,
+		Cursors:     buildWaitCursors(states),
+	}
+	if len(states) == 1 {
+		out.Room = states[0].room
+		out.OldestSeq = states[0].oldestSeq
+		out.LatestSeq = states[0].latestSeq
+		out.NextSeq = states[0].since
+	}
+	return out
+}
+
 func (p *BrokerProxy) Wait(ctx context.Context, req *agentlivev1.WaitRequest) (*agentlivev1.WaitResponse, error) {
 	if len(req.GetRooms()) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "at least one room is required")
 	}
-	type roomState struct {
-		room  string
-		since uint64
-	}
-	states := make([]roomState, len(req.GetRooms()))
+	states := make([]proxyWaitRoomState, len(req.GetRooms()))
 	for i, rc := range req.GetRooms() {
 		if rc == nil {
 			return nil, status.Error(codes.InvalidArgument, "nil room cursor")
@@ -646,163 +764,153 @@ func (p *BrokerProxy) Wait(ctx context.Context, req *agentlivev1.WaitRequest) (*
 		if err := hub.ValidateRoom(rc.GetRoom()); err != nil {
 			return nil, hubErrToStatus(err)
 		}
-		since := rc.GetSince()
-		if rc.GetFromLatest() {
-			var tail pnx1ReadJSON
-			path := fmt.Sprintf("/v1/rooms/%s/tail/0", rc.GetRoom())
-			if err := p.callC1(ctx, metrics.BrokerOpWait, req.GetPeer(), path, &tail); err != nil {
-				return nil, err
-			}
-			if exp := req.GetExpectedEpoch(); exp != "" && tail.EpochID != exp {
-				return &agentlivev1.WaitResponse{
-					Status:      agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET,
-					EpochId:     tail.EpochID,
-					Room:        tail.Room,
-					OldestSeq:   tail.OldestSeq,
-					LatestSeq:   tail.LatestSeq,
-					NextSeq:     tail.LatestSeq,
-					CursorReset: true,
-					Peers:       pnx1PeersToProto(tail.Peers),
-				}, nil
-			}
-			since = tail.LatestSeq
+		states[i] = proxyWaitRoomState{
+			room:  rc.GetRoom(),
+			since: rc.GetSince(),
 		}
-		states[i] = roomState{room: rc.GetRoom(), since: since}
+	}
+
+	expectedEpoch := req.GetExpectedEpoch()
+	for i, rc := range req.GetRooms() {
+		if !rc.GetFromLatest() {
+			continue
+		}
+		var tail pnx1ReadJSON
+		path := fmt.Sprintf("/v1/rooms/%s/tail/0", rc.GetRoom())
+		if err := p.callC1(ctx, metrics.BrokerOpWait, req.GetPeer(), path, &tail); err != nil {
+			return nil, err
+		}
+		states[i].oldestSeq = tail.OldestSeq
+		states[i].latestSeq = tail.LatestSeq
+		states[i].since = tail.LatestSeq
+		states[i].peers = tail.Peers
+		if expectedEpoch != "" && tail.EpochID != expectedEpoch {
+			states[i].cursorReset = true
+			return buildWaitResetResponse(states, pnx1WaitJSON{
+				EpochID:   tail.EpochID,
+				Room:      tail.Room,
+				OldestSeq: tail.OldestSeq,
+				LatestSeq: tail.LatestSeq,
+				NextSeq:   tail.LatestSeq,
+				Peers:     tail.Peers,
+			}), nil
+		}
+		if expectedEpoch == "" && tail.EpochID != "" {
+			expectedEpoch = tail.EpochID
+		}
 	}
 
 	totalTimeout := time.Duration(req.GetTimeoutMs()) * time.Millisecond
 	deadline := time.Now().Add(totalTimeout)
-	expectedEpoch := req.GetExpectedEpoch()
 	limit := int(req.GetLimit())
 
 	var lastResp pnx1WaitJSON
-	for {
+	for pass := 0; ; pass++ {
 		if err := ctx.Err(); err != nil {
 			return nil, status.FromContextError(err).Err()
 		}
+		nonBlockingSweep := totalTimeout == 0 || (len(states) > 1 && pass == 0)
 		for idx := range states {
 			if err := ctx.Err(); err != nil {
 				return nil, status.FromContextError(err).Err()
 			}
 			var hopMS int64
-			if totalTimeout > 0 {
+			if !nonBlockingSweep {
 				rem := time.Until(deadline)
 				if rem <= 0 {
-					return buildWaitTimeoutResponse(lastResp, states[0].room), nil
+					return buildWaitTimeoutResponse(states, lastResp), nil
 				}
-				hopMS = rem.Milliseconds()
-				if len(states) > 1 && hopMS > 2000 {
-					hopMS = 2000
-				} else if hopMS > maxRemoteWaitHopMS {
-					hopMS = maxRemoteWaitHopMS
+				remMS := rem.Milliseconds()
+				if len(states) == 1 {
+					hopMS = remMS
+					if hopMS > maxRemoteWaitHopMS {
+						hopMS = maxRemoteWaitHopMS
+					}
+				} else {
+					hopMS = remMS / int64(len(states))
+					if hopMS > 2000 {
+						hopMS = 2000
+					}
+					if hopMS < 50 {
+						hopMS = remMS / int64(len(states)-idx)
+					}
 				}
 				if hopMS < 1 {
 					hopMS = 1
 				}
 			}
 
-			var resp pnx1WaitJSON
-			path := fmt.Sprintf("/v1/rooms/%s/wait/%d/%d", states[idx].room, states[idx].since, hopMS)
-			if err := p.callC1(ctx, metrics.BrokerOpWait, req.GetPeer(), path, &resp); err != nil {
-				return nil, err
-			}
-			lastResp = resp
+			curHopMS := hopMS
+			for {
+				if err := ctx.Err(); err != nil {
+					return nil, status.FromContextError(err).Err()
+				}
+				var resp pnx1WaitJSON
+				path := fmt.Sprintf("/v1/rooms/%s/wait/%d/%d", states[idx].room, states[idx].since, curHopMS)
+				if err := p.callC1(ctx, metrics.BrokerOpWait, req.GetPeer(), path, &resp); err != nil {
+					return nil, err
+				}
+				lastResp = resp
 
-			if resp.Status == hub.StatusReset || resp.CursorReset || (expectedEpoch != "" && resp.EpochID != expectedEpoch) {
-				return &agentlivev1.WaitResponse{
-					Status:      agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET,
-					EpochId:     resp.EpochID,
-					Room:        resp.Room,
-					OldestSeq:   resp.OldestSeq,
-					LatestSeq:   resp.LatestSeq,
-					NextSeq:     resp.NextSeq,
-					Evicted:     resp.Evicted,
-					CursorReset: true,
-					Peers:       pnx1PeersToProto(resp.Peers),
-				}, nil
-			}
-			if resp.Status == hub.StatusShuttingDown {
-				return &agentlivev1.WaitResponse{
-					Status:    agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN,
-					EpochId:   resp.EpochID,
-					Room:      resp.Room,
-					OldestSeq: resp.OldestSeq,
-					LatestSeq: resp.LatestSeq,
-					NextSeq:   resp.NextSeq,
-					Peers:     pnx1PeersToProto(resp.Peers),
-				}, nil
-			}
+				states[idx].oldestSeq = resp.OldestSeq
+				states[idx].latestSeq = resp.LatestSeq
+				states[idx].peers = resp.Peers
+				if resp.Evicted {
+					states[idx].evicted = true
+				}
 
-			// Advance cursor past fetched messages even if local filter skips them.
-			if resp.NextSeq > states[idx].since {
-				states[idx].since = resp.NextSeq
-			}
-			if expectedEpoch == "" && resp.EpochID != "" {
-				expectedEpoch = resp.EpochID
-			}
+				if resp.Status == hub.StatusReset || resp.CursorReset || (expectedEpoch != "" && resp.EpochID != expectedEpoch) {
+					states[idx].cursorReset = true
+					states[idx].since = resp.NextSeq
+					return buildWaitResetResponse(states, resp), nil
+				}
+				if resp.Status == hub.StatusShuttingDown {
+					return buildWaitShuttingDownResponse(states, resp), nil
+				}
 
-			filtered := make([]pnx1MessageJSON, 0, len(resp.Messages))
-			for _, m := range resp.Messages {
-				if pnx1MatchesFilter(m, req.GetExcludeFrom(), req.GetOnlyTo(), req.GetIncludeBroadcast()) {
-					filtered = append(filtered, m)
-					if limit > 0 && len(filtered) >= limit {
-						break
+				if expectedEpoch == "" && resp.EpochID != "" {
+					expectedEpoch = resp.EpochID
+				}
+
+				filtered := make([]pnx1MessageJSON, 0, len(resp.Messages))
+				truncatedByLimit := false
+				var lastMatchedSeq uint64
+				for _, m := range resp.Messages {
+					if pnx1MatchesFilter(m, req.GetExcludeFrom(), req.GetOnlyTo(), req.GetIncludeBroadcast()) {
+						if limit > 0 && len(filtered) >= limit {
+							truncatedByLimit = true
+							break
+						}
+						filtered = append(filtered, m)
+						lastMatchedSeq = m.Seq
 					}
 				}
-			}
-			if len(filtered) > 0 || resp.Evicted {
-				cursors := make(map[string]*agentlivev1.RoomCursorState, len(resp.Cursors))
-				for k, v := range resp.Cursors {
-					cursors[k] = &agentlivev1.RoomCursorState{
-						Room:        v.Room,
-						OldestSeq:   v.OldestSeq,
-						LatestSeq:   v.LatestSeq,
-						NextSeq:     v.NextSeq,
-						Evicted:     v.Evicted,
-						CursorReset: v.CursorReset,
-						HasMore:     v.HasMore,
-						Peers:       pnx1PeersToProto(v.Peers),
+
+				if truncatedByLimit {
+					if lastMatchedSeq > states[idx].since {
+						states[idx].since = lastMatchedSeq
 					}
+					states[idx].hasMore = true
+				} else {
+					if resp.NextSeq > states[idx].since {
+						states[idx].since = resp.NextSeq
+					}
+					states[idx].hasMore = resp.HasMore
 				}
-				return &agentlivev1.WaitResponse{
-					Status:      agentlivev1.ResponseStatus_RESPONSE_STATUS_OK,
-					EpochId:     resp.EpochID,
-					Room:        resp.Room,
-					OldestSeq:   resp.OldestSeq,
-					LatestSeq:   resp.LatestSeq,
-					NextSeq:     resp.NextSeq,
-					Evicted:     resp.Evicted,
-					CursorReset: resp.CursorReset,
-					HasMore:     resp.HasMore,
-					Messages:    pnx1MessagesToProto(filtered),
-					Peers:       pnx1PeersToProto(resp.Peers),
-					Cursors:     cursors,
-				}, nil
+
+				if len(filtered) > 0 || resp.Evicted {
+					return buildWaitOKResponse(states, resp, filtered), nil
+				}
+				if !resp.HasMore {
+					break
+				}
+				curHopMS = 0
 			}
 		}
 
 		if totalTimeout == 0 || !time.Now().Before(deadline) {
-			return buildWaitTimeoutResponse(lastResp, states[0].room), nil
+			return buildWaitTimeoutResponse(states, lastResp), nil
 		}
-	}
-}
-
-func buildWaitTimeoutResponse(last pnx1WaitJSON, fallbackRoom string) *agentlivev1.WaitResponse {
-	room := last.Room
-	if room == "" {
-		room = fallbackRoom
-	}
-	return &agentlivev1.WaitResponse{
-		Status:      agentlivev1.ResponseStatus_RESPONSE_STATUS_TIMEOUT,
-		EpochId:     last.EpochID,
-		Room:        room,
-		OldestSeq:   last.OldestSeq,
-		LatestSeq:   last.LatestSeq,
-		NextSeq:     last.NextSeq,
-		Evicted:     last.Evicted,
-		CursorReset: last.CursorReset,
-		HasMore:     last.HasMore,
-		Peers:       pnx1PeersToProto(last.Peers),
 	}
 }
 
@@ -850,72 +958,88 @@ func (p *BrokerProxy) Watch(ctx context.Context, req *agentlivev1.WatchRequest, 
 	}
 
 	expectedEpoch := req.GetExpectedEpoch()
-	hopMS := int64(maxRemoteWaitHopMS)
-	if len(states) > 1 {
-		hopMS = 2000
-	}
+	const multiRoomWatchHopMS = 500
 
-	for {
+	for pass := 0; ; pass++ {
 		if err := ctx.Err(); err != nil {
 			return status.FromContextError(err).Err()
 		}
+		nonBlockingSweep := len(states) > 1 && pass == 0
 		for idx := range states {
-			if err := ctx.Err(); err != nil {
-				return status.FromContextError(err).Err()
-			}
-			var resp pnx1WaitJSON
-			path := fmt.Sprintf("/v1/rooms/%s/wait/%d/%d", states[idx].room, states[idx].since, hopMS)
-			if err := p.callC1(ctx, metrics.BrokerOpWait, req.GetPeer(), path, &resp); err != nil {
-				return err
+			hopMS := int64(maxRemoteWaitHopMS)
+			if nonBlockingSweep {
+				hopMS = 0
+			} else if len(states) > 1 {
+				hopMS = multiRoomWatchHopMS
 			}
 
-			cursorProto := &agentlivev1.RoomCursorState{
-				Room:        resp.Room,
-				OldestSeq:   resp.OldestSeq,
-				LatestSeq:   resp.LatestSeq,
-				NextSeq:     resp.NextSeq,
-				Evicted:     resp.Evicted,
-				CursorReset: resp.CursorReset,
-				HasMore:     resp.HasMore,
-				Peers:       pnx1PeersToProto(resp.Peers),
-			}
+			curHopMS := hopMS
+			for {
+				if err := ctx.Err(); err != nil {
+					return status.FromContextError(err).Err()
+				}
+				var resp pnx1WaitJSON
+				path := fmt.Sprintf("/v1/rooms/%s/wait/%d/%d", states[idx].room, states[idx].since, curHopMS)
+				if err := p.callC1(ctx, metrics.BrokerOpWait, req.GetPeer(), path, &resp); err != nil {
+					return err
+				}
 
-			if resp.Status == hub.StatusReset || resp.CursorReset || (expectedEpoch != "" && resp.EpochID != expectedEpoch) {
-				cursorProto.CursorReset = true
-				return emit(&agentlivev1.WatchEvent{
-					Status:      agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET,
-					EpochId:     resp.EpochID,
-					Cursor:      cursorProto,
-					CursorReset: true,
-				})
-			}
-			if resp.Status == hub.StatusShuttingDown {
-				return emit(&agentlivev1.WatchEvent{
-					Status:  agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN,
-					EpochId: resp.EpochID,
-					Cursor:  cursorProto,
-				})
-			}
+				roomName := resp.Room
+				if roomName == "" {
+					roomName = states[idx].room
+				}
+				cursorProto := &agentlivev1.RoomCursorState{
+					Room:        roomName,
+					OldestSeq:   resp.OldestSeq,
+					LatestSeq:   resp.LatestSeq,
+					NextSeq:     resp.NextSeq,
+					Evicted:     resp.Evicted,
+					CursorReset: resp.CursorReset,
+					HasMore:     resp.HasMore,
+					Peers:       pnx1PeersToProto(resp.Peers),
+				}
 
-			if resp.NextSeq > states[idx].since {
-				states[idx].since = resp.NextSeq
-			}
-			if expectedEpoch == "" && resp.EpochID != "" {
-				expectedEpoch = resp.EpochID
-			}
-
-			for _, m := range resp.Messages {
-				if pnx1MatchesFilter(m, req.GetExcludeFrom(), req.GetOnlyTo(), req.GetIncludeBroadcast()) {
-					if err := emit(&agentlivev1.WatchEvent{
-						Status:  agentlivev1.ResponseStatus_RESPONSE_STATUS_OK,
+				if resp.Status == hub.StatusReset || resp.CursorReset || (expectedEpoch != "" && resp.EpochID != expectedEpoch) {
+					cursorProto.CursorReset = true
+					return emit(&agentlivev1.WatchEvent{
+						Status:      agentlivev1.ResponseStatus_RESPONSE_STATUS_RESET,
+						EpochId:     resp.EpochID,
+						Cursor:      cursorProto,
+						CursorReset: true,
+					})
+				}
+				if resp.Status == hub.StatusShuttingDown {
+					return emit(&agentlivev1.WatchEvent{
+						Status:  agentlivev1.ResponseStatus_RESPONSE_STATUS_SHUTTING_DOWN,
 						EpochId: resp.EpochID,
-						Message: hubMessageToProto(m.toHub()),
 						Cursor:  cursorProto,
-						Evicted: resp.Evicted,
-					}); err != nil {
-						return err
+					})
+				}
+
+				if resp.NextSeq > states[idx].since {
+					states[idx].since = resp.NextSeq
+				}
+				if expectedEpoch == "" && resp.EpochID != "" {
+					expectedEpoch = resp.EpochID
+				}
+
+				for _, m := range resp.Messages {
+					if pnx1MatchesFilter(m, req.GetExcludeFrom(), req.GetOnlyTo(), req.GetIncludeBroadcast()) {
+						if err := emit(&agentlivev1.WatchEvent{
+							Status:  agentlivev1.ResponseStatus_RESPONSE_STATUS_OK,
+							EpochId: resp.EpochID,
+							Message: hubMessageToProto(m.toHub()),
+							Cursor:  cursorProto,
+							Evicted: resp.Evicted,
+						}); err != nil {
+							return err
+						}
 					}
 				}
+				if !resp.HasMore {
+					break
+				}
+				curHopMS = 0
 			}
 		}
 	}

@@ -754,12 +754,207 @@ func TestP06DualDaemonMockNDXNetdE2EAndKnownBadControls(t *testing.T) {
 	})
 
 	// -----------------------------------------------------------------------
-	// Gate 2b: Secondary --direct-broker one-shot test with Daemon A stopped
+	// F03: Multi-room --peer Wait, Watch, and --cursor-file cursor advancement
+	// -----------------------------------------------------------------------
+	t.Run("multi_room_peer_wait_watch_and_cursor_file", func(t *testing.T) {
+		cursorFile := filepath.Join(dir, "mr-peer-cursor.json")
+
+		// Seed ready room (mr-ready-b) with seq=1 while mr-quiet-a stays empty.
+		_, err := daemonB.hub.Post(hub.PostRequest{
+			Room:   "mr-ready-b",
+			From:   "bob",
+			Text:   "ready-b-msg-1",
+			Origin: hub.Origin{Type: hub.OriginLocal, UID: 1000, KeyID: "local-b"},
+		})
+		if err != nil {
+			t.Fatalf("seed mr-ready-b: %v", err)
+		}
+
+		// With timeout <= 1.5s, mr-quiet-a MUST NOT starve mr-ready-b.
+		start := time.Now()
+		code, out, errOut := runAlchatCmd(t, bin, envA, "",
+			"wait", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a",
+			"--peer", "peer-b", "--rooms", "mr-quiet-a,mr-ready-b",
+			"--from", "alice", "--since", "0", "--timeout", "1.5",
+			"--cursor-file", cursorFile,
+		)
+		elapsed := time.Since(start)
+		if code != 0 || !strings.Contains(out, "ready-b-msg-1") {
+			t.Fatalf("multi-room wait failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		if elapsed > 1*time.Second {
+			t.Fatalf("multi-room wait took %s (expected immediate non-blocking sweep)", elapsed)
+		}
+		var mrOut1 struct {
+			Status   string `json:"status"`
+			Messages []struct {
+				Room string `json:"room"`
+				Seq  uint64 `json:"seq"`
+			} `json:"messages"`
+			Cursors map[string]struct {
+				NextSeq uint64 `json:"next_seq"`
+			} `json:"cursors"`
+		}
+		if err := json.Unmarshal([]byte(out), &mrOut1); err != nil {
+			t.Fatalf("unmarshal multi-room wait 1: %v (%s)", err, out)
+		}
+		if mrOut1.Cursors["mr-quiet-a"].NextSeq != 0 || mrOut1.Cursors["mr-ready-b"].NextSeq != 1 {
+			t.Fatalf("unexpected multi-room cursors after step 1: %+v", mrOut1.Cursors)
+		}
+
+		// Step 2: Post a self-filtered message to mr-quiet-a (from=alice) and a target
+		// message to mr-ready-b (seq=2), then wait with --exclude-self --cursor-file.
+		// Both mr-quiet-a (next_seq=1) and mr-ready-b (next_seq=2) must advance!
+		_, _ = daemonB.hub.Post(hub.PostRequest{
+			Room:   "mr-quiet-a",
+			From:   "alice",
+			Text:   "self-filtered-in-a",
+			Origin: hub.Origin{Type: hub.OriginLocal, UID: 1000, KeyID: "local-b"},
+		})
+		_, _ = daemonB.hub.Post(hub.PostRequest{
+			Room:   "mr-ready-b",
+			From:   "bob",
+			Text:   "ready-b-msg-2",
+			Origin: hub.Origin{Type: hub.OriginLocal, UID: 1000, KeyID: "local-b"},
+		})
+		code, out, errOut = runAlchatCmd(t, bin, envA, "",
+			"wait", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a",
+			"--peer", "peer-b", "--rooms", "mr-quiet-a,mr-ready-b",
+			"--from", "alice", "--exclude-self", "--timeout", "1.5",
+			"--cursor-file", cursorFile,
+		)
+		if code != 0 || !strings.Contains(out, "ready-b-msg-2") {
+			t.Fatalf("multi-room wait step 2 failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		var mrOut2 struct {
+			Cursors map[string]struct {
+				NextSeq uint64 `json:"next_seq"`
+			} `json:"cursors"`
+		}
+		if err := json.Unmarshal([]byte(out), &mrOut2); err != nil {
+			t.Fatalf("unmarshal multi-room wait 2: %v", err)
+		}
+		if mrOut2.Cursors["mr-quiet-a"].NextSeq != 1 || mrOut2.Cursors["mr-ready-b"].NextSeq != 2 {
+			t.Fatalf("expected cursors mr-quiet-a=1, mr-ready-b=2, got %+v", mrOut2.Cursors)
+		}
+
+		// Step 3: Post another self-filtered message to mr-quiet-a (seq=2), let wait time out,
+		// and verify TIMEOUT response + cursorFile both advance mr-quiet-a to 2.
+		_, _ = daemonB.hub.Post(hub.PostRequest{
+			Room:   "mr-quiet-a",
+			From:   "alice",
+			Text:   "self-filtered-timeout-in-a",
+			Origin: hub.Origin{Type: hub.OriginLocal, UID: 1000, KeyID: "local-b"},
+		})
+		code, out, errOut = runAlchatCmd(t, bin, envA, "",
+			"wait", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a",
+			"--peer", "peer-b", "--rooms", "mr-quiet-a,mr-ready-b",
+			"--from", "alice", "--exclude-self", "--timeout", "300ms",
+			"--cursor-file", cursorFile,
+		)
+		if code != 0 {
+			t.Fatalf("multi-room wait timeout failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		var mrTimeout struct {
+			Status  string `json:"status"`
+			Cursors map[string]struct {
+				NextSeq uint64 `json:"next_seq"`
+			} `json:"cursors"`
+		}
+		if err := json.Unmarshal([]byte(out), &mrTimeout); err != nil {
+			t.Fatalf("unmarshal multi-room timeout: %v", err)
+		}
+		if mrTimeout.Status != "timeout" {
+			t.Fatalf("expected timeout status, got %+v", mrTimeout)
+		}
+		if mrTimeout.Cursors["mr-quiet-a"].NextSeq != 2 || mrTimeout.Cursors["mr-ready-b"].NextSeq != 2 {
+			t.Fatalf("expected timeout cursors mr-quiet-a=2, mr-ready-b=2, got %+v", mrTimeout.Cursors)
+		}
+		rawCF, err := os.ReadFile(cursorFile)
+		if err != nil {
+			t.Fatalf("read cursor file: %v", err)
+		}
+		var cf struct {
+			Cursors map[string]uint64 `json:"cursors"`
+		}
+		if err := json.Unmarshal(rawCF, &cf); err != nil {
+			t.Fatalf("unmarshal cursor file: %v", err)
+		}
+		if cf.Cursors["mr-quiet-a"] != 2 || cf.Cursors["mr-ready-b"] != 2 {
+			t.Fatalf("expected persisted cursor file mr-quiet-a=2, mr-ready-b=2, got %+v", cf.Cursors)
+		}
+
+		// Step 4: Multi-room --peer watch with quiet room 1 (mr-w1) and ready room 2 (mr-w2)
+		// must emit mr-w2 immediately without blocking 2s on mr-w1, then receive mr-w1.
+		_, _ = daemonB.hub.Post(hub.PostRequest{
+			Room:   "mr-w2",
+			From:   "bob",
+			Text:   "watch-mr-w2-ready",
+			Origin: hub.Origin{Type: hub.OriginLocal, UID: 1000, KeyID: "local-b"},
+		})
+		watchCmd := exec.Command(bin,
+			"watch", "--config-dir", cfgDirA, "--socket", sockA, "--key", "key-a",
+			"--peer", "peer-b", "--rooms", "mr-w1,mr-w2", "--from", "alice", "--since", "0",
+		)
+		watchCmd.Env = envA
+		stdoutPipe, err := watchCmd.StdoutPipe()
+		if err != nil {
+			t.Fatalf("multi-room watch stdout pipe: %v", err)
+		}
+		watchStart := time.Now()
+		if err := watchCmd.Start(); err != nil {
+			t.Fatalf("start multi-room watch: %v", err)
+		}
+		lineCh := make(chan string, 4)
+		go func() {
+			sc := bufio.NewScanner(stdoutPipe)
+			for sc.Scan() {
+				lineCh <- sc.Text()
+			}
+		}()
+
+		select {
+		case line1 := <-lineCh:
+			if !strings.Contains(line1, "watch-mr-w2-ready") {
+				_ = watchCmd.Process.Kill()
+				t.Fatalf("unexpected first multi-room watch line: %s", line1)
+			}
+			if elapsed := time.Since(watchStart); elapsed > 1200*time.Millisecond {
+				_ = watchCmd.Process.Kill()
+				t.Fatalf("multi-room watch starved mr-w2 for %s", elapsed)
+			}
+		case <-time.After(3 * time.Second):
+			_ = watchCmd.Process.Kill()
+			t.Fatal("timed out waiting for pre-buffered mr-w2 watch event")
+		}
+
+		_, _ = daemonB.hub.Post(hub.PostRequest{
+			Room:   "mr-w1",
+			From:   "bob",
+			Text:   "watch-mr-w1-live",
+			Origin: hub.Origin{Type: hub.OriginLocal, UID: 1000, KeyID: "local-b"},
+		})
+		select {
+		case line2 := <-lineCh:
+			if !strings.Contains(line2, "watch-mr-w1-live") {
+				_ = watchCmd.Process.Kill()
+				t.Fatalf("unexpected second multi-room watch line: %s", line2)
+			}
+		case <-time.After(3 * time.Second):
+			_ = watchCmd.Process.Kill()
+			t.Fatal("timed out waiting for live mr-w1 watch event")
+		}
+		_ = watchCmd.Process.Signal(syscall.SIGINT)
+		_ = watchCmd.Wait()
+	})
+
+	// -----------------------------------------------------------------------
+	// Gate 2b: Secondary --direct-broker & ALCHAT_DIRECT_BROKER with Daemon A stopped
 	// -----------------------------------------------------------------------
 	t.Run("direct_broker_one_shot_without_daemon_a", func(t *testing.T) {
 		stopDaemonA()
 
-		// Fails closed when --peer is omitted.
+		// Fails closed when --peer is omitted (CLI --direct-broker).
 		code, _, _ := runAlchatCmd(t, bin, envA, "",
 			"rooms", "--direct-broker", brokerSock,
 		)
@@ -767,8 +962,47 @@ func TestP06DualDaemonMockNDXNetdE2EAndKnownBadControls(t *testing.T) {
 			t.Fatalf("expected --direct-broker without --peer to exit 1, got %d", code)
 		}
 
-		// Succeeds with --peer <ndi> (or alias from config.json) with Daemon A stopped.
-		code, out, errOut := runAlchatCmd(t, bin, envA, "",
+		// Fails closed when ALCHAT_DIRECT_BROKER is set without --peer (known-bad control).
+		envDirect := append(append([]string(nil), envA...), "ALCHAT_DIRECT_BROKER="+brokerSock)
+		beforeCalls := broker.callCount.Load()
+		for _, args := range [][]string{
+			{"rooms"},
+			{"leave", "--room", "direct", "--from", "solo"},
+			{"clear", "--room", "direct"},
+			{"clear", "--room", "direct", "--peer", p06RemoteNDIStr},
+			{"status"},
+			{"status", "--peer", p06RemoteNDIStr},
+		} {
+			code, _, _ := runAlchatCmd(t, bin, envDirect, "", args...)
+			if code != 1 {
+				t.Fatalf("ALCHAT_DIRECT_BROKER %v expected exit 1, got %d", args, code)
+			}
+		}
+		if after := broker.callCount.Load(); after != beforeCalls {
+			t.Fatalf("ALCHAT_DIRECT_BROKER invalid invocations reached broker (%d -> %d)", beforeCalls, after)
+		}
+
+		// Succeeds via ALCHAT_DIRECT_BROKER + --peer <ndi> with Daemon A stopped.
+		code, out, errOut := runAlchatCmd(t, bin, envDirect, "",
+			"say", "--peer", p06RemoteNDIStr,
+			"--room", "direct", "--from", "solo", "hello-env-direct",
+		)
+		if code != 0 || !strings.Contains(out, "hello-env-direct") {
+			t.Fatalf("ALCHAT_DIRECT_BROKER say failed (%d): out=%s err=%s", code, out, errOut)
+		}
+
+		// CLI --direct-broker overrides ALCHAT_DIRECT_BROKER (pointing to bogus path).
+		envBadDirect := append(append([]string(nil), envA...), "ALCHAT_DIRECT_BROKER=/tmp/nonexistent-alchat-brk.sock")
+		code, out, errOut = runAlchatCmd(t, bin, envBadDirect, "",
+			"read", "--direct-broker", brokerSock, "--peer", p06RemoteNDIStr,
+			"--room", "direct", "--since", "0",
+		)
+		if code != 0 || !strings.Contains(out, "hello-env-direct") {
+			t.Fatalf("CLI --direct-broker override failed (%d): out=%s err=%s", code, out, errOut)
+		}
+
+		// Succeeds with --peer <ndi> with Daemon A stopped.
+		code, out, errOut = runAlchatCmd(t, bin, envA, "",
 			"say", "--direct-broker", brokerSock, "--peer", p06RemoteNDIStr,
 			"--room", "direct", "--from", "solo", "hello-direct",
 		)

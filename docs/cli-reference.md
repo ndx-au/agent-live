@@ -1,6 +1,6 @@
 # CLI Reference (`alchat`)
 
-Complete reference for the `alchat` binary in `M1` (`serve`, `init`/`install`, `key`, `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `leave`, `clear`, `status`, `version`), verified against `alchat <subcommand> --help` and live execution.
+Complete reference for the `alchat` binary (`serve`, `init`/`install`, `key`, `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `leave`, `clear`, `status`, `version`), covering `M1` local `AF_UNIX`, `M2` opt-in loopback/HTTP/metrics transports, and `M3` `ndx-ip` overlay federation (`--peer`, `--direct-broker`, `--ndx-ingress-socket`), verified against `alchat <subcommand> --help` and live execution.
 
 > **Flag placement rule:** Go's `flag` package stops parsing flags at the first positional argument. On `alchat say` and `alchat ask`, place **all flags before the message text** (e.g., `alchat say --json --room general --from bot "hello"`, not `alchat say --room general --from bot "hello" --json`).
 
@@ -15,7 +15,7 @@ Both `alchat serve` and client subcommands resolve settings in strict 4-tier pre
 3. **Optional JSON config file:** `--config <path>` > `ALCHAT_CONFIG` > `<config-dir>/config.json`
 4. **Built-in safe defaults:** platform `AF_UNIX` socket (`$XDG_RUNTIME_DIR/alchat/live.sock` or `/tmp/alchat-<uid>/live.sock`, always `< 104` bytes) and `$XDG_CONFIG_HOME/alchat` (fallback `~/.config/alchat`)
 
-> `alchat serve` parses `config.json` strictly (unknown fields fail closed). Client subcommands read only `config_dir`, `socket`, `auth`, and `insecure_no_auth` from a shared `config.json` and ignore server-only keys.
+> `alchat serve` parses `config.json` strictly (unknown fields fail closed). Client subcommands read `config_dir`, `socket`, `auth`, `insecure_no_auth`, `ndx_read_service`, `ndx_write_service`, and `peers` from a shared `config.json` and ignore server-only keys.
 
 ### Environment Variables
 
@@ -57,6 +57,18 @@ Both `alchat serve` and client subcommands resolve settings in strict 4-tier pre
 | `ALCHAT_TIMEOUT_GRACE` | Daemon | Reconnecting presence grace after clean timeout (default `10s`) |
 | `ALCHAT_LAUNCHD_FD` | Daemon (macOS) | Optional activated listening `AF_UNIX` FD from a `launchd` shim |
 | `ALCHAT_LAUNCHD_SOCKET_NAME` | Daemon (macOS) | Optional socket name label paired with `ALCHAT_LAUNCHD_FD` |
+| `ALCHAT_GRPC_LISTEN` | Daemon | Optional fail-closed loopback TCP gRPC listen address (`M2`) |
+| `ALCHAT_HTTP_LISTEN` | Daemon | Optional fail-closed loopback TCP HTTP/1.1 + SSE listen address (`M2`) |
+| `ALCHAT_HTTP_SOCKET` | Daemon | Optional hardened `AF_UNIX` HTTP/1.1 + SSE socket path (`< 104` bytes, `M2`) |
+| `ALCHAT_NDX_INGRESS_SOCKET` | Daemon | Optional isolated `AF_UNIX` `PNX1` ingress socket path (`< 104` bytes, `M3`) |
+| `ALCHAT_NDX_INGRESS_UID` | Daemon | Comma-separated allowed peer UID(s) for `--ndx-ingress-socket` (`M3`) |
+| `ALCHAT_NDX_INGRESS_GID` | Daemon | Comma-separated allowed peer GID(s) for `--ndx-ingress-socket` (`M3`) |
+| `ALCHAT_ALLOW_PEER` | Daemon | Comma-separated allowed canonical `ndi:` device ID(s) for `--ndx-ingress-socket` (`M3`) |
+| `ALCHAT_NDX_BROKER_SOCKET` | Daemon | Optional `ndx-netd` `/broker/v1/*` `AF_UNIX` socket path for `--peer` proxy (`M3`) |
+| `ALCHAT_NDX_READ_SERVICE` | Daemon + Client | `ndx-ip` C1 read capability service name (default `agent-live-read`; alias `ALCHAT_NDX_C1_SERVICE`) |
+| `ALCHAT_NDX_WRITE_SERVICE` | Daemon + Client | `ndx-ip` C2 write capability service name (default `agent-live-write`; alias `ALCHAT_NDX_C2_SERVICE`) |
+| `ALCHAT_PEERS` | Daemon + Client | Comma-separated `alias=target` remote `ndx-ip` peer mappings (`M3`) |
+| `ALCHAT_DIRECT_BROKER` | Client | Secondary daemonless `ndx-netd` `/broker/v1/*` socket path (requires `--peer`; rejected on `clear`, `leave`, `status`) |
 
 ---
 
@@ -109,6 +121,17 @@ Runs the stateless `AF_UNIX` gRPC chat daemon. Reloads `authorized_keys.json` at
 | `--max-local-wait <dur>` | `max_local_wait` | `10m0s` | Maximum local blocking `wait` duration |
 | `--working-lease <dur>` | `working_lease` | `1m0s` | Working presence lease TTL (hard cap `300s`) |
 | `--timeout-grace <dur>` | `timeout_grace` | `10s` | Reconnecting grace after clean timeout |
+| `--grpc-listen <addr>` | `grpc_listen` | none | Optional fail-closed loopback TCP gRPC listen address (`M2`) |
+| `--http-listen <addr>` | `http_listen` | none | Optional fail-closed loopback TCP HTTP/1.1 + SSE listen address (`M2`) |
+| `--http-socket <path>` | `http_socket` | none | Optional hardened `AF_UNIX` HTTP/1.1 + SSE socket path (`< 104` bytes, `M2`) |
+| `--ndx-ingress-socket <path>` | `ndx_ingress_socket` | none | Optional isolated `AF_UNIX` `PNX1` ingress socket path (`< 104` bytes, `M3`) |
+| `--ndx-ingress-uid <list>` | `ndx_ingress_uid` | none | Allowed peer UID(s) for `--ndx-ingress-socket`, CSV or repeatable (`M3`) |
+| `--ndx-ingress-gid <list>` | `ndx_ingress_gid` | none | Allowed peer GID(s) for `--ndx-ingress-socket`, CSV or repeatable (`M3`) |
+| `--allow-peer <list>` | `allow_peer` | none | Allowed canonical `ndi:` device ID(s) for `--ndx-ingress-socket`, CSV or repeatable (`M3`) |
+| `--ndx-broker-socket <path>` | `ndx_broker_socket` | none | Optional `ndx-netd` `/broker/v1/*` `AF_UNIX` socket path for `--peer` proxy (`M3`) |
+| `--ndx-read-service <name>` | `ndx_read_service` | `agent-live-read` | `ndx-ip` C1 read capability service name (alias `--ndx-c1-service`, `M3`) |
+| `--ndx-write-service <name>` | `ndx_write_service` | `agent-live-write` | `ndx-ip` C2 write capability service name (alias `--ndx-c2-service`, `M3`) |
+| `--peer-alias <alias=target>` | `peers` | none | Peer alias mapping `alias=target` (repeatable, `M3`) |
 
 ### `alchat init [flags]` (alias: `alchat install [flags]`)
 
@@ -155,7 +178,8 @@ All chat subcommands (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `le
 | `--key <key_id>` | Ed25519 harness key ID (env: `ALCHAT_KEY`) |
 | `--insecure-no-auth` | Connect without Ed25519 signing (for local `--insecure-no-auth` daemons only) |
 | `--json` / `--human` | Force machine-readable JSON or concise human output |
-| `--peer <alias-or-ndi>` | Reserved for M3 remote federation (present on all chat commands **except `leave`**; fails closed in M1; permanently rejected on `clear`) |
+| `--peer <alias-or-ndi>` | Target remote `ndx-ip` peer alias or canonical `ndi:` device ID via local daemon proxy (`M3`; present on `say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`; permanently rejected on `clear` and `status`; not present on `leave`) |
+| `--direct-broker <sock>` | Secondary daemonless `ndx-netd` `/broker/v1/*` socket path (`M3`; env: `ALCHAT_DIRECT_BROKER`; requires `--peer`; rejected on `clear`, `leave`, and `status`) |
 
 ---
 
@@ -295,11 +319,9 @@ Reports daemon readiness, version, `epoch_id`, auth mode, endpoints, active room
 
 ---
 
-<!-- planned-flags:start -->
-## 7. Planned (Post-M1 Milestones)
+## 7. Shipped Milestone Transports (`M2` & `M3`)
 
-The following flags and transports are planned for upcoming milestones and are **not** yet enabled in `M1`:
+All `M2` and `M3` transports are enabled and documented in [Install & Operations Guide](install.md):
 
-- **M2 (`P04` — Loopback Bridges):** Opt-in fail-closed loopback TCP gRPC (`--grpc-listen 127.0.0.1:<port>`), loopback HTTP/1.1 JSON + SSE (`--http-listen 127.0.0.1:<port>`), and Unix-socket HTTP (`--http-socket <path>`).
-- **M3 (`P05`–`P06` — Cross-Host `ndx-ip` Federation):** Remote `--peer <alias-or-ndi>` routing via `ndx-netd` (`PNX1` + `/broker/v1/*`) and `--direct-broker` mode.
-<!-- planned-flags:end -->
+- **M2 (`P04` — Loopback Bridges & Metrics):** Opt-in fail-closed loopback TCP gRPC (`--grpc-listen`), loopback HTTP/1.1 JSON + SSE (`--http-listen`), Unix-socket HTTP (`--http-socket`), and Prometheus `0.0.4` metrics (`GET /v1/metrics`).
+- **M3 (`P05`–`P06` — Cross-Host `ndx-ip` Federation):** Inbound `PNX1` ingress (`--ndx-ingress-socket`, `--ndx-ingress-uid`, `--ndx-ingress-gid`, `--allow-peer`) and outbound `ndx-netd` `/broker/v1/*` transparent proxy (`--ndx-broker-socket`, `--ndx-read-service`, `--ndx-write-service`, `--peer-alias`, `--peer`, `--direct-broker`).

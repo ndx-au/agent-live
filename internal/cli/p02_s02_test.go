@@ -168,6 +168,52 @@ func TestClientConfigPrecedenceAndConflicts(t *testing.T) {
 	if _, err := parse([]string{"--config", badJSONPath}, nil); err == nil {
 		t.Fatal("expected malformed config.json to fail closed")
 	}
+
+	// F02: ALCHAT_DIRECT_BROKER Layer 2 resolution, CLI override, validation, and --peer guard.
+	brokerEnv := "/tmp/alchat-env-brk.sock"
+	brokerCLI := "/tmp/alchat-cli-brk.sock"
+	c, err = parse([]string{"--peer", "peer-b"}, map[string]string{
+		"ALCHAT_DIRECT_BROKER": brokerEnv,
+	})
+	if err != nil {
+		t.Fatalf("F02 ALCHAT_DIRECT_BROKER with --peer failed: %v", err)
+	}
+	if c.directBroker != brokerEnv || c.peer != "peer-b" {
+		t.Fatalf("F02 unexpected ALCHAT_DIRECT_BROKER config: %+v", c)
+	}
+
+	c, err = parse([]string{"--peer", "peer-b", "--direct-broker", brokerCLI}, map[string]string{
+		"ALCHAT_DIRECT_BROKER": brokerEnv,
+	})
+	if err != nil {
+		t.Fatalf("F02 CLI --direct-broker over ALCHAT_DIRECT_BROKER failed: %v", err)
+	}
+	if c.directBroker != brokerCLI {
+		t.Fatalf("F02 expected CLI --direct-broker %q to override env, got %q", brokerCLI, c.directBroker)
+	}
+
+	// ALCHAT_DIRECT_BROKER without --peer fails closed.
+	if _, err := parse(nil, map[string]string{
+		"ALCHAT_DIRECT_BROKER": brokerEnv,
+	}); err == nil || !strings.Contains(err.Error(), "requires --peer") {
+		t.Fatalf("F02 expected ALCHAT_DIRECT_BROKER without --peer to fail closed, got %v", err)
+	}
+
+	// ALCHAT_DIRECT_BROKER with invalid socket path (trailing slash, dot, or overlong) fails closed.
+	for _, badBroker := range []string{"/tmp/brk/", ".", "/tmp/" + strings.Repeat("a", 104) + ".sock"} {
+		if _, err := parse([]string{"--peer", "peer-b"}, map[string]string{
+			"ALCHAT_DIRECT_BROKER": badBroker,
+		}); err == nil {
+			t.Fatalf("F02 expected invalid ALCHAT_DIRECT_BROKER %q to fail closed", badBroker)
+		}
+	}
+
+	// CLI --direct-broker "" fails closed even when ALCHAT_DIRECT_BROKER is set.
+	if _, err := parse([]string{"--peer", "peer-b", "--direct-broker", ""}, map[string]string{
+		"ALCHAT_DIRECT_BROKER": brokerEnv,
+	}); err == nil {
+		t.Fatal("F02 expected empty --direct-broker to fail closed")
+	}
 }
 
 func TestTimeoutSinceRoomsExitCodesAndStdinParsing(t *testing.T) {
@@ -323,6 +369,44 @@ func TestReadAndClearValidationUnit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, errText := run(tc.fn, tc.args...)
+			if code != 1 {
+				t.Fatalf("%s: expected exit 1, got %d (stderr=%q)", tc.name, code, errText)
+			}
+		})
+	}
+
+	// F02: ALCHAT_DIRECT_BROKER must fail closed on disallowed commands (clear, leave, status)
+	// and when --peer is omitted.
+	runWithEnv := func(fn func([]string, IO) int, env map[string]string, args ...string) (int, string) {
+		var out, errBuf bytes.Buffer
+		nonTTY := false
+		code := fn(args, IO{
+			Stdout: &out,
+			Stderr: &errBuf,
+			LookupEnv: func(k string) (string, bool) {
+				v, ok := env[k]
+				return v, ok
+			},
+			IsStdinTTY: func() bool { return false },
+			StdoutTTY:  &nonTTY,
+		})
+		return code, errBuf.String()
+	}
+	directEnv := map[string]string{"ALCHAT_DIRECT_BROKER": "/tmp/alchat-disallowed-brk.sock"}
+	for _, tc := range []struct {
+		name string
+		fn   func([]string, IO) int
+		args []string
+	}{
+		{"rooms_no_peer", RunRooms, []string{}},
+		{"leave_disallowed", RunLeave, []string{"--room", "r", "--from", "a"}},
+		{"clear_no_peer", RunClear, []string{"--room", "r"}},
+		{"clear_with_peer", RunClear, []string{"--room", "r", "--peer", "peer-b"}},
+		{"status_no_peer", RunStatus, []string{}},
+		{"status_with_peer", RunStatus, []string{"--peer", "peer-b"}},
+	} {
+		t.Run("env_direct_broker_"+tc.name, func(t *testing.T) {
+			code, errText := runWithEnv(tc.fn, directEnv, tc.args...)
 			if code != 1 {
 				t.Fatalf("%s: expected exit 1, got %d (stderr=%q)", tc.name, code, errText)
 			}

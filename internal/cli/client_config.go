@@ -48,7 +48,7 @@ func registerClientFlags(fs *flag.FlagSet, v *clientFlagValues, includePeer bool
 	fs.BoolVar(&v.humanFlag, "human", false, "Emit concise human-readable output")
 	if includePeer {
 		fs.StringVar(&v.peer, "peer", "", "Target remote ndx-ip peer alias or ndi:... (M3)")
-		fs.StringVar(&v.directBroker, "direct-broker", "", "Secondary daemonless ndx-netd /broker/v1/* socket path (requires --peer, M3)")
+		fs.StringVar(&v.directBroker, "direct-broker", "", "Secondary daemonless ndx-netd /broker/v1/* socket path (requires --peer, env: ALCHAT_DIRECT_BROKER)")
 	}
 }
 
@@ -128,7 +128,6 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 		socketPath:      sockPath,
 		insecureNoAuth:  false,
 		peer:            strings.TrimSpace(v.peer),
-		directBroker:    strings.TrimSpace(v.directBroker),
 		ndxReadService:  config.DefaultNDXReadService,
 		ndxWriteService: config.DefaultNDXWriteService,
 		format:          format,
@@ -282,6 +281,9 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 			res.peers[k] = val
 		}
 	}
+	if envDirectBroker := strings.TrimSpace(ioCfg.getenv("ALCHAT_DIRECT_BROKER")); envDirectBroker != "" {
+		res.directBroker = envDirectBroker
+	}
 
 	// Layer 3: explicit CLI flags (highest precedence).
 	if setFlags["config-dir"] {
@@ -297,6 +299,9 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	if setFlags["insecure-no-auth"] {
 		res.insecureNoAuth = v.insecureNoAuth
 	}
+	if setFlags["direct-broker"] {
+		res.directBroker = strings.TrimSpace(v.directBroker)
+	}
 
 	cleanSock, err := uds.ValidateSocketPath(res.socketPath, ioCfg.IsWSL2)
 	if err != nil {
@@ -305,7 +310,7 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	res.socketPath = cleanSock
 	if res.directBroker != "" {
 		if res.peer == "" {
-			return resolvedClientConfig{}, errors.New("--direct-broker requires --peer")
+			return resolvedClientConfig{}, errors.New("--direct-broker / ALCHAT_DIRECT_BROKER requires --peer")
 		}
 		cleanBroker, err := uds.ValidateSocketPath(res.directBroker, ioCfg.IsWSL2)
 		if err != nil {

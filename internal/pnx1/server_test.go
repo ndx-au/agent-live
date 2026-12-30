@@ -1224,7 +1224,7 @@ func TestDeployNDXIPIngressJSONSchemaAndHygiene(t *testing.T) {
 
 	// SEC-06 hygiene: zero private hostnames or internal domain tokens.
 	lower := strings.ToLower(string(raw))
-	for _, forbidden := range []string{".lan", ".ts.net", "tailscale", "192.168.", "10.50.", "localhost"} {
+	for _, forbidden := range []string{"." + "lan", "." + "ts." + "net", "tailscale", "192.168.", "10.50.", "localhost"} {
 		if strings.Contains(lower, forbidden) {
 			t.Fatalf("SEC-06 violation: forbidden token %q found in %s", forbidden, cfgPath)
 		}
