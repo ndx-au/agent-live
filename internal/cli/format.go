@@ -496,25 +496,39 @@ type clearOutputJSON struct {
 	ClearedMessages uint64 `json:"cleared_messages"`
 }
 
+// ClientStatusJSON reports non-secret local client identity selection and
+// unlock-source classifications on `alchat status` (FR-42, SEC-05, SEC-07).
+// It is kept structurally separate from server-verified authorization and
+// registry truth and never discloses passphrases, credential file paths, or
+// raw runtime marker environment values.
+type ClientStatusJSON struct {
+	KeyID        string       `json:"key_id,omitempty"`
+	KeySource    KeySource    `json:"key_source"`
+	From         string       `json:"from,omitempty"`
+	FromSource   FromSource   `json:"from_source"`
+	UnlockSource UnlockSource `json:"unlock_source"`
+}
+
 type statusOutputJSON struct {
-	Status             string   `json:"status"`
-	Version            string   `json:"version"`
-	EpochID            string   `json:"epoch_id"`
-	AuthRequired       bool     `json:"auth_required"`
-	AuthMode           string   `json:"auth_mode"`
-	Endpoints          []string `json:"endpoints"`
-	ActiveRooms        uint32   `json:"active_rooms"`
-	BufferedMessages   uint64   `json:"buffered_messages"`
-	BufferedBytes      uint64   `json:"buffered_bytes"`
-	ActiveWaiters      uint32   `json:"active_waiters"`
-	ActivePeers        uint32   `json:"active_peers"`
-	EvictionsTotal     uint64   `json:"evictions_total"`
-	DedupHitsTotal     uint64   `json:"dedup_hits_total"`
-	UptimeMS           uint64   `json:"uptime_ms"`
-	HeapAllocBytes     uint64   `json:"heap_alloc_bytes"`
-	RegistryGeneration uint64   `json:"registry_generation"`
-	RegistryHash       string   `json:"registry_hash"`
-	RegistryLoadedAt   string   `json:"registry_loaded_at"`
+	Status             string            `json:"status"`
+	Version            string            `json:"version"`
+	EpochID            string            `json:"epoch_id"`
+	AuthRequired       bool              `json:"auth_required"`
+	AuthMode           string            `json:"auth_mode"`
+	Endpoints          []string          `json:"endpoints"`
+	ActiveRooms        uint32            `json:"active_rooms"`
+	BufferedMessages   uint64            `json:"buffered_messages"`
+	BufferedBytes      uint64            `json:"buffered_bytes"`
+	ActiveWaiters      uint32            `json:"active_waiters"`
+	ActivePeers        uint32            `json:"active_peers"`
+	EvictionsTotal     uint64            `json:"evictions_total"`
+	DedupHitsTotal     uint64            `json:"dedup_hits_total"`
+	UptimeMS           uint64            `json:"uptime_ms"`
+	HeapAllocBytes     uint64            `json:"heap_alloc_bytes"`
+	RegistryGeneration uint64            `json:"registry_generation"`
+	RegistryHash       string            `json:"registry_hash"`
+	RegistryLoadedAt   string            `json:"registry_loaded_at"`
+	Client             *ClientStatusJSON `json:"client"`
 }
 
 func validateWaitExitFlags(strictExit bool, timeoutExitSet bool, timeoutExitCode int) error {

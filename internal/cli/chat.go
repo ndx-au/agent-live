@@ -496,7 +496,7 @@ func RunSay(args []string, ioCfg IO) int {
 	)
 	registerClientFlags(fs, &common, true)
 	fs.StringVar(&room, "room", "", "Target room slug (required)")
-	fs.StringVar(&from, "from", "", "Sender handle (required, or set ALCHAT_FROM)")
+	fs.StringVar(&from, "from", "", "Sender handle (env: ALCHAT_FROM; default: authenticated local key_id)")
 	fs.StringVar(&to, "to", "", "Optional target peer handle")
 	fs.StringVar(&kindStr, "kind", "chat", "Message kind: chat, question, decision, status, or handoff")
 	fs.Uint64Var(&replyTo, "reply-to", 0, "Optional sequence number being replied to")
@@ -528,7 +528,7 @@ func RunSay(args []string, ioCfg IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat say: --room: %s\n", SanitizeError(err))
 		return 1
 	}
-	fromHandle, err := resolveFromHandle(setFlags["from"], from, ioCfg)
+	fromHandle, _, err := resolveFromHandle(setFlags["from"], from, cfg, ioCfg)
 	if err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat say: %s\n", SanitizeError(err))
 		return 1
@@ -644,7 +644,7 @@ func RunWait(args []string, ioCfg IO) int {
 	registerClientFlags(fs, &common, true)
 	fs.StringVar(&room, "room", "", "Single room slug to wait on")
 	fs.StringVar(&roomsCSV, "rooms", "", "Comma-separated room slugs for multi-room wait")
-	fs.StringVar(&from, "from", "", "Waiter handle (required, or set ALCHAT_FROM)")
+	fs.StringVar(&from, "from", "", "Waiter handle (env: ALCHAT_FROM; default: authenticated local key_id)")
 	fs.StringVar(&sinceStr, "since", "", "Starting sequence: 0, <N>, or latest")
 	fs.StringVar(&cursorFile, "cursor-file", "", "Workspace-owned atomic JSON cursor file (mode 0600)")
 	fs.StringVar(&epoch, "epoch", "", "Expected daemon epoch_id")
@@ -684,7 +684,7 @@ func RunWait(args []string, ioCfg IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %s\n", SanitizeError(err))
 		return 1
 	}
-	fromHandle, err := resolveFromHandle(setFlags["from"], from, ioCfg)
+	fromHandle, _, err := resolveFromHandle(setFlags["from"], from, cfg, ioCfg)
 	if err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat wait: %s\n", SanitizeError(err))
 		return 1
@@ -828,7 +828,7 @@ func RunAsk(args []string, ioCfg IO) int {
 	)
 	registerClientFlags(fs, &common, true)
 	fs.StringVar(&room, "room", "", "Target room slug (required)")
-	fs.StringVar(&from, "from", "", "Sender/waiter handle (required, or set ALCHAT_FROM)")
+	fs.StringVar(&from, "from", "", "Sender/waiter handle (env: ALCHAT_FROM; default: authenticated local key_id)")
 	fs.StringVar(&to, "to", "", "Optional target peer handle")
 	fs.StringVar(&kindStr, "kind", "question", "Message kind: chat, question, decision, status, or handoff")
 	fs.Uint64Var(&replyTo, "reply-to", 0, "Optional sequence number being replied to")
@@ -890,7 +890,7 @@ func RunAsk(args []string, ioCfg IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat ask: --room: %s\n", SanitizeError(err))
 		return 1
 	}
-	fromHandle, err := resolveFromHandle(setFlags["from"], from, ioCfg)
+	fromHandle, _, err := resolveFromHandle(setFlags["from"], from, cfg, ioCfg)
 	if err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat ask: %s\n", SanitizeError(err))
 		return 1
@@ -981,6 +981,8 @@ func RunAsk(args []string, ioCfg IO) int {
 	}
 	if setFlags["key"] {
 		recoveryOpts.KeyID = strings.TrimSpace(common.keyID)
+	} else if cfg.hasAuthenticatedLocalKey() {
+		recoveryOpts.KeyID = cfg.keyID
 	}
 	if setFlags["insecure-no-auth"] && common.insecureNoAuth {
 		recoveryOpts.InsecureNoAuth = true
@@ -1196,7 +1198,7 @@ func RunWatch(args []string, ioCfg IO) int {
 	registerClientFlags(fs, &common, true)
 	fs.StringVar(&room, "room", "", "Single room slug to watch")
 	fs.StringVar(&roomsCSV, "rooms", "", "Comma-separated room slugs for multi-room watch")
-	fs.StringVar(&from, "from", "", "Watcher handle (required, or set ALCHAT_FROM)")
+	fs.StringVar(&from, "from", "", "Watcher handle (env: ALCHAT_FROM; default: authenticated local key_id)")
 	fs.StringVar(&sinceStr, "since", "", "Starting sequence: 0, <N>, or latest")
 	fs.StringVar(&cursorFile, "cursor-file", "", "Workspace-owned atomic JSON cursor file (mode 0600)")
 	fs.StringVar(&epoch, "epoch", "", "Expected daemon epoch_id")
@@ -1228,7 +1230,7 @@ func RunWatch(args []string, ioCfg IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat watch: %s\n", SanitizeError(err))
 		return 1
 	}
-	fromHandle, err := resolveFromHandle(setFlags["from"], from, ioCfg)
+	fromHandle, _, err := resolveFromHandle(setFlags["from"], from, cfg, ioCfg)
 	if err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat watch: %s\n", SanitizeError(err))
 		return 1
@@ -1776,7 +1778,7 @@ func RunLeave(args []string, ioCfg IO) int {
 	)
 	registerClientFlags(fs, &common, false)
 	fs.StringVar(&room, "room", "", "Target room slug (required)")
-	fs.StringVar(&from, "from", "", "Handle to clear presence for (required, or set ALCHAT_FROM)")
+	fs.StringVar(&from, "from", "", "Handle to clear presence for (env: ALCHAT_FROM; default: authenticated local key_id)")
 
 	if help, ok := parseSubcommandFlags(fs, args, "leave", ioCfg); !ok {
 		if help {
@@ -1801,7 +1803,7 @@ func RunLeave(args []string, ioCfg IO) int {
 		fmt.Fprintf(ioCfg.Stderr, "alchat leave: --room: %s\n", SanitizeError(err))
 		return 1
 	}
-	fromHandle, err := resolveFromHandle(setFlags["from"], from, ioCfg)
+	fromHandle, _, err := resolveFromHandle(setFlags["from"], from, cfg, ioCfg)
 	if err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat leave: %s\n", SanitizeError(err))
 		return 1
@@ -1993,6 +1995,7 @@ func RunStatus(args []string, ioCfg IO) int {
 	}
 
 	endpoints := append([]string{}, resp.GetEndpoints()...)
+	clientDiag := buildStatusClientDiagnostics(cfg, conn, ioCfg)
 	out := statusOutputJSON{
 		Status:             "ok",
 		Version:            resp.GetVersion(),
@@ -2012,6 +2015,7 @@ func RunStatus(args []string, ioCfg IO) int {
 		RegistryGeneration: resp.GetRegistryGeneration(),
 		RegistryHash:       resp.GetRegistryHash(),
 		RegistryLoadedAt:   resp.GetRegistryLoadedAt(),
+		Client:             clientDiag,
 	}
 	if cfg.format == FormatHuman {
 		cleanEndpoints := make([]string, len(out.Endpoints))
@@ -2031,6 +2035,21 @@ func RunStatus(args []string, ioCfg IO) int {
 			out.ActiveRooms, out.BufferedMessages, out.BufferedBytes, out.ActiveWaiters, out.ActivePeers)
 		fmt.Fprintf(ioCfg.Stdout, "  evictions=%d dedup_hits=%d uptime_ms=%d heap_bytes=%d\n",
 			out.EvictionsTotal, out.DedupHitsTotal, out.UptimeMS, out.HeapAllocBytes)
+		clientKey := "-"
+		if out.Client.KeyID != "" {
+			clientKey = sanitizeTerminalInline(out.Client.KeyID)
+		}
+		clientFrom := "-"
+		if out.Client.From != "" {
+			clientFrom = sanitizeTerminalInline(out.Client.From)
+		}
+		fmt.Fprintf(ioCfg.Stdout, "  client (local selection): key_id=%s (source=%s) from=%s (source=%s) unlock=%s\n",
+			clientKey,
+			sanitizeTerminalInline(string(out.Client.KeySource)),
+			clientFrom,
+			sanitizeTerminalInline(string(out.Client.FromSource)),
+			sanitizeTerminalInline(string(out.Client.UnlockSource)),
+		)
 		return 0
 	}
 	if err := writeJSON(ioCfg.Stdout, out); err != nil {

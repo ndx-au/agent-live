@@ -20,6 +20,7 @@ import (
 	"github.com/ndx-au/agent-live/internal/brokerclient"
 	"github.com/ndx-au/agent-live/internal/config"
 	"github.com/ndx-au/agent-live/internal/grpcserver"
+	"github.com/ndx-au/agent-live/internal/hub"
 	"github.com/ndx-au/agent-live/internal/uds"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -58,7 +59,7 @@ func registerClientFlags(fs *flag.FlagSet, v *clientFlagValues, includePeer bool
 	fs.StringVar(&v.configPath, "config", "", "Path to optional JSON config file")
 	fs.StringVar(&v.configDir, "config-dir", "", "Config/keystore directory (default: ~/.config/alchat)")
 	fs.StringVar(&v.socket, "socket", "", "AF_UNIX socket path (default: platform alchat socket)")
-	fs.StringVar(&v.keyID, "key", "", "Ed25519 harness key ID to sign requests (env: ALCHAT_KEY)")
+	fs.StringVar(&v.keyID, "key", "", "Ed25519 harness key ID to sign requests (env: ALCHAT_KEY; default: qualified runtime harness)")
 	fs.BoolVar(&v.insecureNoAuth, "insecure-no-auth", false, "Connect without Ed25519 signing (for local --insecure-no-auth daemons only)")
 	fs.BoolVar(&v.jsonFlag, "json", false, "Emit machine-readable JSON output")
 	fs.BoolVar(&v.humanFlag, "human", false, "Emit concise human-readable output")
@@ -72,6 +73,8 @@ type resolvedClientConfig struct {
 	configDir       string
 	socketPath      string
 	keyID           string
+	keySource       KeySource
+	keyResolveErr   error
 	insecureNoAuth  bool
 	peer            string
 	directBroker    string
@@ -79,6 +82,10 @@ type resolvedClientConfig struct {
 	ndxWriteService string
 	peers           map[string]string
 	format          OutputFormat
+}
+
+func (c resolvedClientConfig) hasAuthenticatedLocalKey() bool {
+	return !c.insecureNoAuth && c.directBroker == "" && c.keyID != ""
 }
 
 // jsonClientConfig reads only client-relevant fields from shared config.json,
@@ -97,6 +104,7 @@ type jsonClientConfig struct {
 }
 
 func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO) (resolvedClientConfig, error) {
+	ioCfg = ioCfg.normalize()
 	format, err := resolveOutputFormat(v.jsonFlag, v.humanFlag, ioCfg.stdoutIsTTY())
 	if err != nil {
 		return resolvedClientConfig{}, err
@@ -174,6 +182,7 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	res := resolvedClientConfig{
 		configDir:       cfgDir,
 		socketPath:      sockPath,
+		keySource:       KeySourceNone,
 		insecureNoAuth:  false,
 		peer:            resolvedPeer,
 		ndxReadService:  config.DefaultNDXReadService,
@@ -272,7 +281,8 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	if envSock := strings.TrimSpace(ioCfg.getenv("ALCHAT_SOCKET")); envSock != "" {
 		res.socketPath = envSock
 	}
-	envKey := strings.TrimSpace(ioCfg.getenv("ALCHAT_KEY"))
+	rawEnvKey, envKeyPresent := ioCfg.LookupEnv("ALCHAT_KEY")
+	envKey := strings.TrimSpace(rawEnvKey)
 	envAuth := strings.TrimSpace(ioCfg.getenv("ALCHAT_AUTH"))
 	envInsec := strings.TrimSpace(ioCfg.getenv("ALCHAT_INSECURE_NO_AUTH"))
 
@@ -297,8 +307,20 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	if envKey != "" && hasEnvInsec && envInsecVal {
 		return resolvedClientConfig{}, errors.New("conflicting env: ALCHAT_KEY cannot be combined with ALCHAT_INSECURE_NO_AUTH=true")
 	}
-	if envKey != "" {
+	cliOverridesEnvKey := setFlags["key"] || (setFlags["insecure-no-auth"] && v.insecureNoAuth)
+	if envKeyPresent && !cliOverridesEnvKey {
+		if envKey == "" {
+			return resolvedClientConfig{}, errors.New("ALCHAT_KEY must be non-empty (unset ALCHAT_KEY or provide a valid key ID)")
+		}
+		if err := auth.ValidateKeyID(envKey); err != nil {
+			return resolvedClientConfig{}, fmt.Errorf("ALCHAT_KEY: %w", err)
+		}
 		res.keyID = envKey
+		res.keySource = KeySourceEnv
+		res.insecureNoAuth = false
+	} else if envKey != "" {
+		res.keyID = envKey
+		res.keySource = KeySourceEnv
 		res.insecureNoAuth = false
 	}
 	if envAuth != "" {
@@ -341,11 +363,21 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 		res.socketPath = strings.TrimSpace(v.socket)
 	}
 	if setFlags["key"] {
-		res.keyID = strings.TrimSpace(v.keyID)
+		trimmedKey := strings.TrimSpace(v.keyID)
+		if err := auth.ValidateKeyID(trimmedKey); err != nil {
+			return resolvedClientConfig{}, fmt.Errorf("--key: %w", err)
+		}
+		res.keyID = trimmedKey
+		res.keySource = KeySourceFlag
 		res.insecureNoAuth = false
 	}
 	if setFlags["insecure-no-auth"] {
 		res.insecureNoAuth = v.insecureNoAuth
+	}
+	if res.insecureNoAuth {
+		res.keyID = ""
+		res.keySource = KeySourceNone
+		res.keyResolveErr = nil
 	}
 	if setFlags["direct-broker"] || cliDirectBroker != "" {
 		res.directBroker = cliDirectBroker
@@ -372,6 +404,20 @@ func resolveClientConfig(v clientFlagValues, setFlags map[string]bool, ioCfg IO)
 	if err := config.ValidateServiceName(res.ndxWriteService); err != nil {
 		return resolvedClientConfig{}, err
 	}
+
+	// FR-42: Resolve local key identity from empirically qualified standalone
+	// harness runtime markers ONLY when authenticated local mode is active
+	// (never under --insecure-no-auth or independent --direct-broker) and no
+	// explicit --key or ALCHAT_KEY was provided.
+	if !res.insecureNoAuth && res.directBroker == "" && res.keyID == "" {
+		rtKeyID, rtErr := ResolveRuntimeHarnessKey(res.configDir, ioCfg.LookupEnv)
+		if rtErr != nil {
+			res.keyResolveErr = rtErr
+		} else if rtKeyID != "" {
+			res.keyID = rtKeyID
+			res.keySource = KeySourceRuntime
+		}
+	}
 	return res, nil
 }
 
@@ -392,18 +438,87 @@ func loadClientJSONConfig(path string) (*jsonClientConfig, error) {
 	return &jc, nil
 }
 
-func resolveFromHandle(flagSet bool, flagVal string, ioCfg IO) (string, error) {
+func resolveFromHandle(flagSet bool, flagVal string, cfg resolvedClientConfig, ioCfg IO) (string, FromSource, error) {
+	ioCfg = ioCfg.normalize()
 	if flagSet {
 		trimmed := strings.TrimSpace(flagVal)
 		if trimmed == "" {
-			return "", errors.New("--from must be non-empty")
+			return "", FromSourceNone, errors.New("--from must be non-empty")
 		}
-		return trimmed, nil
+		if err := hub.ValidateHandle("from", trimmed); err != nil {
+			return "", FromSourceNone, fmt.Errorf("--from: %w", err)
+		}
+		return trimmed, FromSourceFlag, nil
 	}
-	if envFrom := strings.TrimSpace(ioCfg.getenv("ALCHAT_FROM")); envFrom != "" {
-		return envFrom, nil
+	if rawEnv, ok := ioCfg.LookupEnv("ALCHAT_FROM"); ok {
+		trimmed := strings.TrimSpace(rawEnv)
+		if trimmed == "" {
+			return "", FromSourceNone, errors.New("ALCHAT_FROM must be non-empty (unset ALCHAT_FROM or provide a valid handle)")
+		}
+		if err := hub.ValidateHandle("from", trimmed); err != nil {
+			return "", FromSourceNone, fmt.Errorf("ALCHAT_FROM: %w", err)
+		}
+		return trimmed, FromSourceEnv, nil
 	}
-	return "", errors.New("--from (or ALCHAT_FROM) is required")
+	if cfg.hasAuthenticatedLocalKey() {
+		if err := hub.ValidateHandle("from", cfg.keyID); err != nil {
+			return "", FromSourceNone, fmt.Errorf("default --from from key_id %q: %w", cfg.keyID, err)
+		}
+		return cfg.keyID, FromSourceKeyID, nil
+	}
+	if !cfg.insecureNoAuth && cfg.directBroker == "" && cfg.keyResolveErr != nil {
+		return "", FromSourceNone, cfg.keyResolveErr
+	}
+	return "", FromSourceNone, errors.New("--from (or ALCHAT_FROM) is required")
+}
+
+// resolveStatusFromPreview reports how a client sender/presence handle would
+// resolve for the current environment in `alchat status` without mutating
+// behavior or disclosing invalid/raw environment strings (FR-42, SEC-05).
+func resolveStatusFromPreview(cfg resolvedClientConfig, ioCfg IO) (string, FromSource) {
+	ioCfg = ioCfg.normalize()
+	if rawEnv, ok := ioCfg.LookupEnv("ALCHAT_FROM"); ok {
+		trimmed := strings.TrimSpace(rawEnv)
+		if trimmed != "" && hub.ValidateHandle("from", trimmed) == nil {
+			return trimmed, FromSourceEnv
+		}
+		// Explicitly empty or invalid ALCHAT_FROM would fail closed on chat commands.
+		return "", FromSourceNone
+	}
+	if cfg.hasAuthenticatedLocalKey() && hub.ValidateHandle("from", cfg.keyID) == nil {
+		return cfg.keyID, FromSourceKeyID
+	}
+	return "", FromSourceNone
+}
+
+func buildStatusClientDiagnostics(cfg resolvedClientConfig, conn *chatConn, ioCfg IO) *ClientStatusJSON {
+	keySource := cfg.keySource
+	if keySource == "" {
+		keySource = KeySourceNone
+	}
+	keyID := ""
+	if cfg.hasAuthenticatedLocalKey() {
+		keyID = cfg.keyID
+	} else {
+		keySource = KeySourceNone
+	}
+
+	from, fromSource := resolveStatusFromPreview(cfg, ioCfg)
+
+	unlockSource := UnlockSourceNone
+	if conn != nil && conn.unlockSource != "" {
+		unlockSource = conn.unlockSource
+	} else if !cfg.insecureNoAuth && cfg.directBroker == "" {
+		unlockSource = ClassifyUnlockSource(cfg.configDir, false, ioCfg)
+	}
+
+	return &ClientStatusJSON{
+		KeyID:        keyID,
+		KeySource:    keySource,
+		From:         from,
+		FromSource:   fromSource,
+		UnlockSource: unlockSource,
+	}
 }
 
 func rejectRemotePeerStatus(peer, directBroker string) error {
@@ -417,6 +532,7 @@ type chatConn struct {
 	cc           *grpc.ClientConn
 	client       agentlivev1.ChatServiceClient
 	kp           *auth.KeyPair
+	unlockSource UnlockSource
 	brokerClient *brokerclient.Client
 	directProxy  *grpcserver.BrokerProxy
 }
@@ -454,16 +570,24 @@ func dialChat(cfg resolvedClientConfig, ioCfg IO) (*chatConn, error) {
 		}
 		return &chatConn{
 			client:       &directBrokerChatClient{proxy: proxy},
+			unlockSource: UnlockSourceNone,
 			brokerClient: bc,
 			directProxy:  proxy,
 		}, nil
 	}
 
-	var kp *auth.KeyPair
+	var (
+		kp           *auth.KeyPair
+		unlockSource = UnlockSourceNone
+	)
 	if !cfg.insecureNoAuth {
-		if cfg.keyID == "" {
-			return nil, errors.New("authentication required: specify --key <key_id> or ALCHAT_KEY (or pass --insecure-no-auth for an unauthenticated local daemon)")
+		if cfg.keyResolveErr != nil {
+			return nil, cfg.keyResolveErr
 		}
+		if cfg.keyID == "" {
+			return nil, errors.New("authentication required: no --key, ALCHAT_KEY, or qualified runtime harness identity found; specify --key <key_id> or ALCHAT_KEY (or pass --insecure-no-auth for an unauthenticated local daemon)")
+		}
+		unlockSource = ClassifyUnlockSource(cfg.configDir, false, ioCfg)
 		unlocked, err := UnlockKey(cfg.configDir, cfg.keyID, ioCfg)
 		if err != nil {
 			return nil, fmt.Errorf("unlock key %q: %w", cfg.keyID, err)
@@ -479,9 +603,10 @@ func dialChat(cfg resolvedClientConfig, ioCfg IO) (*chatConn, error) {
 		return nil, fmt.Errorf("dial %q: %w", cfg.socketPath, err)
 	}
 	return &chatConn{
-		cc:     cc,
-		client: agentlivev1.NewChatServiceClient(cc),
-		kp:     kp,
+		cc:           cc,
+		client:       agentlivev1.NewChatServiceClient(cc),
+		kp:           kp,
+		unlockSource: unlockSource,
 	}, nil
 }
 
