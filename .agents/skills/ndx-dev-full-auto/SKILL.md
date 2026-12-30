@@ -32,7 +32,7 @@ The user's explicit invocation of `ndx-dev-full-auto` requests and authorizes th
 ## 1. Preflight and enter Goal Mode
 
 1. **Verify project-root `ROADMAP.md`:** Confirm `ROADMAP.md` exists at the selected workflow root (repository root by default) and contains defined phases (`P00`, `P01`, ...). If `ROADMAP.md` is missing or contains no planned phases, **stop immediately** — do not invent a roadmap.
-2. **Load authoritative context:** Read `AGENTS.md`, the PRD, `ROADMAP.md`, `ROADMAP.state.json` (if present), `docs/decisions/`, and recent `.progress/` entries. Confirm git remote, NDX Agent commit/signing identity (`agents@ndx.video`), and GitHub CLI identity (`ndx-agent` where configured; never use a personal account).
+2. **Load authoritative context:** Read `AGENTS.md`, the PRD, `ROADMAP.md`, `ROADMAP.state.json` (if present), `docs/decisions/`, and recent `.progress/` entries. Confirm git remote, the configured agent commit/signing identity, and the configured non-personal GitHub CLI automation identity (never use a personal account).
 3. **Arm Goal Mode immediately:**
    - If the harness provides `CreateGoal` (per the `goal` skill), call `CreateGoal` **once** with a concrete objective covering full-roadmap traversal across all phases in `ROADMAP.md` using subagents (`ndx-compose-workslices` → `ndx-phase-exec` → `ndx-verify-phase`), aggressive initiative around blockers, the 2-pass cap on `phase-fix-Pxx.md`, final `ROADMAP.state.json` reconciliation, and writing `full-auto-exit.md`.
    - If `CreateGoal` is unavailable in the active harness, declare the durable full-auto objective explicitly in your run tracker and begin the first concrete unit of work in the same turn without pausing.
@@ -75,7 +75,7 @@ Do **not** stop the run when a slice, gate, or phase hits a blocker. Act aggress
    - Where helpful, build clean interfaces, fakes/mocks, unit/integration test harnesses, CLI/daemon/MCP layers, companion skills, packaging scripts, or ADRs so human follow-up only has to resolve the truly external/unresolvable blockers.
    - Re-evaluate earlier blocked slices whenever later landed work resolves an internal dependency (without exceeding the 2-pass fix cap per phase).
 3. **Non-negotiable integrity guardrails (initiative never means cheating):**
-   - Never close an unverified GitHub issue, fabricate evidence, skip/weaken lints or known-bad controls, commit unsigned, bypass access/permission checks, or switch away from `ndx-agent`.
+   - Never close an unverified GitHub issue, fabricate evidence, skip/weaken lints or known-bad controls, commit unsigned, bypass access/permission checks, or switch away from the configured non-personal GitHub automation identity.
    - Never mark an incomplete phase `complete: true` in `ROADMAP.state.json` or delete a `phase-fix-<PHASE>.md` that still has open findings or unclosed issues.
    - Stop only when **every** phase in `ROADMAP.md` is either `PHASE_CLEAN` or has zero remaining unblocked, verifiable workslice actions left to pursue.
 

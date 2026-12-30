@@ -48,7 +48,7 @@ For partial work or an editor switch, leave an issue comment with branch/worktre
 
 At slice completion, inspect staged changes and publish scoped implementation, checks, documentation, derived state and progress under the repository's branch and PR policy. Keep the tested revision in the issue when a later commit records closure. Rerun affected checks after code changes. Confirm the remote revision. On publication failure retain local commits and report the error and recovery action.
 
-For agent commits and tags, use the default shell's NDX Agent identity (`agents@ndx.au`) and its configured SSH signing key. Preserve signing and identity settings. Verify the author, committer and signature before pushing. Respect branch protection and shared history.
+For agent commits and tags, use the default shell's configured agent Git identity and SSH signing key. Preserve signing and identity settings. Verify the author, committer and signature before pushing. Respect branch protection and shared history.
 
 End a handover or completion summary with the next eligible slice and rationale, the action needed to unblock it, or the next phase-entry step. Create a harness phase goal only on explicit request. Its completion requires all mapped slices and integrated gates.
 

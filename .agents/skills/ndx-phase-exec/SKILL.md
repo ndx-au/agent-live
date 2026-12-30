@@ -34,7 +34,7 @@ Check these in order before modifying files, branches, or issues:
 Once all three guards pass:
 
 1. Read the project's `AGENTS.md`, authoritative PRD, `ROADMAP.md`, relevant `docs/decisions/` ADRs, recent `.progress/` entries, and `ROADMAP.state.json` (if present).
-2. Confirm repository git state, branch/PR policy, effective NDX Agent author/committer identity and SSH signing (`agents@ndx.video`), and GitHub CLI identity (`ndx-agent` where configured; never fall back to a personal account). Check the effective shell `GIT_AUTHOR_*`/`GIT_COMMITTER_*` and signing configuration, not just `git config user.*`: shell overrides can make the configured personal identity misleading.
+2. Confirm repository git state, branch/PR policy, the effective configured agent author/committer identity and SSH signing, and the configured non-personal GitHub CLI automation identity (never fall back to a personal account). Check the effective shell `GIT_AUTHOR_*`/`GIT_COMMITTER_*` and signing configuration, not just `git config user.*`: shell overrides can make the configured personal identity misleading.
 3. Perform a complete live fetch of all mapped `<PHASE>-Snn` issues (state, state reason, body, comments, dependencies). Check whether predecessor phase gates are satisfied; if unmet prerequisites block specific slices, record the blocker clearly rather than ignoring it.
 4. Detect execution mode:
    - **First run (default — no `phase-fix-<PHASE>.md` at the selected workflow root):** Execute open `<PHASE>-Snn` workslices in topological dependency order starting from the earliest eligible slice.
