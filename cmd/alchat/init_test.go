@@ -529,6 +529,13 @@ func TestInitRelativeConfigDirResolvedAbsoluteRealBinary(t *testing.T) {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
+	// The child process resolves its CWD via os.Getwd(), which returns the
+	// symlink-free path (for example /private/var/... on darwin where /var is
+	// a symlink). Canonicalize workDir so expectations match on every OS.
+	canonWorkDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%s): %v", workDir, err)
+	}
 
 	passFile := filepath.Join(dir, "pass.txt")
 	if err := os.WriteFile(passFile, []byte("SYNTH_REL_E2E_PASS_5566\n"), 0o600); err != nil {
@@ -560,7 +567,7 @@ func TestInitRelativeConfigDirResolvedAbsoluteRealBinary(t *testing.T) {
 		t.Fatalf("parse JSON stdout: %v\n%s", err, stdout.String())
 	}
 
-	wantCfg := filepath.Join(workDir, "relcfg")
+	wantCfg := filepath.Join(canonWorkDir, "relcfg")
 	if !filepath.IsAbs(res.ConfigDir) || res.ConfigDir != wantCfg {
 		t.Fatalf("res.ConfigDir = %q, want absolute %q", res.ConfigDir, wantCfg)
 	}
@@ -657,7 +664,7 @@ func TestInitRelativeConfigDirResolvedAbsoluteRealBinary(t *testing.T) {
 	if err := json.Unmarshal(envOut.Bytes(), &envRes); err != nil {
 		t.Fatalf("parse env JSON stdout: %v\n%s", err, envOut.String())
 	}
-	wantEnvCfg := filepath.Join(workDir, "envrelcfg")
+	wantEnvCfg := filepath.Join(canonWorkDir, "envrelcfg")
 	if envRes.ConfigDir != wantEnvCfg {
 		t.Fatalf("envRes.ConfigDir = %q, want %q", envRes.ConfigDir, wantEnvCfg)
 	}
