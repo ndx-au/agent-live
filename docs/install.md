@@ -294,7 +294,8 @@ Immediately after binding its `AF_UNIX` listener, `alchat serve` on OpenBSD rest
 - **`unveil(2)` rules:**
   - `<config-dir>` (`"r"`) and `<config-dir>/authorized_keys.json` (`"r"`) when Ed25519 auth is enabled (so `rcctl reload alchat` / `SIGHUP` can reload public keys in place).
   - `<config-dir>/keys` (`""`) when present on disk, explicitly denying the daemon access to encrypted private key files.
-  - `<socket-dir>` (`"rwc"`) when daemon-managed (for inode-verified `lstat`/`unlink` on shutdown). When `--http-socket` lives in a different directory, that directory is unveiled `"rwc"` too.
+  - `<socket-dir>` (`"rwc"`) when daemon-managed (for inode-verified `lstat`/`unlink` on shutdown). When `--http-socket` or `--ndx-ingress-socket` lives in a different directory, that directory is unveiled `"rwc"` too.
+  - `--ndx-broker-socket` (`"w"`) when configured, unveiling only that exact `AF_UNIX` broker socket path for outbound `connect(2)` without exposing sibling files in `/run/ndx-netd/`.
   - `unix.UnveilBlock()` locks the filesystem view permanently.
 - **`pledge(2)` promises:**
   - Minimal post-bind set: `"stdio unix rpath cpath flock"` for daemon-managed authenticated UDS mode (`"rpath"` for `SIGHUP` reload and shutdown `lstat`, `"cpath"` for inode-verified socket `unlink`, `"flock"` for releasing the per-socket advisory lock). `"inet"` is added only when `--grpc-listen` or `--http-listen` enables a loopback TCP listener (for example `"stdio unix inet rpath cpath flock"`).
@@ -470,7 +471,7 @@ sudo install -d -o alchat -g alchat -m 0700 /etc/alchat
 
 Run provisioning on an isolated offline workstation (never copy `state.json` or recovery shares onto runtime hosts).
 
-#### Step A — Baseline `ndxctl` Root, Site, Enrollment & Bundle Verification
+#### Step A — Baseline `ndxctl` Root, Site & Node Enrollment
 
 ```bash
 # Build static ndx-ip binaries from github.com/ndx-au/ndx-ip (Go 1.27+)
@@ -490,17 +491,13 @@ PEER_B_NDI="$(ndxctl -dir ./ndx-ca-work/ca enroll site-a peer-b)"
 echo "peer-a=$PEER_A_NDI"
 echo "peer-b=$PEER_B_NDI"
 
-# Baseline Mode 0 default-service grant + offline bundle build & verification smoke check
+# Optional baseline default-service grant (register C1/C2 services in Step B BEFORE building generation 1)
 ndxctl -dir ./ndx-ca-work/ca grant peer-a peer-b
-BUNDLE_BASE="$(ndxctl -dir ./ndx-ca-work/ca bundle build)"
-mkdir -m 0700 ./ndx-ca-work/verifier
-cp ./ndx-ca-work/ca/pin.json ./ndx-ca-work/verifier/pin.json
-ndxctl -dir ./ndx-ca-work/verifier bundle verify "$BUNDLE_BASE"
 ```
 
-#### Step B — Register Separate C1 (`agent-live-read`) and C2 (`agent-live-write`) Grants & Export `device.json`
+#### Step B — Register Separate C1 (`agent-live-read`) and C2 (`agent-live-write`) Grants, Build & Verify Generation 1
 
-`ndxctl grant` authorizes only the default `inventory` C1 service (port `443`). To authorize `alchat`'s capability-separated C1 read (`agent-live-read`, TCP port `7443`, action `read`, consequence `1`) and C2 write (`agent-live-write`, TCP port `7444`, action `post`, consequence `2`) services matching [`deploy/ndx-ip/ingress.json`](../deploy/ndx-ip/ingress.json), register both services and grants via `ndx-ip/enrollment` (`AddServiceSpec` and `GrantServiceSpec`) against `./ndx-ca-work/ca/state.json` and export Mode 0 bundles or Mode 1/2 `OnlineRecords`:
+`ndxctl grant` authorizes only the default `inventory` C1 service (port `443`). To authorize `alchat`'s capability-separated C1 read (`agent-live-read`, TCP port `7443`, action `read`, consequence `1`) and C2 write (`agent-live-write`, TCP port `7444`, action `post`, consequence `2`) services matching [`deploy/ndx-ip/ingress.json`](../deploy/ndx-ip/ingress.json), register both services and grants via `ndx-ip/enrollment` (`AddServiceSpec` and `GrantServiceSpec`) against `./ndx-ca-work/ca/state.json` **before** building the initial generation-1 bundle (so `bundle-1.ndx` matches the initial `ca/pin.json` without a `ROLLBACK: history gap`):
 
 ```go
 // Run on the offline provisioning host against ./ndx-ca-work/ca/state.json
@@ -515,12 +512,21 @@ _ = netw.AddServiceSpec("peer-b", "agent-live-write", 7444, w.Verbs{"post"}, 2, 
 _ = netw.GrantServiceSpec("peer-a", "peer-b", "agent-live-read", w.Verbs{"read"}, 1, now)
 _ = netw.GrantServiceSpec("peer-a", "peer-b", "agent-live-write", w.Verbs{"post"}, 2, now)
 
-// 3a. Mode 0: build signed static bundle-N.ndx
-bundleBytes, _ := netw.Build(now)
+// 3a. Mode 0: persist updated state.json, then build & verify generation-1 bundle-1.ndx
+//     (either via netw.Build(now) or via `ndxctl -dir ./ndx-ca-work/ca bundle build` below)
 
 // 3b. Mode 1 / Mode 2: emit signed online directory records for bootstrap.json
 var zeroPrev w.ID
 onlineRecords, _ := netw.OnlineRecords(w.Mode(1), 1, zeroPrev, nil, now) // or w.Mode(2) for Raft
+```
+
+For Mode 0, build and offline-verify generation-1 `bundle-1.ndx` against the initial `pin.json`:
+
+```bash
+BUNDLE_1="$(ndxctl -dir ./ndx-ca-work/ca bundle build)"
+mkdir -m 0700 ./ndx-ca-work/verifier
+cp ./ndx-ca-work/ca/pin.json ./ndx-ca-work/verifier/pin.json
+ndxctl -dir ./ndx-ca-work/verifier bundle verify "$BUNDLE_1"
 ```
 
 Transfer only each host's private `device.json` (`0600`, owned by `ndx-netd`) plus `bundle-1.ndx` (Mode 0) or mutual TLS client credentials + `CA` (Mode 1/2) over an authenticated channel. Never copy `state.json` off the provisioning host.
@@ -529,7 +535,7 @@ Transfer only each host's private `device.json` (`0600`, owned by `ndx-netd`) pl
 
 ### 10.3 Start `ndx-netd` (and `ndx-ipd` for Mode 1 / Mode 2)
 
-Choose **one** overlay authority mode below:
+Choose **one** overlay authority mode below. In every mode, embed the full `enrollment.Pin` JSON object from `./ndx-ca-work/ca/pin.json` (`Authority`, `Network`, `Directory`, `Prefix`, `Manifest`, `Generation`, plus `OnlineMode: 0|1|2`) in `device.json`'s `"Pin"` field (abbreviated in the snippets below for readability):
 
 #### Mode 0 — Offline Signed Static Bundle
 

@@ -41,6 +41,14 @@ type SandboxConfig struct {
 	// NotifySocket, when set to a filesystem NOTIFY_SOCKET path (leading "/"),
 	// is unveiled with "w" so SendReady / SendStopping can dial unixgram.
 	NotifySocket string
+
+	// BrokerSocket, when set to an absolute AF_UNIX socket path
+	// (--ndx-broker-socket), is unveiled with "w" so outbound ndx-netd
+	// /broker/v1/* calls can connect(2) across a separate socket directory
+	// (for example /run/ndx-netd/broker.sock) after post-bind unveil(2) lock.
+	// On OpenBSD, non-directory unveil entries are tracked by name in their
+	// containing directory and survive broker socket recreation.
+	BrokerSocket string
 }
 
 // SandboxPlan is the deterministic OpenBSD unveil(2) + pledge(2) policy derived
@@ -104,6 +112,9 @@ func BuildOpenBSDSandboxPlan(cfg SandboxConfig) SandboxPlan {
 	}
 	if ns := strings.TrimSpace(cfg.NotifySocket); strings.HasPrefix(ns, "/") {
 		addUnveil(ns, "w")
+	}
+	if bs := strings.TrimSpace(cfg.BrokerSocket); strings.HasPrefix(bs, "/") {
+		addUnveil(bs, "w")
 	}
 
 	promises := []string{"stdio", "unix"}

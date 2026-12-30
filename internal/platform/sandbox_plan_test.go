@@ -90,6 +90,20 @@ func TestOpenBSDSandboxPlanM2TransportMatrix(t *testing.T) {
 				{Path: "/tmp/notify.sock", Perms: "w"},
 			},
 		},
+		{
+			name: "outbound ndx-broker-socket in separate dir unveiled w without inet",
+			mut: func(c *SandboxConfig) {
+				c.BrokerSocket = "/run/ndx-netd/broker.sock"
+			},
+			wantPromises: "stdio unix rpath cpath flock",
+			wantUnveils: []UnveilRule{
+				{Path: "/etc/alchat", Perms: "r"},
+				{Path: "/etc/alchat/authorized_keys.json", Perms: "r"},
+				{Path: "/etc/alchat/keys", Perms: ""},
+				{Path: "/var/run/alchat", Perms: "rwc"},
+				{Path: "/run/ndx-netd/broker.sock", Perms: "w"},
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

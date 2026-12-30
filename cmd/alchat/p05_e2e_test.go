@@ -147,6 +147,40 @@ func TestBuildSandboxConfigM3Ingress(t *testing.T) {
 	}
 }
 
+func TestBuildSandboxConfigM3BrokerSocket(t *testing.T) {
+	dir := shortTestDir(t)
+	primary, err := uds.Listen(uds.ListenOptions{SocketPath: filepath.Join(dir, "p.sock")})
+	if err != nil {
+		t.Fatalf("Listen primary: %v", err)
+	}
+	defer primary.Close()
+
+	brokerSock := "/run/ndx-netd/broker.sock"
+	cfg := &config.ServeConfig{
+		ConfigDir:       filepath.Join(dir, "cfg"),
+		NDXBrokerSocket: brokerSock,
+	}
+	ts := &transportSet{primary: primary}
+	sc := buildSandboxConfig(cfg, ts)
+	plan := platform.BuildOpenBSDSandboxPlan(sc)
+
+	foundBroker := false
+	for _, u := range plan.Unveils {
+		if u.Path == brokerSock {
+			if u.Perms != "w" {
+				t.Fatalf("broker socket unveil perms = %q, want %q", u.Perms, "w")
+			}
+			foundBroker = true
+		}
+		if u.Path == "/run/ndx-netd" {
+			t.Fatalf("unexpected broad unveil of broker parent directory %q in %+v", u.Path, plan.Unveils)
+		}
+	}
+	if !foundBroker {
+		t.Fatalf("broker socket %q missing from OpenBSD unveil plan: %+v", brokerSock, plan.Unveils)
+	}
+}
+
 func TestP05RealBinaryIngressE2EAndKnownBadControls(t *testing.T) {
 	bin := buildAlchatBinary(t)
 	dir := shortTestDir(t)
