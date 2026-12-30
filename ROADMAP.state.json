@@ -1,12 +1,14 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T02:16:06Z",
+  "reconciled_at": "2026-12-30T02:32:16Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "60f54445fd632fad7cf38414ddc1934827de92e5461ff4061f4daadb0665f990",
   "fetch_complete": true,
-  "earliest_eligible_slice": "P02-S04",
-  "anomalies": [],
+  "earliest_eligible_slice": "P02-S01",
+  "anomalies": [
+    "P02 Pass 1 verification returned NEEDS_FIXES (5 open findings in phase-fix-P02.md: F01-F05; reopened #10, #11)"
+  ],
   "phases": {
     "P00": {
       "milestone": "M1",
@@ -188,7 +190,9 @@
       "complete": false,
       "mapped": true,
       "integrated_acceptance_passed": false,
-      "anomalies": [],
+      "anomalies": [
+        "Pass 1 NEEDS_FIXES: 5 open findings in phase-fix-P02.md (F01-F05); reopened P02-S01 (#10), P02-S02 (#11)"
+      ],
       "required_slices": [
         {
           "id": "P02-S01",
@@ -198,14 +202,18 @@
           "dependencies": [
             "P01-S04"
           ],
-          "state": "closed",
-          "state_reason": "completed",
-          "updated_at": "2026-12-30T02:08:18Z",
+          "state": "open",
+          "state_reason": "reopened",
+          "updated_at": "2026-12-30T02:32:12Z",
           "evidence_links": [
             "https://github.com/ndx-au/agent-live/issues/10#issuecomment-8206956770"
           ],
-          "blocking_links": [],
-          "anomalies": []
+          "blocking_links": [
+            "https://github.com/ndx-au/agent-live/issues/10#issuecomment-8207465636"
+          ],
+          "anomalies": [
+            "Reopened in P02 Pass 1 for F04 (Minor)"
+          ]
         },
         {
           "id": "P02-S02",
@@ -215,14 +223,18 @@
           "dependencies": [
             "P02-S01"
           ],
-          "state": "closed",
-          "state_reason": "completed",
-          "updated_at": "2026-12-30T02:13:10Z",
+          "state": "open",
+          "state_reason": "reopened",
+          "updated_at": "2026-12-30T02:32:14Z",
           "evidence_links": [
             "https://github.com/ndx-au/agent-live/issues/11#issuecomment-8207061973"
           ],
-          "blocking_links": [],
-          "anomalies": []
+          "blocking_links": [
+            "https://github.com/ndx-au/agent-live/issues/11#issuecomment-8207466374"
+          ],
+          "anomalies": [
+            "Reopened in P02 Pass 1 for F01 (Major), F02 (Major), F03 (Major), and F05 (Minor)"
+          ]
         },
         {
           "id": "P02-S03",
@@ -255,12 +267,16 @@
           "independent_verification": true,
           "state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-30T02:16:06Z",
+          "updated_at": "2026-12-30T02:32:15Z",
           "evidence_links": [
             "https://github.com/ndx-au/agent-live/issues/13#issuecomment-8207126832"
           ],
-          "blocking_links": [],
-          "anomalies": []
+          "blocking_links": [
+            "https://github.com/ndx-au/agent-live/issues/13#issuecomment-8207466727"
+          ],
+          "anomalies": [
+            "Blocked awaiting resolution of F01-F05 and Pass 2 verification"
+          ]
         }
       ]
     },
