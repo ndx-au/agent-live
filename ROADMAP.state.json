@@ -1,11 +1,11 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T01:49:15Z",
+  "reconciled_at": "2026-12-30T01:53:43Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "9709cb515f10fbf07203a4a84eeb1d56cf712591c5c845a793376f6ce583482e",
+  "roadmap_sha256": "60f54445fd632fad7cf38414ddc1934827de92e5461ff4061f4daadb0665f990",
   "fetch_complete": true,
-  "earliest_eligible_slice": null,
+  "earliest_eligible_slice": "P02-S01",
   "anomalies": [],
   "phases": {
     "P00": {
@@ -184,12 +184,77 @@
     "P02": {
       "milestone": "M1",
       "title": "Single-Binary alchat CLI, Key Management & Delegated Sub-Agent UX",
-      "status": "unplanned",
+      "status": "planned",
       "complete": false,
-      "mapped": false,
+      "mapped": true,
       "integrated_acceptance_passed": false,
       "anomalies": [],
-      "required_slices": []
+      "required_slices": [
+        {
+          "id": "P02-S01",
+          "title": "[P02-S01] Key management CLI (alchat key), encrypted keystore unlock flow, secret-pattern guard, and atomic cursor store",
+          "issue_number": 10,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/10",
+          "dependencies": [
+            "P01-S04"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T01:52:16Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P02-S02",
+          "title": "[P02-S02] Full chat CLI subcommands, signed UDS gRPC client, harness-safe output/exit codes, and real-binary E2E tests",
+          "issue_number": 11,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/11",
+          "dependencies": [
+            "P02-S01"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T01:52:50Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P02-S03",
+          "title": "[P02-S03] Harness-agnostic delegated sub-agent usage guide and companion alchat skill template",
+          "issue_number": 12,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/12",
+          "dependencies": [
+            "P02-S01",
+            "P02-S02"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T01:53:08Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P02-S04",
+          "title": "[P02-S04] Independent P02 phase-exit verification and gate review",
+          "issue_number": 13,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/13",
+          "dependencies": [
+            "P02-S01",
+            "P02-S02",
+            "P02-S03"
+          ],
+          "independent_verification": true,
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-30T01:53:23Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        }
+      ]
     },
     "P03": {
       "milestone": "M1",
