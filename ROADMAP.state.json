@@ -1,11 +1,11 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-30T06:29:06Z",
+  "reconciled_at": "2026-12-30T06:48:57Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "c38d1e960d7c17a2462abbbf710ec0dd0083909b9ec6acc5dcc1ad6247290bff",
   "fetch_complete": true,
-  "earliest_eligible_slice": "P06-S03",
+  "earliest_eligible_slice": null,
   "anomalies": [],
   "phases": {
     "P00": {
@@ -516,13 +516,11 @@
     "P06": {
       "milestone": "M3",
       "title": "Outbound ndx-netd Broker Client, --peer Transparent Proxy & Overlay Verification",
-      "status": "in_progress",
-      "complete": false,
+      "status": "complete",
+      "complete": true,
       "mapped": true,
-      "integrated_acceptance_passed": false,
-      "anomalies": [
-        "Pass 1 fixes (F01-F04) implemented and #26 closed as completed; awaiting independent P06 Pass 2 gate review (#27)."
-      ],
+      "integrated_acceptance_passed": true,
+      "anomalies": [],
       "required_slices": [
         {
           "id": "P06-S01",
@@ -554,10 +552,12 @@
           ],
           "state": "closed",
           "state_reason": "completed",
-          "updated_at": "2026-12-30T06:28:58Z",
+          "updated_at": "2026-12-30T06:48:36Z",
           "evidence_links": [
             "https://github.com/ndx-au/agent-live/issues/26#issuecomment-8211782039",
-            "https://github.com/ndx-au/agent-live/issues/26#issuecomment-8212329968"
+            "https://github.com/ndx-au/agent-live/issues/26#issuecomment-8211941722",
+            "https://github.com/ndx-au/agent-live/issues/26#issuecomment-8212329968",
+            "https://github.com/ndx-au/agent-live/issues/26#issuecomment-8212746204"
           ],
           "blocking_links": [],
           "anomalies": []
@@ -572,12 +572,13 @@
             "P06-S02"
           ],
           "independent_verification": true,
-          "state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-30T06:10:33Z",
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T06:48:52Z",
           "evidence_links": [
             "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8211783529",
-            "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8211942731"
+            "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8211942731",
+            "https://github.com/ndx-au/agent-live/issues/27#issuecomment-8212751178"
           ],
           "blocking_links": [],
           "anomalies": []
