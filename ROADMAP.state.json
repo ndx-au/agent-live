@@ -1,17 +1,17 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-29T23:51:29Z",
+  "reconciled_at": "2026-12-30T00:09:46Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "d71a3772d7cd3722c38c3df89fedfc9c2935d9aa55fb8ff8699ffcd1a9851972",
   "fetch_complete": true,
-  "earliest_eligible_slice": "P00-S01",
+  "earliest_eligible_slice": "P00-S04",
   "anomalies": [],
   "phases": {
     "P00": {
       "milestone": "M1",
       "title": "Go Module Bootstrap, Proto Contract, Core Stateless Hub & Ed25519 Auth/Keystore",
-      "status": "planned",
+      "status": "in_progress",
       "complete": false,
       "mapped": true,
       "integrated_acceptance_passed": false,
@@ -23,10 +23,12 @@
           "issue_number": 2,
           "issue_url": "https://github.com/ndx-au/agent-live/issues/2",
           "dependencies": [],
-          "state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-29T23:50:06Z",
-          "evidence_links": [],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-29T23:57:46Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/2#issuecomment-8204031846"
+          ],
           "blocking_links": [],
           "anomalies": []
         },
@@ -38,10 +40,12 @@
           "dependencies": [
             "P00-S01"
           ],
-          "state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-29T23:51:10Z",
-          "evidence_links": [],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T00:04:55Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/3#issuecomment-8204194573"
+          ],
           "blocking_links": [],
           "anomalies": []
         },
@@ -53,10 +57,12 @@
           "dependencies": [
             "P00-S01"
           ],
-          "state": "open",
-          "state_reason": null,
-          "updated_at": "2026-12-29T23:51:11Z",
-          "evidence_links": [],
+          "state": "closed",
+          "state_reason": "completed",
+          "updated_at": "2026-12-30T00:09:39Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/4#issuecomment-8204306043"
+          ],
           "blocking_links": [],
           "anomalies": []
         },
@@ -73,8 +79,10 @@
           "independent_verification": true,
           "state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-29T23:51:13Z",
-          "evidence_links": [],
+          "updated_at": "2026-12-30T00:09:41Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/5#issuecomment-8204307272"
+          ],
           "blocking_links": [],
           "anomalies": []
         }
