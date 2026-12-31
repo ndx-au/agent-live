@@ -1953,8 +1953,9 @@ sys.exit(proc.returncode)
         ga_release_dir = case_dir / "ga-release"
         ga_bin = case_dir / "alchat-ga-built"
         fake_harnesses = case_dir / "harnesses"
-        for d in (home_dir, cfg_dir, bin_dir, stage_tmp, ga_release_dir, fake_harnesses):
+        for d in (home_dir, bin_dir, stage_tmp, ga_release_dir, fake_harnesses):
             d.mkdir(parents=True)
+        cfg_dir.mkdir(mode=0o700)
 
         _write_executable(fake_harnesses / "claude", "#!/bin/sh\nexit 0\n")
         _write_executable(fake_harnesses / "codex", "#!/bin/sh\nexit 0\n")
@@ -2024,7 +2025,7 @@ sys.exit(proc.returncode)
         key_before = (cfg_dir / "keys" / "claude-code.key.enc").read_bytes()
 
         # 2. Start live Beta daemon on a short <104-byte Unix socket.
-        sock_dir = Path(tempfile.mkdtemp(prefix="s6c", dir="/tmp"))
+        sock_dir = Path(tempfile.mkdtemp(prefix="s6c"))
         self.addCleanup(self._safe_rmtree, sock_dir)
         sock_dir.chmod(0o700)
         sock_path = sock_dir / "live.sock"
