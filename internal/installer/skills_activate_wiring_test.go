@@ -424,10 +424,17 @@ func TestP12S01_BuildPlan0775FailsPreMutationWithZeroSideEffects(t *testing.T) {
 	}
 	createFakeExecutable(t, fakeBin, "codex")
 
+	secDir := filepath.Join(root, "secrets")
+	if err := os.MkdirAll(secDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(secDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cfgDir := filepath.Join(root, "cfg-should-not-exist")
-	unlockFile := filepath.Join(root, "workstation.pass")
+	unlockFile := filepath.Join(secDir, "workstation.pass")
 	svcDir := filepath.Join(root, "svc-should-not-exist")
-	passFile := writePassphraseFile(t, root, "pass.txt", "SYNTH_P12_S01_PASS_9988", 0o600)
+	passFile := writePassphraseFile(t, secDir, "pass.txt", "SYNTH_P12_S01_PASS_9988", 0o600)
 	scanner := Scanner{HomeDir: fakeHome, HomeDirExplicit: true, PathDirs: []string{fakeBin}, GOOS: "linux"}
 
 	for _, tc := range []struct {

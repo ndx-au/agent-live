@@ -24,6 +24,9 @@ import (
 
 func TestE2EAlchatDoctorKnownBadControl6d(t *testing.T) {
 	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatalf("chmod root: %v", err)
+	}
 	homeDir := filepath.Join(root, "home")
 	cfgDir := filepath.Join(root, "cfg")
 	shadowDir := filepath.Join(root, "shadow")
