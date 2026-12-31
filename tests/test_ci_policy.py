@@ -1,4 +1,4 @@
-"""CI discipline and runner policy tests (P11-S01: OPS-05, SEC-06).
+"""CI discipline and runner policy tests (P11-S01 & P13-S01: OPS-05, SEC-06, FR-52).
 
 Verifies:
 - Zero `gofmt -l .` drift across the repository and a blocking `Check gofmt`
@@ -7,14 +7,17 @@ Verifies:
 - Every job across `.github/workflows/*.yml` assigns strictly
   `runs-on: ubuntu-latest` (zero `macos-latest`, `windows-latest`, or
   self-hosted runners) and enforces least-privilege permissions plus
-  `persist-credentials: false`, plus Known-Bad Control 5b (synthetic
-  `macos-latest` workflow fails closed under the exact policy validator).
+  `persist-credentials: false`, permitting `id-token: write` and
+  `attestations: write` strictly on the tag-gated `attest-release` job in
+  `release.yml` with full 40-hex commit-SHA pinning of `actions/attest`,
+  plus Known-Bad Controls `5b`, `6a`, `6b`, and `6d`.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -28,9 +31,12 @@ except ImportError:  # pragma: no cover - fallback when invoked from a venv with
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS_DIR = ROOT / ".github" / "workflows"
 CI_WORKFLOW = WORKFLOWS_DIR / "ci.yml"
+RELEASE_WORKFLOW = WORKFLOWS_DIR / "release.yml"
 
 ALLOWED_RUNNER = "ubuntu-latest"
 ALLOWED_READ_LEVELS = frozenset({"read", "none"})
+ATTEST_SHA_USES_RE = re.compile(r"^actions/attest@[0-9a-f]{40}$")
+FORBIDDEN_RUNNER_TOKENS = ("macos", "windows", "self-hosted")
 
 
 def _normalize_yaml_obj(obj):
@@ -90,9 +96,168 @@ def _is_publish_job(workflow_name: str, job_id: str) -> bool:
     if workflow_name != "release.yml":
         return False
     lower = job_id.lower()
-    if any(tok in lower for tok in ("build", "verify", "test", "check")):
+    if any(tok in lower for tok in ("build", "verify", "test", "check", "attest")):
         return False
     return "publish" in lower or lower == "release"
+
+
+def _is_attest_job(workflow_name: str, job_id: str) -> bool:
+    """Only the dedicated `attest-release` job in release.yml may request OIDC/attestation write."""
+    return workflow_name == "release.yml" and job_id == "attest-release"
+
+
+def evaluate_github_if_expr(expr: str, event_name: str, ref: str) -> bool:
+    """Evaluate a GitHub Actions job `if` expression against (event_name, ref).
+
+    Supports boolean operators (`&&`, `||`, `!`), parentheses, `==`, `!=`,
+    string literals `'...'`, `github.event_name`, `github.ref`,
+    `startsWith(a, b)`, `always()`, `success()`, `failure()`, `cancelled()`,
+    and `true`/`false`. Raises ValueError on unsupported syntax (fail closed).
+    """
+    src = expr.strip()
+    if src.startswith("${{") and src.endswith("}}"):
+        src = src[3:-2].strip()
+    if not src:
+        return True
+
+    token_spec = re.compile(
+        r"\s*(?:('[^']*')|(&&|\|\||==|!=|[(),!])|([A-Za-z_][A-Za-z0-9_.]*)|(\S))"
+    )
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(src):
+        m = token_spec.match(src, pos)
+        if not m:
+            raise ValueError(f"cannot tokenize if-expression near {src[pos:]!r}")
+        pos = m.end()
+        if m.group(1) is not None:
+            tokens.append(("STR", m.group(1)[1:-1]))
+        elif m.group(2) is not None:
+            tokens.append(("OP", m.group(2)))
+        elif m.group(3) is not None:
+            tokens.append(("IDENT", m.group(3)))
+        else:
+            raise ValueError(f"unexpected token {m.group(4)!r} in if-expression {expr!r}")
+
+    idx = 0
+
+    def peek() -> tuple[str, str] | None:
+        return tokens[idx] if idx < len(tokens) else None
+
+    def consume() -> tuple[str, str]:
+        nonlocal idx
+        tok = tokens[idx]
+        idx += 1
+        return tok
+
+    def parse_or():
+        val = bool(parse_and())
+        while peek() == ("OP", "||"):
+            consume()
+            rhs = bool(parse_and())
+            val = val or rhs
+        return val
+
+    def parse_and():
+        val = bool(parse_not())
+        while peek() == ("OP", "&&"):
+            consume()
+            rhs = bool(parse_not())
+            val = val and rhs
+        return val
+
+    def parse_not():
+        if peek() == ("OP", "!"):
+            consume()
+            return not bool(parse_not())
+        return parse_cmp()
+
+    def parse_cmp():
+        lhs = parse_atom()
+        nxt = peek()
+        if nxt in (("OP", "=="), ("OP", "!=")):
+            op = consume()[1]
+            rhs = parse_atom()
+            return (lhs == rhs) if op == "==" else (lhs != rhs)
+        return lhs
+
+    def parse_atom():
+        tok = peek()
+        if tok is None:
+            raise ValueError(f"unexpected end of if-expression {expr!r}")
+        if tok == ("OP", "("):
+            consume()
+            val = parse_or()
+            if peek() != ("OP", ")"):
+                raise ValueError(f"missing closing ')' in if-expression {expr!r}")
+            consume()
+            return val
+        if tok[0] == "STR":
+            consume()
+            return tok[1]
+        if tok[0] == "IDENT":
+            ident = consume()[1]
+            if peek() == ("OP", "("):
+                consume()
+                args = []
+                if peek() != ("OP", ")"):
+                    args.append(parse_or() if peek() and peek()[1] in ("(", "!") else parse_atom())
+                    while peek() == ("OP", ","):
+                        consume()
+                        args.append(parse_atom())
+                if peek() != ("OP", ")"):
+                    raise ValueError(f"missing ')' for call {ident}() in {expr!r}")
+                consume()
+                fn = ident.lower()
+                if fn == "startswith":
+                    if len(args) != 2:
+                        raise ValueError(f"startsWith expects 2 args, got {len(args)}")
+                    return str(args[0]).startswith(str(args[1]))
+                if fn in ("always", "success"):
+                    return True
+                if fn in ("failure", "cancelled"):
+                    return False
+                raise ValueError(f"unsupported function {ident}() in if-expression {expr!r}")
+            if ident == "github.event_name":
+                return event_name
+            if ident == "github.ref":
+                return ref
+            if ident == "true":
+                return True
+            if ident == "false":
+                return False
+            raise ValueError(f"unsupported identifier {ident!r} in if-expression {expr!r}")
+        raise ValueError(f"unexpected token {tok!r} in if-expression {expr!r}")
+
+    result = bool(parse_or())
+    if idx != len(tokens):
+        raise ValueError(f"trailing tokens in if-expression {expr!r}: {tokens[idx:]!r}")
+    return result
+
+
+def validate_strict_tag_gate(cond: object) -> str | None:
+    """Verify a job `if` condition strictly gates on `push` to `refs/tags/v*`."""
+    if not isinstance(cond, str) or not cond.strip():
+        return "missing strict `if` condition gating on v* tag push"
+    if "github.event_name == 'push'" not in cond or "startsWith(github.ref, 'refs/tags/v')" not in cond:
+        return (
+            f"job condition {cond!r} must enforce "
+            "`github.event_name == 'push'` and `startsWith(github.ref, 'refs/tags/v')`"
+        )
+    try:
+        wd_main = evaluate_github_if_expr(cond, "workflow_dispatch", "refs/heads/main")
+        wd_tag = evaluate_github_if_expr(cond, "workflow_dispatch", "refs/tags/v0.1.0")
+        push_main = evaluate_github_if_expr(cond, "push", "refs/heads/main")
+        push_tag = evaluate_github_if_expr(cond, "push", "refs/tags/v0.1.0")
+    except ValueError as exc:
+        return f"invalid job condition {cond!r}: {exc}"
+    if wd_main or wd_tag:
+        return f"job condition {cond!r} must evaluate False under workflow_dispatch"
+    if push_main:
+        return f"job condition {cond!r} must evaluate False on branch push"
+    if not push_tag:
+        return f"job condition {cond!r} must evaluate True on v* tag push"
+    return None
 
 
 def validate_workflow_policy(workflow_name: str, data: object) -> list[str]:
@@ -140,6 +305,15 @@ def validate_workflow_policy(workflow_name: str, data: object) -> list[str]:
                 f"(must be strictly {ALLOWED_RUNNER!r})"
             )
 
+        strategy = job.get("strategy")
+        if isinstance(strategy, dict):
+            strategy_str = json.dumps(strategy).lower()
+            for forbidden in FORBIDDEN_RUNNER_TOKENS:
+                if forbidden in strategy_str:
+                    violations.append(
+                        f"{workflow_name}: job {job_id!r} strategy matrix references forbidden runner {forbidden!r}"
+                    )
+
         effective_perms = job["permissions"] if "permissions" in job else top_perms
         if not isinstance(effective_perms, dict):
             violations.append(
@@ -147,15 +321,26 @@ def validate_workflow_policy(workflow_name: str, data: object) -> list[str]:
             )
         else:
             allow_contents_write = _is_publish_job(workflow_name, str(job_id))
+            allow_attest_scopes = _is_attest_job(workflow_name, str(job_id))
             for scope, level in effective_perms.items():
                 if scope == "contents" and level == "write" and allow_contents_write:
                     continue
                 if scope == "contents" and level in ALLOWED_READ_LEVELS:
                     continue
+                if (
+                    allow_attest_scopes
+                    and scope in ("id-token", "attestations")
+                    and level in ("write", "read", "none")
+                ):
+                    continue
                 violations.append(
                     f"{workflow_name}: job {job_id!r} permission {scope!r}: {level!r} "
                     f"violates least-privilege policy"
                 )
+            if allow_contents_write or allow_attest_scopes:
+                gate_err = validate_strict_tag_gate(job.get("if"))
+                if gate_err:
+                    violations.append(f"{workflow_name}: job {job_id!r} {gate_err}")
 
         steps = job.get("steps", [])
         if not isinstance(steps, list):
@@ -172,6 +357,17 @@ def validate_workflow_policy(workflow_name: str, data: object) -> list[str]:
                     violations.append(
                         f"{workflow_name}: job {job_id!r} step #{idx + 1} ({uses}) "
                         f"must set `with.persist-credentials: false`"
+                    )
+            if uses.startswith("actions/attest"):
+                if not _is_attest_job(workflow_name, str(job_id)):
+                    violations.append(
+                        f"{workflow_name}: job {job_id!r} step #{idx + 1} ({uses}) "
+                        f"is only permitted in release.yml job 'attest-release'"
+                    )
+                if not ATTEST_SHA_USES_RE.match(uses):
+                    violations.append(
+                        f"{workflow_name}: job {job_id!r} step #{idx + 1} ({uses}) "
+                        f"must pin actions/attest to a full 40-char hex commit SHA"
                     )
 
     return violations
@@ -371,7 +567,8 @@ class TestCIPolicy(unittest.TestCase):
                 )
 
         # Positive sanity check: release.yml publish job MAY declare `contents: write`
-        # while build job stays `contents: read` on `ubuntu-latest`.
+        # (with strict tag gating) and `attest-release` MAY declare OIDC/attestation
+        # write (with strict tag gating) while build job stays `contents: read` on `ubuntu-latest`.
         release_ok = (
             "name: Release\n"
             "on:\n"
@@ -387,7 +584,20 @@ class TestCIPolicy(unittest.TestCase):
             "      - uses: actions/checkout@v4\n"
             "        with:\n"
             "          persist-credentials: false\n"
+            "  attest-release:\n"
+            "    needs: build\n"
+            "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: read\n"
+            "      id-token: write\n"
+            "      attestations: write\n"
+            "    steps:\n"
+            "      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6\n"
+            "        with:\n"
+            "          subject-path: dist/foo.tar.gz\n"
             "  publish:\n"
+            "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')\n"
             "    runs-on: ubuntu-latest\n"
             "    permissions:\n"
             "      contents: write\n"
@@ -399,6 +609,123 @@ class TestCIPolicy(unittest.TestCase):
             validate_workflow_policy("release.yml", load_yaml(release_ok)),
             [],
         )
+
+    def test_known_bad_control_6d_oidc_and_runner_policy_isolation(self):
+        """Known-Bad Control 6d: OIDC/attestation perms and non-ubuntu runners fail closed."""
+        base_ci = (
+            "name: BadCI\n"
+            "on:\n"
+            "  push:\n"
+            "permissions: {}\n"
+            "jobs:\n"
+            "  test-and-build:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: read\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+        )
+        cases = [
+            (
+                "ci_id_token_write",
+                "ci.yml",
+                base_ci.replace("contents: read", "contents: read\n      id-token: write"),
+                "least-privilege",
+            ),
+            (
+                "ci_attestations_write",
+                "ci.yml",
+                base_ci.replace("contents: read", "contents: read\n      attestations: write"),
+                "least-privilege",
+            ),
+            (
+                "top_level_id_token_write",
+                "release.yml",
+                base_ci.replace("permissions: {}", "permissions:\n  id-token: write"),
+                "exceeds least privilege",
+            ),
+            (
+                "release_build_id_token_write",
+                "release.yml",
+                base_ci.replace("test-and-build:", "build-and-verify:").replace(
+                    "contents: read", "contents: read\n      id-token: write"
+                ),
+                "least-privilege",
+            ),
+            (
+                "release_publish_id_token_write",
+                "release.yml",
+                base_ci.replace("test-and-build:", "publish-release:")
+                .replace("runs-on:", "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')\n    runs-on:")
+                .replace("contents: read", "contents: write\n      id-token: write"),
+                "least-privilege",
+            ),
+            (
+                "release_attest_contents_write",
+                "release.yml",
+                base_ci.replace("test-and-build:", "attest-release:")
+                .replace("runs-on:", "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')\n    runs-on:")
+                .replace("contents: read", "contents: write\n      id-token: write\n      attestations: write"),
+                "least-privilege",
+            ),
+            (
+                "release_matrix_macos",
+                "release.yml",
+                base_ci.replace(
+                    "runs-on: ubuntu-latest",
+                    "runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-latest]",
+                ),
+                "macos",
+            ),
+        ]
+        for label, wf_name, raw, needle in cases:
+            with self.subTest(control_6d=label):
+                violations = validate_workflow_policy(wf_name, load_yaml(raw))
+                self.assertTrue(violations, f"Control 6d ({label}) MUST fail closed")
+                self.assertTrue(
+                    any(needle in v for v in violations),
+                    f"Control 6d ({label}): expected {needle!r} in {violations}",
+                )
+
+    def test_known_bad_control_6a_and_6b_attestation_pinning_and_tag_gating(self):
+        """Known-Bad Controls 6a & 6b: unpinned actions/attest and ungated attest/publish fail closed."""
+        valid_release = load_yaml(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+        self.assertEqual(validate_workflow_policy("release.yml", valid_release), [])
+
+        # Control 6a(3): unpinned actions/attest@v4 or short SHA must fail closed.
+        for bad_ref in ("actions/attest@v4", "actions/attest@1e69f48acb82"):
+            with self.subTest(bad_ref=bad_ref):
+                mutated = json.loads(json.dumps(valid_release))
+                for step in mutated["jobs"]["attest-release"]["steps"]:
+                    if str(step.get("uses", "")).startswith("actions/attest"):
+                        step["uses"] = bad_ref
+                violations = validate_workflow_policy("release.yml", mutated)
+                self.assertTrue(
+                    any("40-char hex commit SHA" in v for v in violations),
+                    f"expected 40-char SHA violation for {bad_ref!r}, got {violations}",
+                )
+
+        # Control 6b: missing or bypassed tag gate on attest-release or publish-release fails closed.
+        for job_name in ("attest-release", "publish-release"):
+            for bad_if in (
+                None,
+                "always()",
+                "github.event_name == 'push' || startsWith(github.ref, 'refs/tags/v')",
+                "github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')",
+            ):
+                with self.subTest(job=job_name, bad_if=bad_if):
+                    mutated = json.loads(json.dumps(valid_release))
+                    if bad_if is None:
+                        mutated["jobs"][job_name].pop("if", None)
+                    else:
+                        mutated["jobs"][job_name]["if"] = bad_if
+                    violations = validate_workflow_policy("release.yml", mutated)
+                    self.assertTrue(
+                        violations,
+                        f"Control 6b ({job_name}, if={bad_if!r}) MUST fail closed",
+                    )
 
 
 if __name__ == "__main__":

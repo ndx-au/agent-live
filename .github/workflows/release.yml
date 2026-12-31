@@ -101,8 +101,54 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish-release:
+  attest-release:
     needs: build-and-verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: ${{ runner.temp }}/release-dist
+
+      - name: Verify release archives and SHA256SUMS.txt before attestation
+        env:
+          RELEASE_VERSION: ${{ needs.build-and-verify.outputs.version }}
+          DIST_DIR: ${{ runner.temp }}/release-dist
+        run: |
+          set -euo pipefail
+          (
+            cd "$DIST_DIR"
+            sha256sum -c --strict SHA256SUMS.txt
+          )
+          for artifact in \
+            "alchat_${RELEASE_VERSION}_darwin_amd64.tar.gz" \
+            "alchat_${RELEASE_VERSION}_darwin_arm64.tar.gz" \
+            "alchat_${RELEASE_VERSION}_linux_amd64.tar.gz" \
+            "alchat_${RELEASE_VERSION}_linux_arm64.tar.gz" \
+            "alchat_${RELEASE_VERSION}_openbsd_amd64.tar.gz" \
+            "SHA256SUMS.txt"; do
+            test -f "${DIST_DIR}/${artifact}"
+          done
+
+      - name: Attest 5 release archives and SHA256SUMS.txt
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release-dist/alchat_${{ needs.build-and-verify.outputs.version }}_darwin_amd64.tar.gz
+            ${{ runner.temp }}/release-dist/alchat_${{ needs.build-and-verify.outputs.version }}_darwin_arm64.tar.gz
+            ${{ runner.temp }}/release-dist/alchat_${{ needs.build-and-verify.outputs.version }}_linux_amd64.tar.gz
+            ${{ runner.temp }}/release-dist/alchat_${{ needs.build-and-verify.outputs.version }}_linux_arm64.tar.gz
+            ${{ runner.temp }}/release-dist/alchat_${{ needs.build-and-verify.outputs.version }}_openbsd_amd64.tar.gz
+            ${{ runner.temp }}/release-dist/SHA256SUMS.txt
+
+  publish-release:
+    needs: [build-and-verify, attest-release]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

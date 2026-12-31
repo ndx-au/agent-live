@@ -158,3 +158,56 @@ When rendering human-readable output (`--human` or interactive TTY), the CLI esc
 ## 9. Zero-Body & Zero-Secret Logging
 
 `alchat serve` structured logs (`text` or `json`) record operational metadata (boot `epoch_id`, socket path, auth mode, active key count, reload/shutdown events, error classes) and **never log message bodies, passphrases, private key bytes, or secret substrings**.
+
+---
+
+## 10. Release Provenance & Consumer Verification (`FR-52`)
+
+Release artifacts are produced by `.github/workflows/release.yml` strictly on GitHub-hosted `ubuntu-latest` runners:
+
+- **Deterministic builds (`build-and-verify`):** Cross-compiles all 5 static `CGO_ENABLED=0` archives (`darwin/amd64`, `darwin/arm64`, `linux/amd64`, `linux/arm64`, `openbsd/amd64`), verifies byte-for-byte reproducibility and 5/5 embedded skill parity, and generates `SHA256SUMS.txt`.
+- **Keyless OIDC build provenance (`attest-release`):** Runs strictly on `refs/tags/v*` push events with least-privilege job permissions (`contents: read`, `id-token: write`, `attestations: write`) and full-commit-SHA-pinned `actions/attest` (`v4`) to publish Sigstore SLSA build-provenance attestations for all 5 release `.tar.gz` archives and `SHA256SUMS.txt` without long-lived CI signing secrets or detached `.sig` checksum files.
+- **Release gating & dry-run isolation (`publish-release`):** `publish-release` depends on both `build-and-verify` and `attest-release`, so missing or failed attestations block GitHub Release creation. Manual `workflow_dispatch` dry runs execute `build-and-verify` only and cannot trigger `attest-release` or `publish-release`.
+
+Consumers can verify downloaded release artifacts using three complementary checks:
+
+1. **Verify the SSH-signed Git release tag:**
+
+   ```bash
+   TAG="v0.1.0"
+   git fetch origin tag "${TAG}"
+   git tag -v "${TAG}"
+   ```
+
+2. **Verify archive integrity against `SHA256SUMS.txt`:**
+
+   ```bash
+   # All 5 archives present in the current directory:
+   sha256sum -c --strict SHA256SUMS.txt
+
+   # Or verify only the downloaded archive(s):
+   sha256sum -c --strict --ignore-missing SHA256SUMS.txt
+   ```
+
+   On macOS or OpenBSD where GNU `sha256sum` is not installed by default, use `shasum -a 256 -c SHA256SUMS.txt` (macOS) or `sha256 -c SHA256SUMS.txt` (OpenBSD). Note that `scripts/install.sh` automatically verifies `SHA256SUMS.txt` fail-closed before installing.
+
+3. **Verify keyless GitHub OIDC build-provenance attestations (`gh` CLI):**
+
+   ```bash
+   TAG="v0.1.0"
+   ARCHIVE="alchat_${TAG}_linux_amd64.tar.gz"
+
+   gh attestation verify "${ARCHIVE}" \
+     --repo ndx-au/agent-live \
+     --signer-workflow "ndx-au/agent-live/.github/workflows/release.yml" \
+     --source-ref "refs/tags/${TAG}" \
+     --deny-self-hosted-runners
+
+   gh attestation verify SHA256SUMS.txt \
+     --repo ndx-au/agent-live \
+     --signer-workflow "ndx-au/agent-live/.github/workflows/release.yml" \
+     --source-ref "refs/tags/${TAG}" \
+     --deny-self-hosted-runners
+   ```
+
+   To bind verification to the exact tagged commit SHA as well, pass `gh attestation verify "${ARCHIVE}" --repo ndx-au/agent-live --signer-workflow "ndx-au/agent-live/.github/workflows/release.yml" --source-ref "refs/tags/${TAG}" --source-digest "$(git rev-parse "${TAG}^{commit}")" --deny-self-hosted-runners`. These policy flags ensure the artifact was attested by `ndx-au/agent-live`'s release workflow on a GitHub-hosted runner for the exact tag ref rather than a fork, branch, or self-hosted runner.
