@@ -196,7 +196,12 @@ Because `v0.1.0-beta.1` and `v0.1.0` share `agentlive.v1`, `RegistryVersion = 1`
 - **OpenBSD (`rc.d` + `unveil`/`pledge`):** System unit runs as `_alchat` (`--socket-mode 0660`, `/var/run/alchat/live.sock`); `alchat serve` unveils `/etc/passwd` and `/etc/group` read-only when `allow_gids` is configured and pledges `"stdio unix rpath cpath flock"` (plus `"inet"` only for opt-in loopback TCP listeners).
 - **macOS (`launchd`):** Default socket path stays `/tmp/alchat-<uid>/live.sock` (`< 104`-byte `sun_path`, avoiding deep `$TMPDIR` `/var/folders/...` paths); `LOCAL_PEERCRED` + `LOCAL_PEERPID` enforce peer credentials.
 - **WSL2:** Linux-native `AF_UNIX` paths (`$XDG_RUNTIME_DIR/alchat/live.sock` or `/tmp/alchat-<uid>/live.sock`) are required; `/mnt/*` DrvFs socket paths fail closed pre-bind.
-- **Cross-host `ndx-ip` Mode 1 recovery note:** Upstream `ndx-ipd` Mode 1 directory restarts at `generation >= 2` remain governed by upstream `ndx-ip` (`P13-S05` tracks upstream verification/limitation without proprietary `alchat` workarounds).
+
+### 8.4 `ndx-ip` Mode 1 Restart Limitation at `generation >= 2` (Upstream `ndx-au/ndx-ip@4d97e3e`)
+
+- **Affected upstream revision / mode:** `ndx-ipd serve --mode 1` paired with `ndx-netd` in `ndx-au/ndx-ip` at commit `4d97e3e` when the directory has advanced to `generation >= 2` (uncompacted `Minimum == 1`).
+- **Observed behavior:** `ndx-ipd` itself restarts cleanly and serves `generation >= 2` on `GET /v3/diagnostics`, but any previously connected `ndx-netd` peer reconnecting to `GET /v3/stream` receives a cold-start checkpoint chain (`[1 .. gen]`, length `>= 2`) because `snapshot.API.Subscribe` starts from an empty cursor (`Generation == 0`) while `enrollment/online.go` fails closed with `ROLLBACK: directory history` whenever `len(chain) != 1` for an already-pinned generation. `ndx-netd` exits fatally and unlinks `broker.sock`, so subsequent `alchat --peer` commands fail with `Unavailable` (or `post_ack_uncertain` on `alchat say --peer`).
+- **Operational boundary & workarounds:** `alchat` intentionally keeps zero proprietary workarounds for upstream `ndx-ip` directory history validation. Prefer **Mode 2 (3-node HA Raft)** for online deployments that must survive single-directory-node restarts, or **Mode 0** signed static bundles when live directory streams are unnecessary. Under **Mode 1**, avoid restarting `ndx-ipd` in place while peers retain a `pin.json` at `generation >= 2` until an upstream `ndx-ip` stream-reconnect fix ships; if an in-place Mode 1 restart occurs at `gen >= 2`, re-provision fresh device state or wait for the upstream fix before resuming `--peer` traffic.
 
 ---
 

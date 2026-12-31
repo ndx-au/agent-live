@@ -878,6 +878,12 @@ sudo rm -rf /var/lib/ndx-netd /etc/ndx-netd /var/lib/ndx-ipd /etc/ndx-ipd
 rm -rf ./ndx-ca-work
 ```
 
+---
+
+### 10.9 Known Upstream Limitation: `ndx-ip` Mode 1 Restart at `generation >= 2`
+
+Live re-testing against upstream `ndx-au/ndx-ip@4d97e3e` confirmed that restarting `ndx-ipd serve --mode 1` after the directory reaches `generation >= 2` allows `ndx-ipd` itself to start cleanly, but previously connected `ndx-netd` peers fail closed on `/v3/stream` reconnect with `ROLLBACK: directory history` (unlinking `broker.sock` and causing `alchat --peer` calls to return `Unavailable` or `post_ack_uncertain` on `say`). See [Compatibility Contract §8.4](compatibility.md#84-ndx-ip-mode-1-restart-limitation-at-generation--2-upstream-ndx-aundx-ip4d97e3e) for root-cause details and Mode 2 / Mode 0 workarounds.
+
 ### Automated Verification in Sandboxed CI
 
 In sandboxed CI without live two-host `ndx-netd` overlays, cross-host `PNX1` + `/broker/v1/*` behavior is verified against an in-process mock `ndx-netd` broker enforcing single-use `Ndx-Request-Id` nonces, C1/C2 capability separation, and `PNX1` framing (`cmd/alchat/p06_e2e_test.go`), and `alchat init --ndx-broker-socket` fail-closed validation and `config.json` isolation are verified end-to-end against a mock UDS `/broker/v1/identity` server (`cmd/alchat/p10_s01_e2e_test.go`).
