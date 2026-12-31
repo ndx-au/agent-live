@@ -1,11 +1,11 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-31T00:04:20Z",
+  "reconciled_at": "2026-12-31T00:10:17Z",
   "roadmap_path": "ROADMAP.md",
-  "roadmap_sha256": "a396624833defd4f7b309b1c273751303c73dea9ec11fe0e6e1d57e5800e637a",
+  "roadmap_sha256": "f7a8ed59e6627fc1642ae414a89245d3ec039f67f4eee7c163917d0519b0f936",
   "fetch_complete": true,
-  "earliest_eligible_slice": null,
+  "earliest_eligible_slice": "P12-S01",
   "anomalies": [],
   "phases": {
     "P00": {
@@ -1110,12 +1110,103 @@
     "P12": {
       "milestone": "M5",
       "title": "Onboarding, Uninstall, alchat doctor, Shared-Group PeerPolicy & Agent Reliability",
-      "status": "unplanned",
+      "status": "in_progress",
       "complete": false,
-      "mapped": false,
+      "mapped": true,
       "integrated_acceptance_passed": false,
       "anomalies": [],
-      "required_slices": []
+      "required_slices": [
+        {
+          "id": "P12-S01",
+          "title": "[P12-S01] UPG 0775 pre-mutation validation, chmod g-w remediation, and ancestor trust audit",
+          "issue_number": 53,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/53",
+          "dependencies": [],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-31T00:09:07Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P12-S02",
+          "title": "[P12-S02] Shared-group AF_UNIX PeerPolicy and system-service socket access correctness",
+          "issue_number": 54,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/54",
+          "dependencies": [],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-31T00:09:21Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P12-S03",
+          "title": "[P12-S03] scripts/install.sh M5 lifecycle: login-shell PATH, .chat-init packaging/cache, and safe --uninstall/--remove",
+          "issue_number": 55,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/55",
+          "dependencies": [],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-31T00:09:21Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P12-S04",
+          "title": "[P12-S04] Compact read-only alchat doctor [--json] diagnostics",
+          "issue_number": 56,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/56",
+          "dependencies": [
+            "P12-S01"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-31T00:09:32Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P12-S05",
+          "title": "[P12-S05] delivered_to clarity, uncertain-post say --op-id recovery, and canonical five-skill hardening",
+          "issue_number": 57,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/57",
+          "dependencies": [
+            "P12-S03",
+            "P12-S04"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-31T00:09:42Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": []
+        },
+        {
+          "id": "P12-S06",
+          "title": "[P12-S06] Independent P12 phase-exit verification and gate review",
+          "issue_number": 58,
+          "issue_url": "https://github.com/ndx-au/agent-live/issues/58",
+          "dependencies": [
+            "P12-S01",
+            "P12-S02",
+            "P12-S03",
+            "P12-S04",
+            "P12-S05"
+          ],
+          "state": "open",
+          "state_reason": null,
+          "updated_at": "2026-12-31T00:09:49Z",
+          "evidence_links": [],
+          "blocking_links": [],
+          "anomalies": [],
+          "independent_verification": true
+        }
+      ]
     },
     "P13": {
       "milestone": "M5",
