@@ -404,3 +404,78 @@ func TestCodexSkillsInstallDoesNotFalselyDetectPi(t *testing.T) {
 		t.Fatalf("after codex skills install, Scan() = %+v, want only [codex]", detected)
 	}
 }
+
+func TestP12S01_BuildPlan0775FailsPreMutationWithZeroSideEffects(t *testing.T) {
+	root := t.TempDir()
+	fakeHome := filepath.Join(root, "home")
+	fakeBin := filepath.Join(root, "bin")
+	skillsDir := filepath.Join(fakeHome, ".agents", "skills")
+	if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fakeHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(fakeHome, ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(skillsDir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	createFakeExecutable(t, fakeBin, "codex")
+
+	cfgDir := filepath.Join(root, "cfg-should-not-exist")
+	unlockFile := filepath.Join(root, "workstation.pass")
+	svcDir := filepath.Join(root, "svc-should-not-exist")
+	passFile := writePassphraseFile(t, root, "pass.txt", "SYNTH_P12_S01_PASS_9988", 0o600)
+	scanner := Scanner{HomeDir: fakeHome, HomeDirExplicit: true, PathDirs: []string{fakeBin}, GOOS: "linux"}
+
+	for _, tc := range []struct {
+		name         string
+		keepExisting bool
+		dryRun       bool
+	}{
+		{name: "fresh_install"},
+		{name: "dry_run", dryRun: true},
+		{name: "keep_existing", keepExisting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Run(Options{
+				Scanner:               scanner,
+				ConfigDir:             cfgDir,
+				Harnesses:             []string{"codex"},
+				KeepExisting:          tc.keepExisting,
+				DryRun:                tc.dryRun,
+				NonInteractive:        true,
+				InstallService:        true,
+				ServiceScope:          ServiceScopeUser,
+				ServiceDir:            svcDir,
+				WorkstationUnlockFile: unlockFile,
+				LookupEnv: func(k string) (string, bool) {
+					if k == auth.EnvPassphraseFile {
+						return passFile, true
+					}
+					return "", false
+				},
+				HomeDir: func() (string, error) { return fakeHome, nil },
+				PromptTTY: func(string) ([]byte, error) {
+					t.Fatal("PromptTTY must not be called when BuildPlan fails on 0775")
+					return nil, nil
+				},
+				GOOS: "linux",
+			})
+			if !errors.Is(err, skills.ErrInsecurePermissions) {
+				t.Fatalf("expected ErrInsecurePermissions, got %v", err)
+			}
+			gotDir, gotCmd, ok := skills.ExtractGroupWritableRemediation(err)
+			if !ok || gotDir != skillsDir || gotCmd != "chmod g-w "+skills.ShellQuote(skillsDir) {
+				t.Fatalf("unexpected remediation: ok=%v dir=%q cmd=%q err=%v", ok, gotDir, gotCmd, err)
+			}
+			for _, absent := range []string{cfgDir, unlockFile, svcDir} {
+				if _, statErr := os.Lstat(absent); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("pre-mutation BuildPlan failure must leave %q absent, statErr=%v", absent, statErr)
+				}
+			}
+		})
+	}
+}

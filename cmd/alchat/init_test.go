@@ -1259,3 +1259,92 @@ func TestInitControl6eOpenPipeFailingReaderAndFDZero(t *testing.T) {
 		})
 	}
 }
+
+func TestKnownBadControl6a_UPG0775PreMutationAndRemediation(t *testing.T) {
+	bin := buildAlchatBinary(t)
+	dir := shortTestDir(t)
+
+	fakeHome := filepath.Join(dir, "home's")
+	fakeBin := filepath.Join(dir, "bin")
+	cfgDir := filepath.Join(dir, "cfg")
+	unlockFile := filepath.Join(dir, "workstation.pass")
+	svcDir := filepath.Join(dir, "svc")
+	skillsDir := filepath.Join(fakeHome, ".agents", "skills")
+
+	writeSyntheticExec(t, fakeBin, "codex")
+	if err := os.MkdirAll(fakeHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fakeHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate Debian/Ubuntu umask 0002 User Private Group default creating 0775
+	// parent (.agents) and/or skills directory in a child shell without changing
+	// the test process's global umask.
+	mkCmd := exec.Command("/bin/sh", "-c", `umask 0002 && mkdir -p "$1"`, "_", skillsDir)
+	if out, err := mkCmd.CombinedOutput(); err != nil {
+		t.Fatalf("umask 0002 mkdir failed: %v\n%s", err, out)
+	}
+	if err := os.Chmod(filepath.Join(fakeHome, ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(skillsDir); err != nil || fi.Mode().Perm() != 0o775 {
+		t.Fatalf("expected 0775 skillsDir from umask 0002, got %v (err=%v)", fi, err)
+	}
+
+	// Known-Bad Control 6a: fresh alchat init fails closed in BuildPlan with
+	// safely quoted chmod g-w '<dir>' remediation and leaves ZERO mutations.
+	failCmd := exec.Command(bin, "init",
+		"--non-interactive",
+		"--harnesses", "codex",
+		"--config-dir", cfgDir,
+		"--workstation-unlock-file", unlockFile,
+		"--install-service",
+		"--service-dir", svcDir,
+	)
+	failCmd.Env = makeIsolatedEnv(fakeHome, fakeBin)
+	var failOut, failErr bytes.Buffer
+	failCmd.Stdout = &failOut
+	failCmd.Stderr = &failErr
+	if err := failCmd.Run(); err == nil {
+		t.Fatalf("Control 6a: expected non-zero exit on 0775 skills dir, got exit 0\nstdout:\n%s\nstderr:\n%s", failOut.String(), failErr.String())
+	}
+
+	wantQuotedCmd := "chmod g-w '" + strings.ReplaceAll(skillsDir, "'", "'\\''") + "'"
+	if !strings.Contains(failErr.String(), wantQuotedCmd) || !strings.Contains(failErr.String(), "umask 0002") {
+		t.Fatalf("Control 6a: stderr missing safely quoted %q or umask 0002 guidance:\n%s", wantQuotedCmd, failErr.String())
+	}
+	for _, absent := range []string{cfgDir, unlockFile, svcDir} {
+		if _, statErr := os.Lstat(absent); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("Control 6a violation: partial artifact %q created despite 0775 preflight failure (err=%v)", absent, statErr)
+		}
+	}
+
+	// Remediation control: applying the exact emitted chmod g-w command unblocks
+	// alchat init cleanly.
+	fixCmd := exec.Command("/bin/sh", "-c", wantQuotedCmd)
+	if out, err := fixCmd.CombinedOutput(); err != nil {
+		t.Fatalf("remediation command %q failed: %v\n%s", wantQuotedCmd, err, out)
+	}
+	okCmd := exec.Command(bin, "init",
+		"--non-interactive",
+		"--harnesses", "codex",
+		"--config-dir", cfgDir,
+		"--workstation-unlock-file", unlockFile,
+		"--install-service",
+		"--service-dir", svcDir,
+	)
+	okCmd.Env = makeIsolatedEnv(fakeHome, fakeBin)
+	var okOut, okErr bytes.Buffer
+	okCmd.Stdout = &okOut
+	okCmd.Stderr = &okErr
+	if err := okCmd.Run(); err != nil {
+		t.Fatalf("alchat init after chmod g-w failed: %v\nstdout:\n%s\nstderr:\n%s", err, okOut.String(), okErr.String())
+	}
+	if _, err := os.Stat(filepath.Join(cfgDir, "client.json")); err != nil {
+		t.Fatalf("expected client.json after remediation: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(skillsDir, "al-chat-orchestrator", "SKILL.md")); err != nil {
+		t.Fatalf("expected installed skills after remediation: %v", err)
+	}
+}

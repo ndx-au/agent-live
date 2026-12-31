@@ -54,55 +54,144 @@ func validateDestPathSyntax(p string) error {
 	return nil
 }
 
-// checkIntermediateSymlinks checks intermediate path components leading to
-// destDir without rejecting OS-level root symlinks (such as /var -> /private/var
-// on macOS). When trustBase is provided and is an ancestor of destDir, every
-// existing component strictly below trustBase down to destDir is verified with
-// Lstat. Otherwise, destDir itself and its immediate parent (when non-root and
-// not a system temp root) are verified with Lstat.
-func checkIntermediateSymlinks(destDir, trustBase string) error {
-	destClean := filepath.Clean(destDir)
-	if trustBase != "" {
-		baseClean := filepath.Clean(trustBase)
-		rel, err := filepath.Rel(baseClean, destClean)
-		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			cur := baseClean
-			for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
-				if seg == "" || seg == "." {
-					continue
-				}
-				cur = filepath.Join(cur, seg)
-				fi, statErr := os.Lstat(cur)
-				if statErr != nil {
-					if errors.Is(statErr, os.ErrNotExist) {
-						return nil
-					}
-					return fmt.Errorf("%w: lstat %q: %v", ErrUnsafeTarget, cur, statErr)
-				}
-				if fi.Mode()&os.ModeSymlink != 0 {
-					return fmt.Errorf("%w: %w: path component %q is a symlink", ErrUnsafeTarget, ErrSymlinkRejected, cur)
-				}
-				if !fi.IsDir() {
-					return fmt.Errorf("%w: path component %q is not a directory", ErrUnsafeTarget, cur)
-				}
-			}
-			return nil
-		}
+// isOSRootAncestor reports well-known system root directories where OS-level
+// symlinks (such as /var -> /private/var on macOS) or root ownership are normal.
+func isOSRootAncestor(p string) bool {
+	switch filepath.Clean(p) {
+	case "/", "/tmp", "/var", "/private", "/private/tmp", "/private/var", "/home", "/Users", "/mnt":
+		return true
+	default:
+		return false
 	}
+}
 
-	// Fallback when no trustBase applies: verify destDir and its immediate
-	// parent when it is not a system root.
-	parent := filepath.Dir(destClean)
-	if parent != destClean && parent != "/" && parent != "/tmp" && parent != "/var" {
-		if fi, err := os.Lstat(parent); err == nil {
+// ancestorPaths returns all ancestor directories of cleanPath strictly above
+// cleanPath, ordered top-down from filesystem root.
+func ancestorPaths(cleanPath string) []string {
+	parent := filepath.Dir(cleanPath)
+	if parent == cleanPath {
+		return nil
+	}
+	var rev []string
+	cur := parent
+	for {
+		rev = append(rev, cur)
+		next := filepath.Dir(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	out := make([]string, len(rev))
+	for i := range rev {
+		out[i] = rev[len(rev)-1-i]
+	}
+	return out
+}
+
+// isUnderOrEqual reports whether childClean is equal to or strictly inside
+// baseClean.
+func isUnderOrEqual(childClean, baseClean string) bool {
+	if baseClean == "" {
+		return false
+	}
+	if childClean == baseClean {
+		return true
+	}
+	rel, err := filepath.Rel(baseClean, childClean)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// auditDestAncestors audits every existing ancestor directory of destClean
+// top-down from "/" so an attacker-writable or symlinked ancestor can never
+// undermine destination checks or trigger misleading remediation hints.
+//
+// Ancestors strictly above trustBase (or system roots when trustBase is empty)
+// allow root-owned non-writable directories and sticky root temp roots (such
+// as /tmp 1777) plus OS-level root symlinks. Existing directories at or below
+// trustBase (and any non-OS-root parent when trustBase is empty) must be
+// non-symlink, user-owned, and non-group/world-writable.
+func auditDestAncestors(destClean, trustBase string) error {
+	baseClean := ""
+	if strings.TrimSpace(trustBase) != "" {
+		baseClean = filepath.Clean(trustBase)
+	}
+	euid := currentEUID()
+	ancestors := ancestorPaths(destClean)
+
+	for _, cur := range ancestors {
+		strictUserZone := false
+		if baseClean != "" && isUnderOrEqual(destClean, baseClean) {
+			strictUserZone = isUnderOrEqual(cur, baseClean)
+		} else if !isOSRootAncestor(cur) && cur == filepath.Dir(destClean) {
+			// When no trustBase was supplied, still enforce strict non-symlink
+			// and write-safety checks on the immediate non-OS-root parent.
+			strictUserZone = true
+		}
+
+		if strictUserZone {
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return fmt.Errorf("%w: lstat ancestor %q: %v", ErrUnsafeTarget, cur, err)
+			}
 			if fi.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("%w: %w: parent directory %q is a symlink", ErrUnsafeTarget, ErrSymlinkRejected, parent)
+				return fmt.Errorf("%w: %w: path component %q is a symlink", ErrUnsafeTarget, ErrSymlinkRejected, cur)
 			}
 			if !fi.IsDir() {
-				return fmt.Errorf("%w: parent path %q is not a directory", ErrUnsafeTarget, parent)
+				return fmt.Errorf("%w: path component %q is not a directory", ErrUnsafeTarget, cur)
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("%w: lstat %q: %v", ErrUnsafeTarget, parent, err)
+			fd, openErr := unix.Open(cur, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			if openErr != nil {
+				if errors.Is(openErr, unix.ELOOP) {
+					return fmt.Errorf("%w: %w: path component %q is a symlink", ErrUnsafeTarget, ErrSymlinkRejected, cur)
+				}
+				if errors.Is(openErr, unix.ENOTDIR) {
+					return fmt.Errorf("%w: path component %q is not a directory", ErrUnsafeTarget, cur)
+				}
+				return fmt.Errorf("%w: open ancestor %q: %v", ErrUnsafeTarget, cur, openErr)
+			}
+			var st unix.Stat_t
+			fErr := unix.Fstat(fd, &st)
+			_ = unix.Close(fd)
+			if fErr != nil {
+				return fmt.Errorf("%w: fstat ancestor %q: %v", ErrUnsafeTarget, cur, fErr)
+			}
+			if err := validateExistingDirStat(cur, st); err != nil {
+				return err
+			}
+			continue
+		}
+
+		// Higher/external ancestor check (follows OS root symlinks like /var -> /private/var).
+		fi, err := os.Stat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("%w: stat ancestor %q: %v", ErrUnsafeTarget, cur, err)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("%w: ancestor %q is not a directory", ErrUnsafeTarget, cur)
+		}
+		var st unix.Stat_t
+		if sErr := unix.Stat(cur, &st); sErr != nil {
+			return fmt.Errorf("%w: stat ancestor %q: %v", ErrUnsafeTarget, cur, sErr)
+		}
+		if int(st.Uid) != euid && st.Uid != 0 {
+			return fmt.Errorf("%w: %w: ancestor %q is owned by uid %d, want %d or 0", ErrUnsafeTarget, ErrUnexpectedOwner, cur, st.Uid, euid)
+		}
+		if st.Uid == 0 {
+			if st.Mode&0o022 != 0 && fi.Mode()&os.ModeSticky == 0 {
+				return fmt.Errorf("%w: %w: root ancestor %q has unsafe mode %04o without sticky bit", ErrUnsafeTarget, ErrInsecurePermissions, cur, st.Mode&0o7777)
+			}
+			continue
+		}
+		// User-owned ancestor above trustBase: must not be group/world writable.
+		if err := validateExistingDirStat(cur, st); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -110,7 +199,9 @@ func checkIntermediateSymlinks(destDir, trustBase string) error {
 
 // validateExistingDirStat verifies a directory Stat_t opened via O_NOFOLLOW:
 // directory type, current effective UID ownership, owner rwx, and zero
-// group/world write bits.
+// group/world write bits. When a user-owned non-symlink directory fails
+// strictly due to group-write (0775, no world-write), it returns
+// *GroupWritableDirError with a safely quoted `chmod g-w` remediation.
 func validateExistingDirStat(path string, st unix.Stat_t) error {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return fmt.Errorf("%w: %q is not a directory", ErrUnsafeTarget, path)
@@ -119,11 +210,18 @@ func validateExistingDirStat(path string, st unix.Stat_t) error {
 	if int(st.Uid) != euid {
 		return fmt.Errorf("%w: %w: directory %q is owned by uid %d, want %d", ErrUnsafeTarget, ErrUnexpectedOwner, path, st.Uid, euid)
 	}
-	if st.Mode&0o022 != 0 {
-		return fmt.Errorf("%w: %w: directory %q has mode %04o (group/world writable)", ErrUnsafeTarget, ErrInsecurePermissions, path, st.Mode&0o7777)
-	}
 	if st.Mode&0o700 != 0o700 {
 		return fmt.Errorf("%w: %w: directory %q has mode %04o (owner requires rwx)", ErrUnsafeTarget, ErrInsecurePermissions, path, st.Mode&0o7777)
+	}
+	if st.Mode&0o022 != 0 {
+		if st.Mode&0o002 == 0 && st.Mode&0o020 != 0 {
+			return &GroupWritableDirError{
+				Path:        path,
+				Mode:        os.FileMode(st.Mode & 0o7777),
+				Remediation: "chmod g-w " + ShellQuote(path),
+			}
+		}
+		return fmt.Errorf("%w: %w: directory %q has mode %04o (group/world writable)", ErrUnsafeTarget, ErrInsecurePermissions, path, st.Mode&0o7777)
 	}
 	return nil
 }
@@ -160,11 +258,11 @@ func openExistingDestDir(destDir, trustBase string) (int, bool, error) {
 	if err := validateDestPathSyntax(destDir); err != nil {
 		return -1, false, err
 	}
-	if err := checkIntermediateSymlinks(destDir, trustBase); err != nil {
+	destClean := filepath.Clean(destDir)
+	if err := auditDestAncestors(destClean, trustBase); err != nil {
 		return -1, false, err
 	}
 
-	destClean := filepath.Clean(destDir)
 	fi, err := os.Lstat(destClean)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -239,11 +337,10 @@ func ensureDestDir(destDir, trustBase string) (int, error) {
 	if err := validateDestPathSyntax(destDir); err != nil {
 		return -1, err
 	}
-	if err := checkIntermediateSymlinks(destDir, trustBase); err != nil {
+	destClean := filepath.Clean(destDir)
+	if err := auditDestAncestors(destClean, trustBase); err != nil {
 		return -1, err
 	}
-
-	destClean := filepath.Clean(destDir)
 
 	// Walk up until we find the deepest existing path.
 	var missing []string

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path"
 	"sort"
 	"strings"
@@ -40,6 +41,47 @@ var (
 	ErrCorruptManifest     = errors.New("corrupt skills manifest")
 	ErrMissingHomeDir      = errors.New("unable to determine user home directory")
 )
+
+// ShellQuote wraps s in POSIX single quotes, escaping embedded single quotes.
+func ShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+// GroupWritableDirError reports a user-owned, non-symlink directory with a safe
+// ancestor chain that failed strictly due to group-write permissions (for
+// example mode 0775 under Debian/Ubuntu umask 0002 User Private Group defaults).
+type GroupWritableDirError struct {
+	Path        string
+	Mode        os.FileMode
+	Remediation string
+}
+
+// Error implements error.
+func (e *GroupWritableDirError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf(
+		"%s: %s: directory %q has mode %04o (group-writable, common on umask 0002 User Private Group setups; alchat never auto-chmods user directories); run: %s",
+		ErrUnsafeTarget, ErrInsecurePermissions, e.Path, e.Mode&0o7777, e.Remediation,
+	)
+}
+
+// Unwrap preserves errors.Is matching against ErrUnsafeTarget and ErrInsecurePermissions.
+func (e *GroupWritableDirError) Unwrap() []error {
+	return []error{ErrUnsafeTarget, ErrInsecurePermissions}
+}
+
+// ExtractGroupWritableRemediation reports whether err wraps a
+// *GroupWritableDirError and returns the directory path and safely quoted
+// `chmod g-w '<dir>'` command.
+func ExtractGroupWritableRemediation(err error) (dir, cmd string, ok bool) {
+	var gw *GroupWritableDirError
+	if errors.As(err, &gw) && gw != nil {
+		return gw.Path, gw.Remediation, true
+	}
+	return "", "", false
+}
 
 // SkillFile represents one portable file belonging to a skill directory.
 type SkillFile struct {

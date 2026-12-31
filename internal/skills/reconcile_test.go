@@ -1040,3 +1040,184 @@ func TestKnownBadControl6b_LegacySymlinkWarnsWithoutFollowingOrDeleting(t *testi
 		t.Fatalf("outside legacy target was altered: %q, err=%v", got, err)
 	}
 }
+
+func TestP12S01_UPG0775RemediationAndSafeShellQuoting(t *testing.T) {
+	bundle, err := EmbeddedBundle()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("0775 destination emits safely quoted chmod g-w and umask 0002 guidance", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "bob's home")
+		dest := filepath.Join(home, ".agents", "skills")
+		if err := os.MkdirAll(filepath.Join(home, ".agents"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dest, 0o775); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := PlanReconcile(bundle, dest, ReconcileOptions{TrustBase: home})
+		if !errors.Is(err, ErrUnsafeTarget) || !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("expected ErrUnsafeTarget+ErrInsecurePermissions, got %v", err)
+		}
+		gotDir, gotCmd, ok := ExtractGroupWritableRemediation(err)
+		if !ok {
+			t.Fatalf("expected GroupWritableDirError remediation for 0775, got %v", err)
+		}
+		if gotDir != dest {
+			t.Fatalf("remediation dir = %q, want %q", gotDir, dest)
+		}
+		wantCmd := "chmod g-w " + ShellQuote(dest)
+		if gotCmd != wantCmd || !strings.Contains(gotCmd, "'\\''") {
+			t.Fatalf("remediation cmd = %q, want %q with escaped single quote", gotCmd, wantCmd)
+		}
+		if !strings.Contains(err.Error(), "umask 0002") || !strings.Contains(err.Error(), "never auto-chmods") || !strings.Contains(err.Error(), wantCmd) {
+			t.Fatalf("error missing umask 0002 / no-auto-chmod / command guidance: %v", err)
+		}
+	})
+
+	t.Run("0775 intermediate user-owned ancestor emits chmod g-w for ancestor", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "home")
+		agentsDir := filepath.Join(home, ".agents")
+		dest := filepath.Join(agentsDir, "skills")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(agentsDir, 0o775); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := PlanReconcile(bundle, dest, ReconcileOptions{TrustBase: home})
+		if !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("expected ErrInsecurePermissions, got %v", err)
+		}
+		gotDir, gotCmd, ok := ExtractGroupWritableRemediation(err)
+		if !ok || gotDir != agentsDir || gotCmd != "chmod g-w "+ShellQuote(agentsDir) {
+			t.Fatalf("unexpected ancestor remediation: ok=%v dir=%q cmd=%q err=%v", ok, gotDir, gotCmd, err)
+		}
+	})
+
+	t.Run("0777 world-writable and 0575 missing owner-rwx do not emit chmod g-w", func(t *testing.T) {
+		for _, mode := range []os.FileMode{0o777, 0o575} {
+			home := filepath.Join(t.TempDir(), "home")
+			dest := filepath.Join(home, ".agents", "skills")
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dest, mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dest, 0o700) })
+
+			_, err := PlanReconcile(bundle, dest, ReconcileOptions{TrustBase: home})
+			if !errors.Is(err, ErrInsecurePermissions) {
+				t.Fatalf("mode %04o: expected ErrInsecurePermissions, got %v", mode, err)
+			}
+			if _, cmd, ok := ExtractGroupWritableRemediation(err); ok {
+				t.Fatalf("mode %04o must not suggest chmod g-w (%q)", mode, cmd)
+			}
+		}
+	})
+}
+
+func TestP12S01_AncestorTrustAudit(t *testing.T) {
+	bundle, err := EmbeddedBundle()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("world-writable 0777 ancestor blocks 0775 dest without chmod g-w hint", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "home")
+		agentsDir := filepath.Join(home, ".agents")
+		dest := filepath.Join(agentsDir, "skills")
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dest, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(agentsDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := PlanReconcile(bundle, dest, ReconcileOptions{TrustBase: home})
+		if !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("expected ErrInsecurePermissions, got %v", err)
+		}
+		if _, cmd, ok := ExtractGroupWritableRemediation(err); ok {
+			t.Fatalf("unsafe 0777 ancestor must suppress chmod g-w hint on dest, got %q", cmd)
+		}
+	})
+
+	t.Run("world-writable 0777 ancestor blocks creation when dest is absent", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "home")
+		agentsDir := filepath.Join(home, ".agents")
+		dest := filepath.Join(agentsDir, "skills")
+		if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(agentsDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := PlanReconcile(bundle, dest, ReconcileOptions{TrustBase: home}); !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("PlanReconcile expected ErrInsecurePermissions, got %v", err)
+		}
+		if _, err := ApplyReconcile(bundle, dest, ReconcileOptions{TrustBase: home}); !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("ApplyReconcile expected ErrInsecurePermissions, got %v", err)
+		}
+		if _, statErr := os.Lstat(dest); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("dest must not be created under unsafe ancestor: %v", statErr)
+		}
+	})
+
+	t.Run("foreign-owned ancestor fails closed with ErrUnexpectedOwner", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "home")
+		agentsDir := filepath.Join(home, ".agents")
+		dest := filepath.Join(agentsDir, "skills")
+		if err := os.MkdirAll(dest, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		origEUID := currentEUID
+		currentEUID = func() int { return os.Geteuid() + 1 }
+		t.Cleanup(func() { currentEUID = origEUID })
+
+		_, err := PlanReconcile(bundle, dest, ReconcileOptions{TrustBase: home})
+		if !errors.Is(err, ErrUnexpectedOwner) {
+			t.Fatalf("expected ErrUnexpectedOwner, got %v", err)
+		}
+		if _, cmd, ok := ExtractGroupWritableRemediation(err); ok {
+			t.Fatalf("foreign-owned ancestor must not emit chmod g-w: %q", cmd)
+		}
+	})
+
+	t.Run("0777 ancestor above TrustBase fails closed", func(t *testing.T) {
+		outer := filepath.Join(t.TempDir(), "outer")
+		home := filepath.Join(outer, "home")
+		dest := filepath.Join(home, ".agents", "skills")
+		if err := os.MkdirAll(dest, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(outer, 0o777); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := PlanReconcile(bundle, dest, ReconcileOptions{TrustBase: home})
+		if !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("expected ErrInsecurePermissions for 0777 outer ancestor, got %v", err)
+		}
+		if _, cmd, ok := ExtractGroupWritableRemediation(err); ok {
+			t.Fatalf("0777 outer ancestor must not emit chmod g-w: %q", cmd)
+		}
+	})
+}
