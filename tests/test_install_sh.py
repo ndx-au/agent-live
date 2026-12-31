@@ -60,6 +60,12 @@ def _make_release_bundle(
 
     with tarfile.open(archive_path, "w:gz") as tf:
         tf.add(binary_path, arcname=f"{stem}/alchat")
+        chat_init_dir = ROOT / ".chat-init"
+        if chat_init_dir.is_dir():
+            for tmpl in ("README.md", "AGENTS.md"):
+                tmpl_path = chat_init_dir / tmpl
+                if tmpl_path.is_file():
+                    tf.add(tmpl_path, arcname=f"{stem}/.chat-init/{tmpl}")
 
     digest = _sha256_file(archive_path)
     sums_path = release_dir / "SHA256SUMS.txt"
@@ -235,13 +241,14 @@ class TestInstallSh(unittest.TestCase):
                     f"bashism ({label}) found at scripts/install.sh:{lineno}: {raw}",
                 )
 
-        # Thin-delivery boundary: zero duplicated wizard, keygen, skill, or config logic.
+        # Thin-delivery boundary: zero duplicated wizard, keygen, passphrase, or crypto logic.
         for forbidden in (
-            "authorized_keys.json",
-            "client.json",
-            ".alchat-skills-manifest.json",
             ".key.enc",
             "ALCHAT_PASSPHRASE",
+            "argon2",
+            "xchacha",
+            "ed25519",
+            "alchat key",
         ):
             self.assertNotIn(
                 forbidden,
@@ -352,6 +359,7 @@ class TestInstallSh(unittest.TestCase):
 
                 env = os.environ.copy()
                 env["PATH"] = "/usr/bin:/bin"
+                env["HOME"] = str(case_dir)
                 proc = self._run_installer(
                     [
                         "--version",
@@ -441,6 +449,8 @@ class TestInstallSh(unittest.TestCase):
 
                 mutate_fn(rel_copy)
 
+                env = os.environ.copy()
+                env["HOME"] = str(case_dir)
                 proc = self._run_installer(
                     [
                         "--version",
@@ -451,6 +461,7 @@ class TestInstallSh(unittest.TestCase):
                         str(bin_dir),
                         "--binary-only",
                     ],
+                    env=env,
                     stage_tmp=stage_tmp,
                 )
                 self.assertNotEqual(proc.returncode, 0, f"expected Control 5c failure for {name}")
@@ -582,6 +593,7 @@ class TestInstallSh(unittest.TestCase):
 
         env = os.environ.copy()
         env["PATH"] = f"{trap_bin}:/usr/bin:/bin"
+        env["HOME"] = str(case_dir)
 
         for target_dir in (ro_dir, ro_dir / "nested-child"):
             with self.subTest(target_dir=str(target_dir)):
@@ -999,6 +1011,521 @@ cp "{self.release_dir}/$base" "$out"
         )
         self.assertTrue((bin_dir / "alchat").is_file())
         self.assertEqual(list(stage_tmp.iterdir()), [])
+
+    def test_m5_chat_init_cached_and_modified_preserved_on_reinstall(self):
+        case_dir = self._new_case_dir("chat-init-cache")
+        home_dir = case_dir / "home"
+        bin_dir = case_dir / "bin"
+        cfg_dir = case_dir / "cfg"
+        stage_tmp = case_dir / "tmp"
+        home_dir.mkdir(parents=True)
+        stage_tmp.mkdir(parents=True)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home_dir), "TMPDIR": str(stage_tmp)}
+
+        # --binary-only --dry-run must preview without creating binary or chat-init cache.
+        dry = self._run_installer(
+            [
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+                "--binary-only",
+                "--dry-run",
+            ],
+            env=env,
+            stage_tmp=stage_tmp,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("chat-init", dry.stdout)
+        self.assertFalse((bin_dir / "alchat").exists())
+        self.assertFalse((cfg_dir / "chat-init").exists())
+
+        # Real install caches .chat-init/{README.md,AGENTS.md} matching repo templates.
+        inst = self._run_installer(
+            [
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+                "--binary-only",
+            ],
+            env=env,
+            stage_tmp=stage_tmp,
+        )
+        self.assertEqual(inst.returncode, 0, inst.stderr)
+        cache_dir = cfg_dir / "chat-init"
+        for tmpl in ("README.md", "AGENTS.md"):
+            self.assertEqual(
+                (cache_dir / tmpl).read_bytes(),
+                (ROOT / ".chat-init" / tmpl).read_bytes(),
+                f"cached .chat-init/{tmpl} mismatch",
+            )
+
+        # Locally modified chat-init/README.md MUST be preserved on reinstall.
+        custom_readme = "# Custom team .chat README\n"
+        (cache_dir / "README.md").write_text(custom_readme, encoding="utf-8")
+        reinst = self._run_installer(
+            [
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+                "--binary-only",
+            ],
+            env=env,
+            stage_tmp=stage_tmp,
+        )
+        self.assertEqual(reinst.returncode, 0, reinst.stderr)
+        self.assertIn("preserving locally modified", reinst.stderr)
+        self.assertEqual((cache_dir / "README.md").read_text(encoding="utf-8"), custom_readme)
+
+    def test_m5_known_bad_control_6f_debian_login_shell_path_and_shadowing(self):
+        case_dir = self._new_case_dir("control-6f")
+        home_dir = case_dir / "home"
+        user_bin = home_dir / ".local" / "bin"
+        shadow_bin = case_dir / "shadow-bin"
+        cfg_dir = case_dir / "cfg"
+        stage_tmp = case_dir / "tmp"
+        home_dir.mkdir(parents=True)
+        shadow_bin.mkdir(parents=True)
+        stage_tmp.mkdir(parents=True)
+
+        # Preceding shadowed alchat earlier in PATH triggers warning.
+        _write_executable(shadow_bin / "alchat", "#!/bin/sh\necho old-shadow\n")
+
+        env = {
+            "PATH": f"{shadow_bin}:/usr/local/bin:/usr/bin:/bin",
+            "HOME": str(home_dir),
+            "TMPDIR": str(stage_tmp),
+        }
+        proc = self._run_installer(
+            [
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--bin-dir",
+                str(user_bin),
+                "--config-dir",
+                str(cfg_dir),
+                "--binary-only",
+            ],
+            env=env,
+            stage_tmp=stage_tmp,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(str(user_bin / "alchat"), proc.stdout)
+        self.assertIn("~/.profile", proc.stdout)
+        self.assertIn("/bin/bash -lc 'command -v alchat && alchat version'", proc.stdout)
+        self.assertIn("preceding alchat binary shadows", proc.stderr)
+        self.assertIn(str(shadow_bin / "alchat"), proc.stderr)
+        # Must never auto-edit ~/.profile.
+        self.assertFalse((home_dir / ".profile").exists())
+
+        # Control 6f: simulate Debian /etc/profile login-shell PATH wipe under /bin/bash -lc.
+        login_check = (
+            'PATH=/usr/local/bin:/usr/bin:/bin; '
+            '[ -r "$HOME/.profile" ] && . "$HOME/.profile"; '
+            'command -v alchat && alchat version'
+        )
+        before = subprocess.run(
+            ["/bin/bash", "-lc", login_check],
+            env={"HOME": str(home_dir), "PATH": f"{user_bin}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(before.returncode, 0, "Control 6f: clean Debian login shell must fail before ~/.profile remediation")
+
+        # Apply documented ~/.profile remediation and confirm /bin/bash -lc succeeds.
+        (home_dir / ".profile").write_text(f'export PATH="{user_bin}:$PATH"\n', encoding="utf-8")
+        after = subprocess.run(
+            ["/bin/bash", "-lc", login_check],
+            env={"HOME": str(home_dir), "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(after.returncode, 0, f"login shell failed after remediation:\n{after.stderr}")
+        self.assertIn(f"alchat {TEST_VERSION}", after.stdout)
+
+    def test_m5_uninstall_and_remove_lifecycle_with_control_6b(self):
+        import socket
+        import time
+
+        # 1. End-to-end uninstall with live daemon, Layer 2 pre-stop notice,
+        #    unmodified skills + chat-init cleanup, user systemd unit removal,
+        #    and config preservation by default.
+        case_dir = self._new_case_dir("uninstall-live")
+        home_dir = case_dir / "home"
+        bin_dir = home_dir / ".local" / "bin"
+        cfg_dir = home_dir / ".config" / "alchat"
+        stage_tmp = case_dir / "tmp"
+        stub_bin = case_dir / "stub-bin"
+        home_dir.mkdir(parents=True)
+        stage_tmp.mkdir(parents=True)
+        stub_bin.mkdir(parents=True)
+
+        pass_file = case_dir / "workstation.pass"
+        pass_file.write_text("SYNTH_UNINSTALL_PASS_4455\n", encoding="utf-8")
+        pass_file.chmod(0o600)
+
+        # Install binary + cache .chat-init + bootstrap codex with workstation unlock + skills.
+        base_env = {
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+            "HOME": str(home_dir),
+            "TMPDIR": str(stage_tmp),
+        }
+        inst = self._run_installer(
+            [
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+                "--",
+                "--non-interactive",
+                "--harnesses",
+                "codex",
+                "--workstation-unlock-file",
+                str(pass_file),
+            ],
+            env=base_env,
+            stage_tmp=stage_tmp,
+        )
+        self.assertEqual(inst.returncode, 0, f"setup install failed:\n{inst.stderr}")
+
+        # Seed an additional user key for peer observer + user systemd unit + legacy alchat skill.
+        peer_env = {**base_env, "ALCHAT_PASSPHRASE_FILE": str(pass_file)}
+        subprocess.run(
+            [
+                str(bin_dir / "alchat"),
+                "key",
+                "gen",
+                "--name",
+                "observer",
+                "--harness",
+                "custom",
+                "--config-dir",
+                str(cfg_dir),
+            ],
+            env=peer_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        user_svc_dir = home_dir / ".config" / "systemd" / "user"
+        user_svc_dir.mkdir(parents=True)
+        user_svc = user_svc_dir / "alchat.service"
+        user_svc.write_text("[Unit]\nDescription=test\n", encoding="utf-8")
+        systemctl_log = case_dir / "systemctl.log"
+        _write_executable(
+            stub_bin / "systemctl",
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{systemctl_log}"\nexit 0\n',
+        )
+
+        # Short socket path under case_dir (< 104 bytes) passed via ALCHAT_SOCKET.
+        sock_path = Path(tempfile.mkdtemp(prefix="al-uninst-")) / "s.sock"
+        self.addCleanup(lambda: shutil.rmtree(sock_path.parent, ignore_errors=True))
+
+        serve_proc = subprocess.Popen(
+            [
+                str(bin_dir / "alchat"),
+                "serve",
+                "--config-dir",
+                str(cfg_dir),
+                "--socket",
+                str(sock_path),
+            ],
+            env=base_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(lambda: serve_proc.poll() is None and serve_proc.terminate())
+
+        deadline = time.monotonic() + 5.0
+        ready = False
+        while time.monotonic() < deadline:
+            if sock_path.exists():
+                probe = subprocess.run(
+                    [
+                        str(bin_dir / "alchat"),
+                        "status",
+                        "--config-dir",
+                        str(cfg_dir),
+                        "--socket",
+                        str(sock_path),
+                        "--json",
+                    ],
+                    env={**base_env, "ALCHAT_KEY": "codex"},
+                    capture_output=True,
+                    text=True,
+                )
+                if probe.returncode == 0:
+                    ready = True
+                    break
+            time.sleep(0.05)
+        self.assertTrue(ready, "ephemeral daemon failed to become ready")
+
+        # Post an initial message in warroom so the room exists in Hub.ListRooms,
+        # then have observer join via blocking wait.
+        subprocess.run(
+            [
+                str(bin_dir / "alchat"),
+                "say",
+                "--room",
+                "warroom",
+                "--from",
+                "codex",
+                "--key",
+                "codex",
+                "--config-dir",
+                str(cfg_dir),
+                "--socket",
+                str(sock_path),
+                "session active",
+            ],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        # Join room "warroom" as observer via blocking wait so Layer 2 notices an active room+peer.
+        wait_proc = subprocess.Popen(
+            [
+                str(bin_dir / "alchat"),
+                "wait",
+                "--room",
+                "warroom",
+                "--from",
+                "observer",
+                "--key",
+                "observer",
+                "--since",
+                "latest",
+                "--config-dir",
+                str(cfg_dir),
+                "--socket",
+                str(sock_path),
+                "--timeout",
+                "15s",
+                "--json",
+            ],
+            env=peer_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(lambda: wait_proc.poll() is None and wait_proc.terminate())
+
+        # Poll who --room warroom --json until observer's Wait registers listening presence.
+        join_deadline = time.monotonic() + 5.0
+        joined = False
+        while time.monotonic() < join_deadline:
+            self.assertIsNone(wait_proc.poll(), "observer wait exited unexpectedly early")
+            who_probe = subprocess.run(
+                [
+                    str(bin_dir / "alchat"),
+                    "who",
+                    "--room",
+                    "warroom",
+                    "--config-dir",
+                    str(cfg_dir),
+                    "--socket",
+                    str(sock_path),
+                    "--json",
+                ],
+                env={**base_env, "ALCHAT_KEY": "codex"},
+                capture_output=True,
+                text=True,
+            )
+            if who_probe.returncode == 0 and '"observer"' in who_probe.stdout:
+                joined = True
+                break
+            time.sleep(0.05)
+        self.assertTrue(joined, "observer failed to join warroom before dry-run uninstall")
+
+        uninst_env = {**base_env, "ALCHAT_SOCKET": str(sock_path), "ALCHAT_KEY": "codex"}
+
+        # 1a. --uninstall --dry-run surfaces active room/peer without mutating or posting.
+        dry_uninst = self._run_installer(
+            [
+                "--uninstall",
+                "--dry-run",
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+            ],
+            env=uninst_env,
+            stage_tmp=stage_tmp,
+        )
+        self.assertEqual(dry_uninst.returncode, 0, dry_uninst.stderr)
+        self.assertIn("warroom", dry_uninst.stdout)
+        self.assertIn("observer", dry_uninst.stdout)
+        self.assertIn("dry-run: would remove binary", dry_uninst.stdout)
+        self.assertTrue((bin_dir / "alchat").is_file())
+        self.assertTrue(user_svc.is_file())
+        self.assertTrue((cfg_dir / "chat-init" / "README.md").is_file())
+
+        # 1b. Modify one skill (al-chat-ops) and preserve legacy alchat/ skill to test Control 6b.
+        skills_root = home_dir / ".agents" / "skills"
+        ops_skill = skills_root / "al-chat-ops" / "SKILL.md"
+        ops_custom = ops_skill.read_text(encoding="utf-8") + "\n<!-- local edit -->\n"
+        ops_skill.write_text(ops_custom, encoding="utf-8")
+        legacy_dir = skills_root / "alchat"
+        legacy_dir.mkdir()
+        (legacy_dir / "SKILL.md").write_text("# legacy\n", encoding="utf-8")
+
+        # 1c. Real --uninstall with --grace 1 sends Layer 2 --kind status notice and removes unmodified artifacts.
+        real_uninst = self._run_installer(
+            [
+                "--uninstall",
+                "--grace",
+                "1",
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+            ],
+            env=uninst_env,
+            stage_tmp=stage_tmp,
+        )
+        self.assertEqual(real_uninst.returncode, 0, real_uninst.stderr)
+        self.assertIn("active room warroom", real_uninst.stdout)
+        self.assertIn("preserved config directory", real_uninst.stdout)
+        self.assertIn("preserving locally modified", real_uninst.stderr)
+        self.assertIn("preserving legacy skill directory", real_uninst.stderr)
+
+        # Verify wait_proc woke up with Layer 2 impending-shutdown status notice!
+        w_out, w_err = wait_proc.communicate(timeout=5)
+        self.assertEqual(wait_proc.returncode, 0, w_err)
+        w_payload = json.loads(w_out)
+        self.assertTrue(
+            any(m.get("kind") == "status" and "shutting down for uninstall" in m.get("text", "") for m in w_payload.get("messages", [])),
+            f"expected Layer 2 pre-stop notice in wait messages: {w_payload}",
+        )
+
+        # Stop daemon cleanly and confirm Layer 1 SIGTERM exit 0.
+        serve_proc.terminate()
+        serve_proc.wait(timeout=5)
+
+        # Binary, unmodified chat-init/, unmodified skills, and user systemd unit removed;
+        # modified al-chat-ops, legacy alchat/, and <config-dir> preserved!
+        self.assertFalse((bin_dir / "alchat").exists())
+        self.assertFalse((cfg_dir / "chat-init").exists())
+        self.assertFalse((skills_root / "al-chat-orchestrator").exists())
+        self.assertEqual(ops_skill.read_text(encoding="utf-8"), ops_custom)
+        self.assertTrue((legacy_dir / "SKILL.md").is_file())
+        self.assertFalse(user_svc.exists())
+        self.assertTrue(systemctl_log.is_file())
+        self.assertTrue((cfg_dir / "authorized_keys.json").is_file())
+        self.assertTrue((cfg_dir / "keys" / "codex.key.enc").is_file())
+        self.assertTrue((cfg_dir / "client.json").is_file())
+
+        # 2. Known-Bad Control 6b:
+        #    - strict mode (no client.json) never hangs/prompts on pre-stop notice
+        #    - modified chat-init preserved
+        #    - unwritable bin dir refuses without sudo/doas
+        #    - --remove --purge-config removes config-dir explicitly
+        (cfg_dir / "client.json").unlink()
+        (cfg_dir / "chat-init").mkdir()
+        (cfg_dir / "chat-init" / "README.md").write_text("# user edited\n", encoding="utf-8")
+
+        # Reinstall binary into bin_dir so we test strict-mode fallback + --remove --purge-config.
+        self._run_installer(
+            [
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+                "--binary-only",
+            ],
+            env=base_env,
+            stage_tmp=stage_tmp,
+        )
+        # Re-edit chat-init/README.md after binary-only install.
+        (cfg_dir / "chat-init" / "README.md").write_text("# user edited\n", encoding="utf-8")
+
+        if os.geteuid() != 0:
+            ro_dir = case_dir / "ro-sys-bin"
+            ro_dir.mkdir()
+            _write_executable(ro_dir / "alchat", "#!/bin/sh\nexit 0\n")
+            ro_dir.chmod(0o555)
+            self.addCleanup(lambda: ro_dir.chmod(0o755))
+            ro_uninst = self._run_installer(
+                [
+                    "--remove",
+                    "--bin-dir",
+                    str(ro_dir),
+                    "--config-dir",
+                    str(cfg_dir),
+                ],
+                env=base_env,
+                stage_tmp=stage_tmp,
+            )
+            self.assertNotEqual(ro_uninst.returncode, 0, "Control 6b: unwritable bin-dir must fail closed")
+            self.assertIn("not writable", ro_uninst.stderr.lower())
+            self.assertTrue((ro_dir / "alchat").exists())
+            self.assertTrue((cfg_dir / "authorized_keys.json").is_file())
+
+        # Strict-mode --remove without --purge-config: never hangs (stdin closed), warns on fallback, preserves modified chat-init and keys.
+        strict_rm = subprocess.run(
+            [
+                "sh",
+                str(INSTALL_SH),
+                "--remove",
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+            ],
+            cwd=ROOT,
+            env=base_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(strict_rm.returncode, 0, strict_rm.stderr)
+        self.assertIn("Layer 1 SIGTERM", strict_rm.stderr)
+        self.assertEqual((cfg_dir / "chat-init" / "README.md").read_text(encoding="utf-8"), "# user edited\n")
+        self.assertTrue((cfg_dir / "authorized_keys.json").is_file())
+
+        # Explicit --purge-config removes cfg_dir cleanly.
+        purge_rm = self._run_installer(
+            [
+                "--remove",
+                "--purge-config",
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+            ],
+            env=base_env,
+            stage_tmp=stage_tmp,
+        )
+        self.assertEqual(purge_rm.returncode, 0, purge_rm.stderr)
+        self.assertFalse(cfg_dir.exists())
 
 
 if __name__ == "__main__":

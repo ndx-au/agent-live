@@ -205,6 +205,20 @@ for top_file in ("README.md", "llm.txt", "LICENSE"):
         shutil.copyfile(src, dst)
         os.chmod(dst, 0o644)
 
+chat_init_src = repo_root / ".chat-init"
+if not chat_init_src.is_dir() or chat_init_src.is_symlink():
+    raise SystemExit(f"missing or unsafe .chat-init directory: {chat_init_src}")
+chat_init_dst = stage_dir / ".chat-init"
+chat_init_dst.mkdir(parents=True, exist_ok=True)
+os.chmod(chat_init_dst, 0o755)
+for tmpl in ("README.md", "AGENTS.md"):
+    src_t = chat_init_src / tmpl
+    if src_t.is_symlink() or not src_t.is_file():
+        raise SystemExit(f"missing or unsafe .chat-init template: {src_t}")
+    dst_t = chat_init_dst / tmpl
+    shutil.copyfile(src_t, dst_t)
+    os.chmod(dst_t, 0o644)
+
 deploy_src = repo_root / "deploy"
 if not deploy_src.is_dir():
     raise SystemExit(f"missing deploy directory: {deploy_src}")
@@ -340,7 +354,7 @@ verify_artifacts() {
   abs_skills_ref_dir="$(cd "$skills_ref_dir" && pwd)"
   verify_work_dir="$(make_sub_dir "alchat-verify")"
 
-  python3 - "$abs_artifact_dir" "$version" "$abs_skills_ref_dir" "$verify_work_dir" <<'PY'
+  python3 - "$abs_artifact_dir" "$version" "$abs_skills_ref_dir" "$verify_work_dir" "${REPO_ROOT}/.chat-init" <<'PY'
 import hashlib
 import json
 import os
@@ -358,6 +372,7 @@ artifact_dir = Path(sys.argv[1]).resolve()
 version = sys.argv[2]
 skills_ref_dir = Path(sys.argv[3]).resolve()
 work_dir = Path(sys.argv[4]).resolve()
+chat_init_ref_dir = Path(sys.argv[5]).resolve()
 
 TARGETS = [
     ("darwin", "amd64"),
@@ -758,8 +773,16 @@ def verify_native_offline_skills_extraction(
 # Step 1: Verify SHA256SUMS.txt completeness and checksums across all 5 archives.
 verify_sha256sums()
 
-# Step 2: Load canonical five-skill reference bundle.
+# Step 2: Load canonical five-skill reference bundle and .chat-init templates.
 ref_entries, expected_bundle_version, legacy_bytes = load_reference_skills(skills_ref_dir)
+if not chat_init_ref_dir.is_dir() or chat_init_ref_dir.is_symlink():
+    fail(f"reference .chat-init directory missing or unsafe: {chat_init_ref_dir}")
+chat_init_ref = {}
+for tmpl_name in ("README.md", "AGENTS.md"):
+    tmpl_path = chat_init_ref_dir / tmpl_name
+    if not tmpl_path.is_file() or tmpl_path.is_symlink():
+        fail(f"reference .chat-init template missing or unsafe: {tmpl_path}")
+    chat_init_ref[tmpl_name] = tmpl_path.read_bytes()
 version_bytes = version.encode("utf-8")
 ref_tag_count = sum(data.count(version_bytes) for _, _, data in ref_entries)
 
@@ -817,6 +840,20 @@ for (target_os, target_arch), (pkg_root, _, bin_bytes) in extracted.items():
         if not arch_file.is_file() or arch_file.read_bytes() != ref_data:
             skill_errors.append(
                 f"{target_os}/{target_arch}: archive deploy/skills/{rel} differs from reference"
+            )
+
+    # Verify archive .chat-init/{README.md,AGENTS.md} match repo templates byte-for-byte
+    # AND are NOT embedded inside the Go binary.
+    arch_chat_init = pkg_root / ".chat-init"
+    for tmpl_name, tmpl_bytes in chat_init_ref.items():
+        arch_tmpl = arch_chat_init / tmpl_name
+        if not arch_tmpl.is_file() or arch_tmpl.is_symlink() or arch_tmpl.read_bytes() != tmpl_bytes:
+            skill_errors.append(
+                f"{target_os}/{target_arch}: archive .chat-init/{tmpl_name} missing or differs from reference"
+            )
+        if tmpl_bytes in bin_bytes:
+            skill_errors.append(
+                f"{target_os}/{target_arch}: .chat-init/{tmpl_name} must not be embedded inside Go binary"
             )
 
 if skill_errors:

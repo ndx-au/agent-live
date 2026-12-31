@@ -40,8 +40,18 @@ sh scripts/install.sh --version v0.1.0-beta.1
 # Offline / airgapped local artifact directory with unattended additive upgrade
 sh scripts/install.sh --version v0.1.0-beta.1 --from-dir /path/to/release -- --non-interactive --keep-existing --json
 
-# Binary-only verified install (prints secret-free manual next-step command if ~/.local/bin is not in PATH)
+# Binary-only verified install (also caches .chat-init/{README.md,AGENTS.md} into ~/.config/alchat/chat-init/)
 sh scripts/install.sh --version v0.1.0-beta.1 --from-dir /path/to/release --binary-only
+
+# Preview or run safe uninstall (`--remove` alias; preserves ~/.config/alchat/ unless --purge-config)
+sh scripts/install.sh --uninstall --dry-run
+sh scripts/install.sh --uninstall --grace 3
+```
+
+Verify Debian/Ubuntu login-shell `PATH` readiness (`/etc/profile` resets `PATH` on `/bin/bash -lc` used by harnesses such as `codex-cli`, so ensure `~/.profile` includes your user bin dir; `scripts/install.sh` never edits startup files automatically):
+
+```sh
+/bin/bash -lc 'command -v alchat && alchat version'
 ```
 
 If the target binary directory (`sh scripts/install.sh --bin-dir <dir>`, default `$HOME/.local/bin`) is unwritable, `scripts/install.sh` fails closed without invoking `sudo` or `doas` and prints explicit manual remediation commands.

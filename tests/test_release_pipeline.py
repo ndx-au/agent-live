@@ -377,6 +377,8 @@ class TestReproducibleReleaseBuildAndControls(unittest.TestCase):
                 names = [m.name for m in members]
                 self.assertIn(f"{pkg_name}/alchat", names)
                 self.assertIn(f"{pkg_name}/README.md", names)
+                self.assertIn(f"{pkg_name}/.chat-init/README.md", names)
+                self.assertIn(f"{pkg_name}/.chat-init/AGENTS.md", names)
                 self.assertFalse(
                     any(n.endswith(".go") for n in names),
                     f"Go source file unexpectedly packaged in {archive_name}",
