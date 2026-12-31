@@ -248,7 +248,9 @@ class TestInstallSh(unittest.TestCase):
             "argon2",
             "xchacha",
             "ed25519",
-            "alchat key",
+            "alchat key gen",
+            "alchat key passwd",
+            "alchat key revoke",
         ):
             self.assertNotIn(
                 forbidden,
@@ -1526,6 +1528,418 @@ cp "{self.release_dir}/$base" "$out"
         )
         self.assertEqual(purge_rm.returncode, 0, purge_rm.stderr)
         self.assertFalse(cfg_dir.exists())
+
+    def _setup_mock_ssh(
+        self,
+        case_dir: Path,
+        remote_home: Path,
+        remote_tmp: Path,
+        remote_path: str,
+        remote_env_extra: dict[str, str] | None = None,
+    ) -> tuple[Path, Path, Path]:
+        """Create a mock `ssh` executable that logs argv + stdin payloads and
+        executes the remote shell command inside an isolated remote environment."""
+        stub_bin = case_dir / "ssh-stub-bin"
+        stub_bin.mkdir(parents=True, exist_ok=True)
+        capture_dir = case_dir / "ssh-captures"
+        capture_dir.mkdir(parents=True, exist_ok=True)
+        log_file = case_dir / "ssh-calls.jsonl"
+
+        mock_ssh_py = case_dir / "mock_ssh.py"
+        mock_ssh_py.write_text(
+            f"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+
+capture_dir = Path({str(capture_dir)!r})
+log_file = Path({str(log_file)!r})
+
+args = sys.argv[1:]
+idx = 0
+while idx < len(args):
+    a = args[idx]
+    if a == "--":
+        idx += 1
+        break
+    if a == "-t":
+        idx += 1
+        continue
+    if a in ("-o", "-p", "-i", "-l", "-J"):
+        idx += 2
+        continue
+    if a.startswith("-"):
+        idx += 1
+        continue
+    break
+
+target = args[idx] if idx < len(args) else ""
+cmd_parts = args[idx + 1:]
+remote_cmd = " ".join(cmd_parts)
+
+call_num = len(list(capture_dir.glob("stdin-*.bin"))) + 1
+stdin_bytes = sys.stdin.buffer.read()
+stdin_path = capture_dir / f"stdin-{{call_num:03d}}.bin"
+stdin_path.write_bytes(stdin_bytes)
+
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "call": call_num,
+        "argv": args,
+        "target": target,
+        "cmd": remote_cmd,
+        "stdin_file": str(stdin_path),
+        "stdin_len": len(stdin_bytes),
+    }}) + "\\n")
+
+env = {{
+    "PATH": {remote_path!r},
+    "HOME": {str(remote_home)!r},
+    "TMPDIR": {str(remote_tmp)!r},
+}}
+for k, v in {json.dumps(remote_env_extra or {})}.items():
+    env[k] = v
+
+proc = subprocess.run(
+    ["/bin/sh", "-c", remote_cmd],
+    input=stdin_bytes,
+    env=env,
+    stdout=sys.stdout.buffer,
+    stderr=sys.stderr.buffer,
+)
+sys.exit(proc.returncode)
+""",
+            encoding="utf-8",
+        )
+        _write_executable(
+            stub_bin / "ssh",
+            f'#!/bin/sh\nexec "{sys.executable}" "{mock_ssh_py}" "$@"\n',
+        )
+        return stub_bin, log_file, capture_dir
+
+    def test_m5_p13_s03_remote_and_pair_remote_with_known_bad_control_6e(self):
+        # 1. Known-Bad Control 6e.3: unsafe <ssh-target> values MUST fail closed
+        #    pre-dial without ever invoking `ssh`.
+        kbc_case = self._new_case_dir("kbc6e-targets")
+        kbc_home = kbc_case / "home"
+        kbc_rhome = kbc_case / "rhome"
+        kbc_rtmp = kbc_case / "rtmp"
+        kbc_home.mkdir()
+        kbc_rhome.mkdir()
+        kbc_rtmp.mkdir()
+        stub_bin, ssh_log, _ = self._setup_mock_ssh(
+            kbc_case, kbc_rhome, kbc_rtmp, "/usr/bin:/bin"
+        )
+        kbc_env = {"PATH": f"{stub_bin}:/usr/bin:/bin", "HOME": str(kbc_home)}
+
+        unsafe_targets = [
+            "-oProxyCommand=id",
+            "-Jevil",
+            "user@-bad",
+            "host name",
+            "host\tname",
+            "host\nname",
+            "host;id",
+            "host&&id",
+            "host|cat",
+            "host$(id)",
+            "host`id`",
+            "host>out",
+            "host'q",
+            'host"q',
+            "host[0]",
+            "@host",
+            "user@",
+            "a@b@c",
+            "..",
+            ".",
+            "",
+        ]
+        for flag in ("--remote", "--pair-remote"):
+            for bad_target in unsafe_targets:
+                with self.subTest(flag=flag, bad_target=bad_target):
+                    proc = self._run_installer(
+                        [
+                            flag,
+                            bad_target,
+                            "--version",
+                            TEST_VERSION,
+                            "--from-dir",
+                            str(self.release_dir),
+                            "--dry-run",
+                        ],
+                        env=kbc_env,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, f"expected pre-dial rejection for {flag} {bad_target!r}")
+                    self.assertFalse(ssh_log.exists(), f"ssh MUST NOT be invoked for unsafe target {bad_target!r}")
+
+        # 2. --remote --dry-run and --pair-remote --dry-run MUST preview without dialing ssh or mutating disk.
+        dry_remote = self._run_installer(
+            [
+                "--remote",
+                "alice@host-b.example",
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--dry-run",
+            ],
+            env=kbc_env,
+        )
+        self.assertEqual(dry_remote.returncode, 0, dry_remote.stderr)
+        self.assertIn("dry-run:", dry_remote.stdout)
+        self.assertIn("alice@host-b.example", dry_remote.stdout)
+        self.assertIn("zero encrypted private keys", dry_remote.stdout)
+        self.assertFalse(ssh_log.exists())
+
+        dry_pair = self._run_installer(
+            [
+                "--pair-remote",
+                "alice@host-b.example",
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--dry-run",
+            ],
+            env=kbc_env,
+        )
+        self.assertEqual(dry_pair.returncode, 0, dry_pair.stderr)
+        self.assertIn("alchat key export-pub", dry_pair.stdout)
+        self.assertIn("alchat key import-pub --stdin", dry_pair.stdout)
+        self.assertIn("zero encrypted private keys", dry_pair.stdout)
+        self.assertFalse(ssh_log.exists())
+
+        # 3. Real mock-SSH E2E for `--remote` (binary install + remote init without copying local keys/passphrase).
+        rem_case = self._new_case_dir("remote-e2e")
+        local_home = rem_case / "local-home"
+        remote_home = rem_case / "remote-home"
+        local_tmp = rem_case / "local-tmp"
+        remote_tmp = rem_case / "remote-tmp"
+        local_fake_harnesses = rem_case / "local-harnesses"
+        remote_fake_harnesses = rem_case / "remote-harnesses"
+        for d in (local_home, remote_home, local_tmp, remote_tmp, local_fake_harnesses, remote_fake_harnesses):
+            d.mkdir(parents=True)
+
+        _write_executable(local_fake_harnesses / "claude", "#!/bin/sh\nexit 0\n")
+        _write_executable(remote_fake_harnesses / "codex", "#!/bin/sh\nexit 0\n")
+
+        local_pass = "SYNTH_LOCAL_PASS_A_1111"
+        remote_pass = "SYNTH_REMOTE_PASS_B_2222"
+        local_pass_file = rem_case / "local.pass"
+        remote_pass_file = rem_case / "remote.pass"
+        local_pass_file.write_text(local_pass + "\n", encoding="utf-8")
+        remote_pass_file.write_text(remote_pass + "\n", encoding="utf-8")
+        local_pass_file.chmod(0o600)
+        remote_pass_file.chmod(0o600)
+
+        # Pre-seed local Host A with `claude-code` so we can verify it NEVER crosses SSH during `--remote`.
+        local_cfg = local_home / ".config" / "alchat"
+        subprocess.run(
+            [
+                str(self.built_bin),
+                "init",
+                "--non-interactive",
+                "--harnesses",
+                "claude-code",
+                "--no-skills",
+                "--config-dir",
+                str(local_cfg),
+            ],
+            env={
+                "PATH": f"{local_fake_harnesses}:/usr/bin:/bin",
+                "HOME": str(local_home),
+                "ALCHAT_PASSPHRASE_FILE": str(local_pass_file),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        stub_bin, ssh_log, capture_dir = self._setup_mock_ssh(
+            rem_case,
+            remote_home,
+            remote_tmp,
+            f"{remote_fake_harnesses}:/usr/bin:/bin",
+            remote_env_extra={"ALCHAT_PASSPHRASE_FILE": str(remote_pass_file)},
+        )
+
+        rem_proc = self._run_installer(
+            [
+                "--remote",
+                "alice@host-b.example",
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--",
+                "--non-interactive",
+                "--all-detected",
+                "--no-skills",
+                "--json",
+            ],
+            env={
+                "PATH": f"{stub_bin}:{local_fake_harnesses}:/usr/bin:/bin",
+                "HOME": str(local_home),
+                "ALCHAT_PASSPHRASE_FILE": str(local_pass_file),
+                "TMPDIR": str(local_tmp),
+            },
+            stage_tmp=local_tmp,
+        )
+        self.assertEqual(
+            rem_proc.returncode,
+            0,
+            f"--remote failed:\nstdout:\n{rem_proc.stdout}\nstderr:\n{rem_proc.stderr}",
+        )
+        remote_bin = remote_home / ".local" / "bin" / "alchat"
+        remote_cfg = remote_home / ".config" / "alchat"
+        self.assertTrue(remote_bin.is_file())
+        self.assertTrue((remote_cfg / "keys" / "codex.key.enc").is_file())
+        self.assertFalse((remote_cfg / "keys" / "claude-code.key.enc").exists())
+        self.assertEqual(list(remote_tmp.iterdir()), [], "remote staging directory was not cleaned up")
+        self.assertEqual(list(local_tmp.iterdir()), [], "local staging directory was not cleaned up")
+
+        # 4. Real mock-SSH E2E for `--pair-remote` (local init + remote init + bidirectional public-key-only exchange).
+        pair_case = self._new_case_dir("pair-remote-e2e")
+        p_local_home = pair_case / "local-home"
+        p_remote_home = pair_case / "remote-home"
+        p_local_tmp = pair_case / "local-tmp"
+        p_remote_tmp = pair_case / "remote-tmp"
+        p_local_harnesses = pair_case / "local-harnesses"
+        p_remote_harnesses = pair_case / "remote-harnesses"
+        for d in (p_local_home, p_remote_home, p_local_tmp, p_remote_tmp, p_local_harnesses, p_remote_harnesses):
+            d.mkdir(parents=True)
+
+        _write_executable(p_local_harnesses / "claude", "#!/bin/sh\nexit 0\n")
+        _write_executable(p_remote_harnesses / "codex", "#!/bin/sh\nexit 0\n")
+
+        p_local_pass = "SYNTH_PAIR_LOCAL_PASS_7788"
+        p_remote_pass = "SYNTH_PAIR_REMOTE_PASS_9900"
+        p_local_pass_file = pair_case / "local.pass"
+        p_remote_pass_file = pair_case / "remote.pass"
+        p_local_pass_file.write_text(p_local_pass + "\n", encoding="utf-8")
+        p_remote_pass_file.write_text(p_remote_pass + "\n", encoding="utf-8")
+        p_local_pass_file.chmod(0o600)
+        p_remote_pass_file.chmod(0o600)
+
+        p_stub_bin, p_ssh_log, p_capture_dir = self._setup_mock_ssh(
+            pair_case,
+            p_remote_home,
+            p_remote_tmp,
+            f"{p_remote_harnesses}:/usr/bin:/bin",
+            remote_env_extra={"ALCHAT_PASSPHRASE_FILE": str(p_remote_pass_file)},
+        )
+
+        pair_proc = self._run_installer(
+            [
+                "--pair-remote",
+                "alice@host-b.example",
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--",
+                "--non-interactive",
+                "--all-detected",
+                "--keep-existing",
+                "--no-skills",
+            ],
+            env={
+                "PATH": f"{p_stub_bin}:{p_local_harnesses}:/usr/bin:/bin",
+                "HOME": str(p_local_home),
+                "ALCHAT_PASSPHRASE_FILE": str(p_local_pass_file),
+                "TMPDIR": str(p_local_tmp),
+            },
+            stage_tmp=p_local_tmp,
+        )
+        self.assertEqual(
+            pair_proc.returncode,
+            0,
+            f"--pair-remote failed:\nstdout:\n{pair_proc.stdout}\nstderr:\n{pair_proc.stderr}",
+        )
+        self.assertIn("Paired local", pair_proc.stdout)
+        self.assertIn("public keys only", pair_proc.stdout)
+
+        p_local_cfg = p_local_home / ".config" / "alchat"
+        p_remote_cfg = p_remote_home / ".config" / "alchat"
+
+        # Private keys stayed strictly on the host where they were generated!
+        self.assertTrue((p_local_cfg / "keys" / "claude-code.key.enc").is_file())
+        self.assertFalse((p_local_cfg / "keys" / "codex.key.enc").exists())
+        self.assertTrue((p_remote_cfg / "keys" / "codex.key.enc").is_file())
+        self.assertFalse((p_remote_cfg / "keys" / "claude-code.key.enc").exists())
+
+        # Both authorized_keys.json registries have mode 0600 and contain BOTH public keys!
+        for reg_path in (p_local_cfg / "authorized_keys.json", p_remote_cfg / "authorized_keys.json"):
+            self.assertEqual(stat.S_IMODE(reg_path.stat().st_mode), 0o600)
+            reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
+            key_ids = {k["key_id"] for k in reg_data["keys"]}
+            self.assertEqual(key_ids, {"claude-code", "codex"}, f"missing paired keys in {reg_path}: {key_ids}")
+
+        # Known-Bad Control 6e.1: audit EVERY SSH call's argv and stdin across both `--remote` and `--pair-remote`!
+        # Zero `.key.enc`, passphrases, private seeds, ciphertext envelopes, or PEM private keys may cross SSH.
+        forbidden_wire_tokens = (
+            b".key.enc",
+            local_pass.encode("utf-8"),
+            remote_pass.encode("utf-8"),
+            p_local_pass.encode("utf-8"),
+            p_remote_pass.encode("utf-8"),
+            b"ALCHAT_PASSPHRASE",
+            b'"ciphertext"',
+            b'"private_key"',
+            b'"seed"',
+            b'"salt"',
+            b'"nonce"',
+            b"argon2",
+            b"xchacha",
+            ("-----BEGIN " + "OPENSSH PRIVATE KEY-----").encode("utf-8"),
+            ("-----BEGIN " + "PRIVATE KEY-----").encode("utf-8"),
+        )
+        for log_path, cap_dir in ((ssh_log, capture_dir), (p_ssh_log, p_capture_dir)):
+            for line in log_path.read_text(encoding="utf-8").splitlines():
+                rec = json.loads(line)
+                argv_bytes = " ".join(rec["argv"]).encode("utf-8")
+                stdin_bytes = Path(rec["stdin_file"]).read_bytes()
+                for tok in forbidden_wire_tokens:
+                    self.assertNotIn(tok, argv_bytes, f"Control 6e.1: forbidden token {tok!r} in SSH argv: {rec['argv']}")
+                if "tar -xf -" in rec["cmd"]:
+                    # Release staging upload: verify exact member allowlist and byte-for-byte
+                    # parity with public release artifacts (zero .key.enc or passfiles).
+                    import io
+                    with tarfile.open(fileobj=io.BytesIO(stdin_bytes), mode="r:*") as tf:
+                        members = tf.getnames()
+                        self.assertEqual(
+                            set(members),
+                            {"install.sh", "SHA256SUMS.txt", self.archive_path.name},
+                            f"Control 6e.1: unexpected file in SSH staging tarball: {members}",
+                        )
+                        self.assertEqual(tf.extractfile("install.sh").read(), INSTALL_SH.read_bytes())
+                        self.assertEqual(tf.extractfile("SHA256SUMS.txt").read(), self.sums_path.read_bytes())
+                        self.assertEqual(tf.extractfile(self.archive_path.name).read(), self.archive_path.read_bytes())
+                else:
+                    for tok in forbidden_wire_tokens:
+                        self.assertNotIn(tok, stdin_bytes, f"Control 6e.1: forbidden token {tok!r} in SSH stdin for cmd: {rec['cmd']}")
+
+        self.assertEqual(list(p_remote_tmp.iterdir()), [])
+        self.assertEqual(list(p_local_tmp.iterdir()), [])
+
+        # 5. Known-Bad Control 6e.2: Passing a private-key payload across the pairing pipe fails closed in `import-pub`
+        #    and leaves authorized_keys.json completely unchanged without echoing secrets.
+        reg_before_bytes = (p_local_cfg / "authorized_keys.json").read_bytes()
+        poisoned_payloads = [
+            json.dumps({"key_id": "rogue", "public_key_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "private_key": "SYNTH_KBC6E_SECRET"}).encode("utf-8"),
+            (p_remote_cfg / "keys" / "codex.key.enc").read_bytes(),
+            ("-----BEGIN " + "PRIVATE KEY-----\nSYNTH_KBC6E_SECRET\n").encode("utf-8"),
+        ]
+        local_alchat = p_local_home / ".local" / "bin" / "alchat"
+        for payload in poisoned_payloads:
+            imp = subprocess.run(
+                [str(local_alchat), "key", "import-pub", "--stdin", "--config-dir", str(p_local_cfg), "--json"],
+                input=payload,
+                capture_output=True,
+            )
+            self.assertNotEqual(imp.returncode, 0, "Control 6e.2: private-key payload MUST fail closed in import-pub")
+            self.assertNotIn(b"SYNTH_KBC6E_SECRET", imp.stdout + imp.stderr)
+            self.assertEqual((p_local_cfg / "authorized_keys.json").read_bytes(), reg_before_bytes)
 
 
 if __name__ == "__main__":

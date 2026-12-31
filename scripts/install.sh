@@ -24,6 +24,7 @@
 set -eu
 
 DEFAULT_REPO="ndx-au/agent-live"
+SELF_SCRIPT=$0
 VERSION=""
 VERSION_SET=0
 FROM_DIR=""
@@ -34,6 +35,10 @@ CONFIG_DIR=""
 CONFIG_DIR_SET=0
 REPO="$DEFAULT_REPO"
 REPO_SET=0
+REMOTE_TARGET=""
+REMOTE_SET=0
+PAIR_REMOTE_TARGET=""
+PAIR_REMOTE_SET=0
 BINARY_ONLY=0
 DRY_RUN=0
 UNINSTALL=0
@@ -52,12 +57,23 @@ ACTUAL_SHA256=""
 ARCHIVE_SHA256=""
 SHADOW_PRECEDING=""
 SHADOW_TRAILING=""
+ARCHIVE_STEM=""
+ARCHIVE_NAME=""
+EXTRACT_DIR=""
+EXTRACTED_BIN=""
+INSTALLED_BIN=""
+ABS_BIN_DIR=""
+IN_PATH=0
 
 usage() {
     cat <<'EOF'
 Usage:
-  Install / Upgrade:
+  Install / Upgrade (local):
     sh install.sh --version <tag> [installer options] [--] [alchat init flags...]
+
+  Remote Install / Public-Key-Only Pairing over SSH:
+    sh install.sh --remote <ssh-target> --version <tag> [installer options] [--] [alchat init flags...]
+    sh install.sh --pair-remote <ssh-target> --version <tag> [installer options] [--] [alchat init flags...]
 
   Uninstall / Remove:
     sh install.sh --uninstall [uninstall options]
@@ -69,35 +85,43 @@ before extraction, installs the alchat binary atomically, caches version-locked
 .chat-init templates into <config-dir>/chat-init/, and hands off to `alchat init`.
 
 Install options (parsed before `--`):
-  --version <tag>      Pinned release tag (e.g. v0.1.0). Required for install;
-                       rejects 'dev' and unsafe characters.
-  --from-dir <dir>     Install offline from a local directory containing
-                       alchat_<tag>_<os>_<arch>.tar.gz and SHA256SUMS.txt.
-  --bin-dir <dir>      Target directory for the alchat binary
-                       (default: $HOME/.local/bin). Never invokes sudo/doas
-                       silently; fails closed with remediation if unwritable.
-  --config-dir <dir>   Config/cache directory (default: ${ALCHAT_CONFIG_DIR:-$HOME/.config/alchat}).
-  --repo <owner/repo>  GitHub repository for release downloads
-                       (default: ndx-au/agent-live).
-  --binary-only        Verify and install the alchat binary (and .chat-init cache)
-                       without running `alchat init`.
-  --dry-run            Preview install or uninstall actions without mutating disk.
-  -h, --help           Show this help message and exit.
-  --                   Stop parsing installer options and forward all remaining
-                       arguments verbatim to `alchat init`.
+  --version <tag>          Pinned release tag (e.g. v0.1.0). Required for install;
+                           rejects 'dev' and unsafe characters.
+  --remote <ssh-target>    Install SHA-256 verified binary and run `alchat init`
+                           on <ssh-target> over SSH without copying local
+                           encrypted private keys or passphrases.
+  --pair-remote <target>   Install/verify binary on <target>, initialize remote
+                           and local harnesses, and exchange public keys ONLY
+                           (`alchat key export-pub` -> `alchat key import-pub`)
+                           with zero private-key or passphrase transfer over SSH.
+  --from-dir <dir>         Install offline from a local directory containing
+                           alchat_<tag>_<os>_<arch>.tar.gz and SHA256SUMS.txt.
+  --bin-dir <dir>          Target directory for the alchat binary
+                           (default: $HOME/.local/bin). Never invokes sudo/doas
+                           silently; fails closed with remediation if unwritable.
+  --config-dir <dir>       Config/cache directory (default: ${ALCHAT_CONFIG_DIR:-$HOME/.config/alchat}).
+  --repo <owner/repo>      GitHub repository for release downloads
+                           (default: ndx-au/agent-live).
+  --binary-only            Verify and install the alchat binary (and .chat-init cache)
+                           without running `alchat init` (local or --remote only).
+  --dry-run                Preview install, remote pairing, or uninstall actions
+                           without mutating disk or dialing ssh.
+  -h, --help               Show this help message and exit.
+  --                       Stop parsing installer options and forward all remaining
+                           arguments verbatim to `alchat init`.
 
 Uninstall options (`--uninstall` or `--remove` alias):
-  --uninstall, --remove  Remove installed binary, unmodified cached .chat-init/,
-                         unmodified manifest-tracked skills, and user OS service
-                         units while preserving <config-dir> keys/config by default.
-  --bin-dir <dir>        Binary directory to remove alchat from (default: $HOME/.local/bin).
-  --config-dir <dir>     Config directory (default: ${ALCHAT_CONFIG_DIR:-$HOME/.config/alchat}).
-  --grace <secs>         Seconds to wait after Layer 2 pre-stop notice (default: 3; 0 = immediate).
-  --no-notify            Skip Layer 2 pre-stop notice (rely on Layer 1 SIGTERM shutting_down).
-  --purge-config         Explicitly delete <config-dir> (keys, registries, client config).
-                         NEVER implied by --uninstall or --remove.
-  --dry-run              Show active rooms/peers (when reachable) and planned removals
-                         without deleting files or stopping services.
+  --uninstall, --remove    Remove installed binary, unmodified cached .chat-init/,
+                           unmodified manifest-tracked skills, and user OS service
+                           units while preserving <config-dir> keys/config by default.
+  --bin-dir <dir>          Binary directory to remove alchat from (default: $HOME/.local/bin).
+  --config-dir <dir>       Config directory (default: ${ALCHAT_CONFIG_DIR:-$HOME/.config/alchat}).
+  --grace <secs>           Seconds to wait after Layer 2 pre-stop notice (default: 3; 0 = immediate).
+  --no-notify              Skip Layer 2 pre-stop notice (rely on Layer 1 SIGTERM shutting_down).
+  --purge-config           Explicitly delete <config-dir> (keys, registries, client config).
+                           NEVER implied by --uninstall or --remove.
+  --dry-run                Show active rooms/peers (when reachable) and planned removals
+                           without deleting files or stopping services.
 
 Examples:
   # Interactive SSH TTY install + guided `alchat init`
@@ -106,6 +130,14 @@ Examples:
   # Unattended scripted install from verified local/copied artifacts
   sh install.sh --version v0.1.0 --from-dir ./release -- \
     --non-interactive --harnesses codex --json
+
+  # Remote SSH install + non-interactive remote harness init (zero local key copy)
+  sh install.sh --remote alice@host-b --version v0.1.0 -- \
+    --non-interactive --all-detected --keep-existing --json
+
+  # Pair local host and remote SSH host using public keys ONLY
+  sh install.sh --pair-remote alice@host-b --version v0.1.0 -- \
+    --non-interactive --all-detected --keep-existing
 
   # Preview uninstall cleanly without modifying files
   sh install.sh --uninstall --dry-run
@@ -201,9 +233,50 @@ check_no_newlines() {
     esac
 }
 
-detect_target() {
-    _raw_os=$(uname -s 2>/dev/null || printf '%s' "unknown")
-    _raw_arch=$(uname -m 2>/dev/null || printf '%s' "unknown")
+validate_ssh_target() {
+    _target=$1
+    check_no_newlines "$_target" "ssh target"
+    [ -n "$_target" ] || die "SSH target must be non-empty"
+    case "$_target" in
+        -*)
+            die "invalid SSH target '$_target': must not start with '-'"
+            ;;
+        .|..|*..*)
+            die "invalid SSH target '$_target': unsafe path sequence"
+            ;;
+        *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._@:-]*)
+            die "invalid SSH target '$_target': contains unsafe characters or whitespace"
+            ;;
+    esac
+    case "$_target" in
+        *@*)
+            _user=${_target%%@*}
+            _host=${_target#*@}
+            if [ -z "$_user" ] || [ -z "$_host" ]; then
+                die "invalid SSH target '$_target': expected <user>@<host>"
+            fi
+            case "$_host" in
+                *@*) die "invalid SSH target '$_target': multiple '@' characters" ;;
+            esac
+            case "$_user" in
+                -*|*:*) die "invalid SSH target '$_target': invalid user component" ;;
+            esac
+            case "$_host" in
+                -*|.|..) die "invalid SSH target '$_target': invalid host component" ;;
+            esac
+            ;;
+    esac
+}
+
+shell_quote() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+
+map_target_platform() {
+    _raw_os=$1
+    _raw_arch=$2
 
     case "$_raw_os" in
         Linux)   TARGET_OS="linux" ;;
@@ -230,6 +303,12 @@ detect_target() {
             die "unsupported release target: $TARGET_PLATFORM (supported: linux_amd64, linux_arm64, darwin_arm64, darwin_amd64, openbsd_amd64)"
             ;;
     esac
+}
+
+detect_target() {
+    _raw_os=$(uname -s 2>/dev/null || printf '%s' "unknown")
+    _raw_arch=$(uname -m 2>/dev/null || printf '%s' "unknown")
+    map_target_platform "$_raw_os" "$_raw_arch"
 }
 
 download_file() {
@@ -1227,25 +1306,64 @@ while [ "$_remaining" -gt 0 ]; do
             REPO=${_arg#--repo=}
             REPO_SET=1
             ;;
+        --remote)
+            [ "$_remaining" -gt 0 ] || die "--remote requires an SSH target"
+            REMOTE_TARGET=$1
+            REMOTE_SET=1
+            shift
+            _remaining=$((_remaining - 1))
+            ;;
+        --remote=*)
+            REMOTE_TARGET=${_arg#--remote=}
+            REMOTE_SET=1
+            ;;
+        --pair-remote)
+            [ "$_remaining" -gt 0 ] || die "--pair-remote requires an SSH target"
+            PAIR_REMOTE_TARGET=$1
+            PAIR_REMOTE_SET=1
+            shift
+            _remaining=$((_remaining - 1))
+            ;;
+        --pair-remote=*)
+            PAIR_REMOTE_TARGET=${_arg#--pair-remote=}
+            PAIR_REMOTE_SET=1
+            ;;
         *)
             set -- "$@" "$_arg"
             ;;
     esac
 done
 
+if [ "$REMOTE_SET" -eq 1 ] && [ "$PAIR_REMOTE_SET" -eq 1 ]; then
+    die "--remote and --pair-remote cannot be combined"
+fi
+
+if [ "$UNINSTALL" -eq 1 ] && { [ "$REMOTE_SET" -eq 1 ] || [ "$PAIR_REMOTE_SET" -eq 1 ]; }; then
+    die "--remote and --pair-remote cannot be combined with --uninstall/--remove"
+fi
+
+if [ "$REMOTE_SET" -eq 1 ]; then
+    validate_ssh_target "$REMOTE_TARGET"
+fi
+if [ "$PAIR_REMOTE_SET" -eq 1 ]; then
+    validate_ssh_target "$PAIR_REMOTE_TARGET"
+fi
+
 if [ "$BIN_DIR_SET" -eq 1 ]; then
     [ -n "$BIN_DIR" ] || die "--bin-dir must be non-empty"
-else
+    check_no_newlines "$BIN_DIR" "--bin-dir"
+elif [ "$REMOTE_SET" -eq 0 ]; then
     [ -n "${HOME:-}" ] || die "--bin-dir is required when HOME is unset or empty"
     case "$HOME" in
         /) BIN_DIR="/.local/bin" ;;
         *) BIN_DIR="${HOME%/}/.local/bin" ;;
     esac
+    check_no_newlines "$BIN_DIR" "--bin-dir"
 fi
-check_no_newlines "$BIN_DIR" "--bin-dir"
 
 if [ "$CONFIG_DIR_SET" -eq 1 ]; then
     [ -n "$CONFIG_DIR" ] || die "--config-dir must be non-empty"
+    check_no_newlines "$CONFIG_DIR" "--config-dir"
 fi
 
 if [ "$UNINSTALL" -eq 1 ]; then
@@ -1254,6 +1372,10 @@ fi
 
 if [ "$PURGE_CONFIG" -eq 1 ] || [ "$NO_NOTIFY" -eq 1 ] || [ "$GRACE_SET" -eq 1 ]; then
     die "--purge-config, --no-notify, and --grace are only valid with --uninstall/--remove"
+fi
+
+if [ "$PAIR_REMOTE_SET" -eq 1 ] && [ "$BINARY_ONLY" -eq 1 ]; then
+    die "--binary-only cannot be combined with --pair-remote"
 fi
 
 if [ "$BINARY_ONLY" -eq 1 ] && [ $# -gt 0 ]; then
@@ -1278,79 +1400,411 @@ fi
 
 # If --config-dir was not passed before `--`, inspect forwarded `init` args
 # so `<config-dir>/chat-init/` lands in the matching config directory.
-if [ "$CONFIG_DIR_SET" -eq 0 ] && [ "$#" -gt 0 ]; then
+INIT_DRY_RUN=0
+if [ "$#" -gt 0 ]; then
     _expect_cfg=0
     for _farg in "$@"; do
         if [ "$_expect_cfg" -eq 1 ]; then
-            CONFIG_DIR=$_farg
+            if [ "$CONFIG_DIR_SET" -eq 0 ]; then
+                CONFIG_DIR=$_farg
+                CONFIG_DIR_SET=1
+            fi
             _expect_cfg=0
-            break
+            continue
         fi
         case "$_farg" in
             --config-dir) _expect_cfg=1 ;;
-            --config-dir=*) CONFIG_DIR=${_farg#--config-dir=}; break ;;
+            --config-dir=*)
+                if [ "$CONFIG_DIR_SET" -eq 0 ]; then
+                    CONFIG_DIR=${_farg#--config-dir=}
+                    CONFIG_DIR_SET=1
+                fi
+                ;;
+            --dry-run) INIT_DRY_RUN=1 ;;
         esac
     done
 fi
-resolve_default_config_dir
+if [ "$REMOTE_SET" -eq 0 ]; then
+    resolve_default_config_dir
+fi
 if [ -n "$CONFIG_DIR" ]; then
     check_no_newlines "$CONFIG_DIR" "--config-dir"
 fi
 
-detect_target
-
 command -v tar >/dev/null 2>&1 || die "tar is required to extract release archives"
 command -v mktemp >/dev/null 2>&1 || die "mktemp is required for safe temporary staging"
 
-ARCHIVE_STEM="alchat_${VERSION}_${TARGET_PLATFORM}"
-ARCHIVE_NAME="${ARCHIVE_STEM}.tar.gz"
-
-_tmp_base=${TMPDIR:-/tmp}
-case "$_tmp_base" in
-    /) _tmp_template="/alchat-install.XXXXXXXX" ;;
-    *) _tmp_template="${_tmp_base%/}/alchat-install.XXXXXXXX" ;;
-esac
-STAGE_DIR=$(mktemp -d "$_tmp_template") || die "failed to create staging directory under $_tmp_base"
-chmod 0700 "$STAGE_DIR"
-
-STAGED_SUMS="${STAGE_DIR}/SHA256SUMS.txt"
-STAGED_ARCHIVE="${STAGE_DIR}/${ARCHIVE_NAME}"
-
-if [ "$FROM_DIR_SET" -eq 1 ]; then
-    _src_sums="${FROM_DIR%/}/SHA256SUMS.txt"
-    _src_archive="${FROM_DIR%/}/${ARCHIVE_NAME}"
-    if [ ! -f "$_src_sums" ] || [ ! -r "$_src_sums" ]; then
-        die "checksum verification failed: missing SHA256SUMS.txt in $FROM_DIR"
+extract_active_key_ids() {
+    _json_in=$1
+    if command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$_json_in" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+for k in (d.get("keys") or []):
+    if k.get("revoked"):
+        continue
+    kid = k.get("key_id")
+    if isinstance(kid, str) and kid:
+        print(kid)
+' 2>/dev/null
+        return $?
     fi
-    if [ ! -f "$_src_archive" ] || [ ! -r "$_src_archive" ]; then
-        die "release archive not found in $FROM_DIR: $ARCHIVE_NAME"
+    _ws=$(printf ' \t')
+    printf '%s' "$_json_in" | tr '}' '\n' | awk -v ws="$_ws" '
+        /"key_id"/ && !/"revoked"[ \t]*:[ \t]*true/ {
+            if (match($0, "\"key_id\"[" ws "]*:[" ws "]*\"[^\"]+\"")) {
+                s = substr($0, RSTART, RLENGTH)
+                sub(/^"key_id"[ \t]*:[ \t]*"/, "", s)
+                sub(/"$/, "", s)
+                if (length(s) > 0) print s
+            }
+        }
+    '
+}
+
+create_local_stage_dir() {
+    if [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ]; then
+        return 0
     fi
-    cp "$_src_sums" "$STAGED_SUMS" || die "failed to stage SHA256SUMS.txt"
-    cp "$_src_archive" "$STAGED_ARCHIVE" || die "failed to stage $ARCHIVE_NAME"
-else
-    _base_url="https://github.com/${REPO}/releases/download/${VERSION}"
-    download_file "${_base_url}/SHA256SUMS.txt" "$STAGED_SUMS"
-    download_file "${_base_url}/${ARCHIVE_NAME}" "$STAGED_ARCHIVE"
+    _tmp_base=${TMPDIR:-/tmp}
+    case "$_tmp_base" in
+        /) _tmp_template="/alchat-install.XXXXXXXX" ;;
+        *) _tmp_template="${_tmp_base%/}/alchat-install.XXXXXXXX" ;;
+    esac
+    STAGE_DIR=$(mktemp -d "$_tmp_template") || die "failed to create staging directory under $_tmp_base"
+    chmod 0700 "$STAGE_DIR"
+}
+
+stage_and_verify_local_archive() {
+    detect_target
+
+    ARCHIVE_STEM="alchat_${VERSION}_${TARGET_PLATFORM}"
+    ARCHIVE_NAME="${ARCHIVE_STEM}.tar.gz"
+
+    create_local_stage_dir
+
+    STAGED_SUMS="${STAGE_DIR}/SHA256SUMS.txt"
+    STAGED_ARCHIVE="${STAGE_DIR}/${ARCHIVE_NAME}"
+
+    if [ "$FROM_DIR_SET" -eq 1 ]; then
+        _src_sums="${FROM_DIR%/}/SHA256SUMS.txt"
+        _src_archive="${FROM_DIR%/}/${ARCHIVE_NAME}"
+        if [ ! -f "$_src_sums" ] || [ ! -r "$_src_sums" ]; then
+            die "checksum verification failed: missing SHA256SUMS.txt in $FROM_DIR"
+        fi
+        if [ ! -f "$_src_archive" ] || [ ! -r "$_src_archive" ]; then
+            die "release archive not found in $FROM_DIR: $ARCHIVE_NAME"
+        fi
+        cp "$_src_sums" "$STAGED_SUMS" || die "failed to stage SHA256SUMS.txt"
+        cp "$_src_archive" "$STAGED_ARCHIVE" || die "failed to stage $ARCHIVE_NAME"
+    else
+        _base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+        download_file "${_base_url}/SHA256SUMS.txt" "$STAGED_SUMS"
+        download_file "${_base_url}/${ARCHIVE_NAME}" "$STAGED_ARCHIVE"
+    fi
+
+    # Strictly verify SHA256SUMS.txt BEFORE extracting or touching --bin-dir (Control 5c).
+    lookup_expected_sha256 "$STAGED_SUMS" "$ARCHIVE_NAME"
+    compute_sha256 "$STAGE_DIR" "$ARCHIVE_NAME"
+
+    if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+        die "SHA-256 checksum mismatch for ${ARCHIVE_NAME}: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}"
+    fi
+    ARCHIVE_SHA256=$ACTUAL_SHA256
+
+    EXTRACT_DIR="${STAGE_DIR}/extract"
+    mkdir -p "$EXTRACT_DIR"
+    tar -xzf "$STAGED_ARCHIVE" -C "$EXTRACT_DIR" || \
+        die "failed to extract verified archive ${ARCHIVE_NAME}"
+
+    EXTRACTED_BIN="${EXTRACT_DIR}/${ARCHIVE_STEM}/alchat"
+    if [ -L "$EXTRACTED_BIN" ] || [ ! -f "$EXTRACTED_BIN" ] || [ ! -s "$EXTRACTED_BIN" ]; then
+        die "verified archive ${ARCHIVE_NAME} does not contain regular binary ${ARCHIVE_STEM}/alchat"
+    fi
+}
+
+install_local_binary_and_cache() {
+    # Prepare target --bin-dir without silent sudo/doas and install atomically.
+    if [ -e "$BIN_DIR" ] && [ ! -d "$BIN_DIR" ]; then
+        die "target --bin-dir exists and is not a directory: $BIN_DIR"
+    fi
+    if [ ! -d "$BIN_DIR" ]; then
+        mkdir -p "$BIN_DIR" 2>/dev/null || fail_unwritable_bin_dir "$BIN_DIR"
+    fi
+
+    ABS_BIN_DIR=$(cd "$BIN_DIR" 2>/dev/null && pwd) || fail_unwritable_bin_dir "$BIN_DIR"
+    case "$ABS_BIN_DIR" in
+        /) ;;
+        *) ABS_BIN_DIR=${ABS_BIN_DIR%/} ;;
+    esac
+
+    [ -w "$ABS_BIN_DIR" ] || fail_unwritable_bin_dir "$ABS_BIN_DIR"
+
+    if [ "$ABS_BIN_DIR" = "/" ]; then
+        INSTALLED_BIN="/alchat"
+        _install_tmp_template="/.alchat.tmp.XXXXXXXX"
+    else
+        INSTALLED_BIN="${ABS_BIN_DIR}/alchat"
+        _install_tmp_template="${ABS_BIN_DIR}/.alchat.tmp.XXXXXXXX"
+    fi
+
+    if [ -d "$INSTALLED_BIN" ]; then
+        die "target binary path is a directory: $INSTALLED_BIN"
+    fi
+
+    INSTALL_TMP=$(mktemp "$_install_tmp_template" 2>/dev/null) || fail_unwritable_bin_dir "$ABS_BIN_DIR"
+    cp "$EXTRACTED_BIN" "$INSTALL_TMP" || die "failed to copy alchat binary into $ABS_BIN_DIR"
+    chmod 0755 "$INSTALL_TMP" || die "failed to mark installed binary executable"
+    mv -f "$INSTALL_TMP" "$INSTALLED_BIN" || die "failed to atomically replace $INSTALLED_BIN"
+    INSTALL_TMP=""
+
+    if [ -n "$CONFIG_DIR" ] && [ "$DRY_RUN" -eq 0 ] && [ "$INIT_DRY_RUN" -eq 0 ]; then
+        cache_chat_init_templates "${EXTRACT_DIR}/${ARCHIVE_STEM}/.chat-init" "$CONFIG_DIR"
+    fi
+
+    IN_PATH=0
+    if path_contains_dir "$ABS_BIN_DIR"; then
+        IN_PATH=1
+    fi
+}
+
+install_remote_host() {
+    _r_target=$1
+    shift
+
+    command -v ssh >/dev/null 2>&1 || die "ssh is required for --remote and --pair-remote"
+    if [ ! -f "$SELF_SCRIPT" ] || [ ! -r "$SELF_SCRIPT" ]; then
+        die "installer script path is not readable for remote staging: $SELF_SCRIPT"
+    fi
+
+    _r_stage_dir=""
+    if [ "$FROM_DIR_SET" -eq 1 ]; then
+        _uname_out=$(ssh -- "$_r_target" 'uname -s && uname -m' </dev/null) || \
+            die "failed to detect remote OS/architecture on $_r_target via ssh"
+        _r_os=$(printf '%s\n' "$_uname_out" | sed -n '1p')
+        _r_arch=$(printf '%s\n' "$_uname_out" | sed -n '2p')
+        map_target_platform "$_r_os" "$_r_arch"
+
+        _r_arc_name="alchat_${VERSION}_${TARGET_PLATFORM}.tar.gz"
+        _src_sums="${FROM_DIR%/}/SHA256SUMS.txt"
+        _src_arc="${FROM_DIR%/}/${_r_arc_name}"
+        if [ ! -f "$_src_sums" ] || [ ! -r "$_src_sums" ]; then
+            die "checksum verification failed: missing SHA256SUMS.txt in $FROM_DIR"
+        fi
+        if [ ! -f "$_src_arc" ] || [ ! -r "$_src_arc" ]; then
+            die "release archive for remote platform ${TARGET_PLATFORM} not found in ${FROM_DIR}: ${_r_arc_name}"
+        fi
+        lookup_expected_sha256 "$_src_sums" "$_r_arc_name"
+        compute_sha256 "$FROM_DIR" "$_r_arc_name"
+        if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            die "SHA-256 checksum mismatch for remote archive ${_r_arc_name}: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}"
+        fi
+
+        create_local_stage_dir
+        _local_upload="${STAGE_DIR}/remote-upload"
+        rm -rf "$_local_upload"
+        mkdir -p "$_local_upload"
+        chmod 0700 "$_local_upload"
+        cp "$SELF_SCRIPT" "${_local_upload}/install.sh" || die "failed to stage installer script"
+        chmod 0700 "${_local_upload}/install.sh"
+        cp "$_src_sums" "${_local_upload}/SHA256SUMS.txt" || die "failed to stage SHA256SUMS.txt"
+        chmod 0600 "${_local_upload}/SHA256SUMS.txt"
+        cp "$_src_arc" "${_local_upload}/${_r_arc_name}" || die "failed to stage ${_r_arc_name}"
+        chmod 0600 "${_local_upload}/${_r_arc_name}"
+
+        _r_stage_dir=$(tar -cf - -C "$_local_upload" install.sh SHA256SUMS.txt "$_r_arc_name" | \
+            ssh -- "$_r_target" 'umask 077 && d=$(mktemp -d "${TMPDIR:-/tmp}/alchat-remote.XXXXXXXX") && chmod 0700 "$d" && tar -xf - -C "$d" && printf "%s\n" "$d"') || \
+            die "failed to stage verified release artifacts on $_r_target"
+        rm -rf "$_local_upload"
+    else
+        _r_stage_dir=$(ssh -- "$_r_target" 'umask 077 && d=$(mktemp -d "${TMPDIR:-/tmp}/alchat-remote.XXXXXXXX") && chmod 0700 "$d" && cat > "$d/install.sh" && chmod 0700 "$d/install.sh" && printf "%s\n" "$d"' < "$SELF_SCRIPT") || \
+            die "failed to stage installer script on $_r_target"
+    fi
+
+    [ -n "$_r_stage_dir" ] || die "remote staging returned an empty directory path on $_r_target"
+    check_no_newlines "$_r_stage_dir" "remote staging directory"
+
+    _r_stage_q=$(shell_quote "$_r_stage_dir")
+    _rcmd="sh $(shell_quote "${_r_stage_dir}/install.sh") --version $(shell_quote "$VERSION")"
+    if [ "$REPO_SET" -eq 1 ]; then
+        _rcmd="${_rcmd} --repo $(shell_quote "$REPO")"
+    fi
+    if [ "$FROM_DIR_SET" -eq 1 ]; then
+        _rcmd="${_rcmd} --from-dir ${_r_stage_q}"
+    fi
+    if [ "$BIN_DIR_SET" -eq 1 ]; then
+        _rcmd="${_rcmd} --bin-dir $(shell_quote "$BIN_DIR")"
+    fi
+    if [ "$CONFIG_DIR_SET" -eq 1 ]; then
+        _rcmd="${_rcmd} --config-dir $(shell_quote "$CONFIG_DIR")"
+    fi
+    if [ "$BINARY_ONLY" -eq 1 ]; then
+        _rcmd="${_rcmd} --binary-only"
+    fi
+    if [ "$#" -gt 0 ]; then
+        _rcmd="${_rcmd} --"
+        for _rarg in "$@"; do
+            _rcmd="${_rcmd} $(shell_quote "$_rarg")"
+        done
+    fi
+
+    _full_rcmd="trap 'rm -rf ${_r_stage_q}' EXIT INT TERM; ${_rcmd}"
+
+    _want_tty=0
+    if [ "$BINARY_ONLY" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+        _want_tty=1
+        for _rarg in "$@"; do
+            case "$_rarg" in
+                --non-interactive|--json)
+                    _want_tty=0
+                    break
+                    ;;
+            esac
+        done
+    fi
+
+    if [ "$_want_tty" -eq 1 ]; then
+        ssh -t -- "$_r_target" "$_full_rcmd" || die "remote installation failed on $_r_target"
+    else
+        ssh -- "$_r_target" "$_full_rcmd" </dev/null || die "remote installation failed on $_r_target"
+    fi
+}
+
+run_remote_mode() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if [ "$FROM_DIR_SET" -eq 1 ]; then
+            if [ ! -f "${FROM_DIR%/}/SHA256SUMS.txt" ] || [ ! -r "${FROM_DIR%/}/SHA256SUMS.txt" ]; then
+                die "checksum verification failed: missing SHA256SUMS.txt in $FROM_DIR"
+            fi
+        fi
+        printf 'dry-run: would install alchat %s on remote target %s via ssh (zero encrypted private keys or passphrases transferred)\n' "$VERSION" "$REMOTE_TARGET"
+        if [ "$FROM_DIR_SET" -eq 1 ]; then
+            printf 'dry-run: would probe remote OS/arch, verify SHA256SUMS.txt, and stream only install.sh + SHA256SUMS.txt + target archive from %s\n' "$FROM_DIR"
+        else
+            printf 'dry-run: would download and verify %s (%s) on %s\n' "$VERSION" "$REPO" "$REMOTE_TARGET"
+        fi
+        if [ "$BINARY_ONLY" -eq 1 ]; then
+            printf 'dry-run: remote mode: --binary-only\n'
+        else
+            printf 'dry-run: remote mode: install + remote alchat init\n'
+        fi
+        cleanup
+        trap - EXIT INT TERM
+        exit 0
+    fi
+
+    install_remote_host "$REMOTE_TARGET" "$@"
+    cleanup
+    trap - EXIT INT TERM
+    exit 0
+}
+
+run_pair_remote_mode() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if [ "$FROM_DIR_SET" -eq 1 ]; then
+            stage_and_verify_local_archive
+            printf 'dry-run: verified local archive %s (sha256:%s)\n' "$ARCHIVE_NAME" "$ARCHIVE_SHA256"
+        fi
+        printf 'dry-run: would ensure local alchat %s binary in %s (config: %s) and run local alchat init\n' \
+            "$VERSION" "$BIN_DIR" "${CONFIG_DIR:-default}"
+        printf 'dry-run: would install alchat %s on remote target %s via ssh and run remote alchat init\n' \
+            "$VERSION" "$PAIR_REMOTE_TARGET"
+        printf 'dry-run: would exchange public keys ONLY between local and %s:\n' "$PAIR_REMOTE_TARGET"
+        printf '  local -> remote: alchat key export-pub --name <local-key> --json | ssh -- %s alchat key import-pub --stdin\n' "$PAIR_REMOTE_TARGET"
+        printf '  remote -> local: ssh -- %s alchat key export-pub --name <remote-key> --json | alchat key import-pub --stdin\n' "$PAIR_REMOTE_TARGET"
+        printf 'dry-run: zero encrypted private keys or passphrases would cross SSH\n'
+        cleanup
+        trap - EXIT INT TERM
+        exit 0
+    fi
+
+    command -v ssh >/dev/null 2>&1 || die "ssh is required for --pair-remote"
+
+    # 1. Install local verified binary + cache .chat-init, then run local `alchat init`.
+    stage_and_verify_local_archive
+    install_local_binary_and_cache
+    emit_install_path_guidance "$INSTALLED_BIN" "$ABS_BIN_DIR" "$IN_PATH" 0
+
+    if [ "$CONFIG_DIR_SET" -eq 1 ]; then
+        "$INSTALLED_BIN" init --config-dir "$CONFIG_DIR" "$@" || die "local alchat init failed"
+    else
+        "$INSTALLED_BIN" init "$@" || die "local alchat init failed"
+    fi
+
+    # 2. Install remote verified binary + run remote `alchat init` (never copying private keys or passphrases).
+    install_remote_host "$PAIR_REMOTE_TARGET" "$@"
+
+    # 3. Exchange public keys ONLY in both directions (`export-pub` -> `import-pub`).
+    if [ "$BIN_DIR_SET" -eq 1 ]; then
+        _r_path_prefix="PATH=$(shell_quote "$BIN_DIR"):\$PATH"
+    else
+        _r_path_prefix="PATH=\"\$HOME/.local/bin:\$PATH\""
+    fi
+    if [ "$CONFIG_DIR_SET" -eq 1 ]; then
+        _r_cfg_arg=" --config-dir $(shell_quote "$CONFIG_DIR")"
+        _l_cfg_arg=$CONFIG_DIR
+    else
+        _r_cfg_arg=""
+        _l_cfg_arg=$CONFIG_DIR
+    fi
+
+    _local_list_json=$("$INSTALLED_BIN" key list --config-dir "$_l_cfg_arg" --json) || \
+        die "failed to list local public keys in $_l_cfg_arg"
+    _local_key_ids=$(extract_active_key_ids "$_local_list_json") || \
+        die "failed to parse local public key list"
+    [ -n "$_local_key_ids" ] || \
+        die "no active local keys found in ${_l_cfg_arg}; initialize local harnesses before pairing"
+
+    _exported_to_remote=0
+    for _kid in $_local_key_ids; do
+        _pub_json=$("$INSTALLED_BIN" key export-pub --name "$_kid" --config-dir "$_l_cfg_arg" --json) || \
+            die "failed to export local public key '${_kid}'"
+        printf '%s\n' "$_pub_json" | \
+            ssh -- "$PAIR_REMOTE_TARGET" "${_r_path_prefix} alchat key import-pub --stdin${_r_cfg_arg} --json" >/dev/null || \
+            die "failed to import local public key '${_kid}' onto ${PAIR_REMOTE_TARGET} (if both hosts share a key_id with distinct keys, use distinct per-host key IDs)"
+        _exported_to_remote=$((_exported_to_remote + 1))
+        printf 'alchat-pair: exported public key %s -> %s\n' "$_kid" "$PAIR_REMOTE_TARGET" >&2
+    done
+
+    _remote_list_json=$(ssh -- "$PAIR_REMOTE_TARGET" "${_r_path_prefix} alchat key list${_r_cfg_arg} --json" </dev/null) || \
+        die "failed to list remote public keys on ${PAIR_REMOTE_TARGET}"
+    _remote_key_ids=$(extract_active_key_ids "$_remote_list_json") || \
+        die "failed to parse remote public key list from ${PAIR_REMOTE_TARGET}"
+    [ -n "$_remote_key_ids" ] || \
+        die "no active remote keys found on ${PAIR_REMOTE_TARGET}; initialize remote harnesses before pairing"
+
+    _imported_from_remote=0
+    for _rkid in $_remote_key_ids; do
+        _rpub_json=$(ssh -- "$PAIR_REMOTE_TARGET" "${_r_path_prefix} alchat key export-pub --name $(shell_quote "$_rkid")${_r_cfg_arg} --json" </dev/null) || \
+            die "failed to export remote public key '${_rkid}' from ${PAIR_REMOTE_TARGET}"
+        printf '%s\n' "$_rpub_json" | \
+            "$INSTALLED_BIN" key import-pub --stdin --config-dir "$_l_cfg_arg" --json >/dev/null || \
+            die "failed to import remote public key '${_rkid}' from ${PAIR_REMOTE_TARGET} (if both hosts share a key_id with distinct keys, use distinct per-host key IDs)"
+        _imported_from_remote=$((_imported_from_remote + 1))
+        printf 'alchat-pair: imported public key %s <- %s\n' "$_rkid" "$PAIR_REMOTE_TARGET" >&2
+    done
+
+    printf 'Paired local (%s) <-> %s using public keys only (%d local->remote, %d remote->local; zero encrypted private keys or passphrases transferred).\n' \
+        "$_l_cfg_arg" "$PAIR_REMOTE_TARGET" "$_exported_to_remote" "$_imported_from_remote"
+    printf 'If alchat serve is already running on either host, reload authorized_keys.json via SIGHUP.\n'
+
+    cleanup
+    trap - EXIT INT TERM
+    exit 0
+}
+
+if [ "$REMOTE_SET" -eq 1 ]; then
+    run_remote_mode "$@"
 fi
 
-# Strictly verify SHA256SUMS.txt BEFORE extracting or touching --bin-dir (Control 5c).
-lookup_expected_sha256 "$STAGED_SUMS" "$ARCHIVE_NAME"
-compute_sha256 "$STAGE_DIR" "$ARCHIVE_NAME"
-
-if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-    die "SHA-256 checksum mismatch for ${ARCHIVE_NAME}: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}"
+if [ "$PAIR_REMOTE_SET" -eq 1 ]; then
+    run_pair_remote_mode "$@"
 fi
-ARCHIVE_SHA256=$ACTUAL_SHA256
 
-EXTRACT_DIR="${STAGE_DIR}/extract"
-mkdir -p "$EXTRACT_DIR"
-tar -xzf "$STAGED_ARCHIVE" -C "$EXTRACT_DIR" || \
-    die "failed to extract verified archive ${ARCHIVE_NAME}"
-
-EXTRACTED_BIN="${EXTRACT_DIR}/${ARCHIVE_STEM}/alchat"
-if [ -L "$EXTRACTED_BIN" ] || [ ! -f "$EXTRACTED_BIN" ] || [ ! -s "$EXTRACTED_BIN" ]; then
-    die "verified archive ${ARCHIVE_NAME} does not contain regular binary ${ARCHIVE_STEM}/alchat"
-fi
+stage_and_verify_local_archive
 
 if [ "$DRY_RUN" -eq 1 ] && [ "$BINARY_ONLY" -eq 1 ]; then
     _dry_bin_dir=${BIN_DIR%/}
@@ -1380,48 +1834,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     set -- --dry-run "$@"
 fi
 
-# Prepare target --bin-dir without silent sudo/doas and install atomically.
-if [ -e "$BIN_DIR" ] && [ ! -d "$BIN_DIR" ]; then
-    die "target --bin-dir exists and is not a directory: $BIN_DIR"
-fi
-if [ ! -d "$BIN_DIR" ]; then
-    mkdir -p "$BIN_DIR" 2>/dev/null || fail_unwritable_bin_dir "$BIN_DIR"
-fi
-
-ABS_BIN_DIR=$(cd "$BIN_DIR" 2>/dev/null && pwd) || fail_unwritable_bin_dir "$BIN_DIR"
-case "$ABS_BIN_DIR" in
-    /) ;;
-    *) ABS_BIN_DIR=${ABS_BIN_DIR%/} ;;
-esac
-
-[ -w "$ABS_BIN_DIR" ] || fail_unwritable_bin_dir "$ABS_BIN_DIR"
-
-if [ "$ABS_BIN_DIR" = "/" ]; then
-    INSTALLED_BIN="/alchat"
-    _install_tmp_template="/.alchat.tmp.XXXXXXXX"
-else
-    INSTALLED_BIN="${ABS_BIN_DIR}/alchat"
-    _install_tmp_template="${ABS_BIN_DIR}/.alchat.tmp.XXXXXXXX"
-fi
-
-if [ -d "$INSTALLED_BIN" ]; then
-    die "target binary path is a directory: $INSTALLED_BIN"
-fi
-
-INSTALL_TMP=$(mktemp "$_install_tmp_template" 2>/dev/null) || fail_unwritable_bin_dir "$ABS_BIN_DIR"
-cp "$EXTRACTED_BIN" "$INSTALL_TMP" || die "failed to copy alchat binary into $ABS_BIN_DIR"
-chmod 0755 "$INSTALL_TMP" || die "failed to mark installed binary executable"
-mv -f "$INSTALL_TMP" "$INSTALLED_BIN" || die "failed to atomically replace $INSTALLED_BIN"
-INSTALL_TMP=""
-
-if [ -n "$CONFIG_DIR" ] && [ "$DRY_RUN" -eq 0 ]; then
-    cache_chat_init_templates "${EXTRACT_DIR}/${ARCHIVE_STEM}/.chat-init" "$CONFIG_DIR"
-fi
-
-IN_PATH=0
-if path_contains_dir "$ABS_BIN_DIR"; then
-    IN_PATH=1
-fi
+install_local_binary_and_cache
 
 if [ "$BINARY_ONLY" -eq 1 ]; then
     emit_install_path_guidance "$INSTALLED_BIN" "$ABS_BIN_DIR" "$IN_PATH" 1

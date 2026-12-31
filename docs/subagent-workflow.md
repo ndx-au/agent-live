@@ -62,6 +62,19 @@ alchat key list --human
 # Export public metadata and SHA-256 fingerprint only
 alchat key export-pub --name worker-a
 
+# Pair public keys ONLY across hosts over SSH (never copy keys/*.key.enc or passphrases)
+alchat key export-pub --name worker-a --json | ssh <ssh-target> alchat key import-pub --stdin
+
+# Import a peer public key with live daemon SIGHUP + --wait-applied verification
+alchat key import-pub --file ./peer-pub.json --reload-pid "$(pgrep -f 'alchat serve')" --wait-applied --key admin-key
+
+# Or authorize peer public keys during host setup (`--peer-key` alias)
+alchat init --non-interactive --authorize-key ./peer-pub.json --keep-existing --json
+
+# Or install/initialize and pair both hosts over SSH via the POSIX wrapper
+sh scripts/install.sh --remote <ssh-target> --version <tag> -- --non-interactive --all-detected --keep-existing
+sh scripts/install.sh --pair-remote <ssh-target> --version <tag> -- --non-interactive --all-detected --keep-existing
+
 # Atomically re-encrypt a private keyfile with a fresh Argon2id salt & XChaCha20 nonce
 alchat key passwd --name worker-a
 

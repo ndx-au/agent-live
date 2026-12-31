@@ -30,12 +30,16 @@ install -m 0755 alchat /usr/local/bin/alchat
 alchat version
 ```
 
-For verified release-archive installation (including non-login remote SSH targets across Linux, macOS, WSL2, and OpenBSD), use the thin POSIX wrapper `scripts/install.sh`, which verifies `SHA256SUMS.txt` fail-closed, installs the binary atomically without implicit `sudo`/`doas`, handles minimal SSH `PATH` / Debian `/etc/profile` shadowing diagnostics, caches `.chat-init/{README.md,AGENTS.md}` under `<config-dir>/chat-init/`, supports safe removal via `sh scripts/install.sh --uninstall` / `sh scripts/install.sh --remove` (`--dry-run`, plus `sh scripts/install.sh --uninstall --grace 2s --no-notify --purge-config`), and hands off straight to `alchat init`:
+For verified release-archive installation (including non-login remote SSH targets across Linux, macOS, WSL2, and OpenBSD), use the thin POSIX wrapper `scripts/install.sh`, which verifies `SHA256SUMS.txt` fail-closed, installs the binary atomically without implicit `sudo`/`doas`, handles minimal SSH `PATH` / Debian `/etc/profile` shadowing diagnostics, caches `.chat-init/{README.md,AGENTS.md}` under `<config-dir>/chat-init/`, supports remote SSH delivery (`sh scripts/install.sh --remote <ssh-target>`) and **public-key-only** bidirectional pairing (`sh scripts/install.sh --pair-remote <ssh-target>`, zero `*.key.enc` or passphrase transfer across SSH), supports safe removal via `sh scripts/install.sh --uninstall` / `sh scripts/install.sh --remove` (`--dry-run`, plus `sh scripts/install.sh --uninstall --grace 2s --no-notify --purge-config`), and hands off straight to `alchat init`:
 
 ```sh
 sh scripts/install.sh --version v0.1.0-beta.1
 # Or unattended / Alpha upgrade from a local artifact directory:
 sh scripts/install.sh --version v0.1.0-beta.1 --from-dir /path/to/release -- --non-interactive --keep-existing --json
+# Or install & initialize on a remote SSH host (zero local *.key.enc or passphrase copy):
+sh scripts/install.sh --remote alice@host-b.example --version v0.1.0-beta.1 -- --non-interactive --all-detected --keep-existing --json
+# Or pair local and remote hosts using public keys ONLY (`export-pub` <-> `import-pub`):
+sh scripts/install.sh --pair-remote alice@host-b.example --version v0.1.0-beta.1 -- --non-interactive --all-detected --keep-existing
 ```
 
 For cross-compilation targets (Linux, WSL2, OpenBSD, macOS), see `docs/install.md`.
@@ -148,7 +152,9 @@ Key `alchat init` flags:
 - Refuses unsafe symlinked destinations fail-closed.
 - Warns **without auto-deleting** if a deprecated legacy `alchat/` skill directory is present (legacy `alchat/` is never embedded or installed).
 
-### Adding an Individual Key Manually (`alchat key gen`)
+### Adding an Individual Key or Pairing Peer Public Keys (`alchat key`, `FR-53`)
+
+Never copy `keys/*.key.enc` or passphrases across hosts over SSH — generate keys locally on each host and exchange **public keys only**:
 
 ```bash
 # Generate one keypair with optional room ACL globs
@@ -156,6 +162,12 @@ alchat key gen --name docs-liaison --harness custom --rooms 'docs-*,general'
 
 # Verify registered public keys and SHA-256 fingerprints
 alchat key list --human
+
+# Pipe a local public key ONLY to a remote host's authorized_keys.json
+alchat key export-pub --name claude-code --json | ssh <ssh-target> alchat key import-pub --stdin
+
+# Or authorize a peer public key during non-interactive setup (`--peer-key` alias)
+alchat init --non-interactive --authorize-key ./peer-pub.json --keep-existing --json
 ```
 
 ## 4. Install and Activate the Daemon Service

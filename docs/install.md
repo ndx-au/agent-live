@@ -43,10 +43,23 @@ sh scripts/install.sh --version v0.1.0-beta.1 --from-dir /path/to/release -- --n
 # Binary-only verified install (also caches .chat-init/{README.md,AGENTS.md} into ~/.config/alchat/chat-init/)
 sh scripts/install.sh --version v0.1.0-beta.1 --from-dir /path/to/release --binary-only
 
+# Remote-SSH install & remote `alchat init` (stages verified installer/archive only; zero *.key.enc or passphrase transfer)
+sh scripts/install.sh --remote alice@host-b.example --version v0.1.0-beta.1 -- --non-interactive --all-detected --keep-existing --json
+
+# Remote-SSH public-key-only pairing (`alchat key export-pub` <-> `alchat key import-pub` in both directions)
+sh scripts/install.sh --pair-remote alice@host-b.example --version v0.1.0-beta.1 -- --non-interactive --all-detected --keep-existing
+
+# Preview remote pairing safely without dialing ssh or mutating disk
+sh scripts/install.sh --pair-remote alice@host-b.example --version v0.1.0-beta.1 --dry-run
+
 # Preview or run safe uninstall (`--remove` alias; preserves ~/.config/alchat/ unless --purge-config)
 sh scripts/install.sh --uninstall --dry-run
 sh scripts/install.sh --uninstall --grace 3
 ```
+
+Remote-SSH pairing rules (`FR-53`, `SEC-06`, `SEC-07`):
+- `sh scripts/install.sh --remote <ssh-target>` and `sh scripts/install.sh --pair-remote <ssh-target>` validate `<ssh-target>` fail-closed pre-dial (rejecting leading `-`, whitespace/newlines, and shell metacharacters before invoking `ssh`), and **never** copy `keys/*.key.enc` or passphrases across SSH.
+- `sh scripts/install.sh --pair-remote <ssh-target>` installs and initializes each host locally on its own side, then pipes **public keys only** (`alchat key export-pub --json | ssh <ssh-target> alchat key import-pub --stdin` and symmetric peer import) so every private key remains strictly on the host where it was generated.
 
 Verify Debian/Ubuntu login-shell `PATH` readiness (`/etc/profile` resets `PATH` on `/bin/bash -lc` used by harnesses such as `codex-cli`, so ensure `~/.profile` includes your user bin dir; `scripts/install.sh` never edits startup files automatically):
 
@@ -142,7 +155,7 @@ alchat init --non-interactive --disable-workstation-unlock
   - **Never invokes implicit `sudo` or `doas`:** unprivileged system-scope activation fails cleanly with exact manual next steps rather than escalating.
   - **Never blindly restarts an already-running daemon:** if an `alchat` daemon is already active, `--activate-service` preserves live in-memory rooms and reports accurate readiness and manual reload/restart commands.
 
-### 2.6 Manual Key Generation (`alchat key`)
+### 2.6 Manual Key Generation & Cross-Host Public-Key Pairing (`alchat key`, `FR-53`)
 
 ```bash
 # Create an encrypted Ed25519 keypair and register its public key
@@ -150,7 +163,19 @@ alchat key gen --name worker-a --harness custom --rooms '*'
 
 # Inspect registered public keys and SHA-256 fingerprints
 alchat key list --human
+
+# Export and import public keys ONLY across hosts over SSH (zero *.key.enc or passphrase copy)
+alchat key export-pub --name worker-a --json | ssh alice@host-b.example alchat key import-pub --stdin
+
+# Or authorize peer public keys directly during host bootstrap (`--peer-key` is an alias)
+alchat init --non-interactive --authorize-key ./peer-pub.json --keep-existing --json
+alchat init --non-interactive --peer-key peer-b=<base64-ed25519-pub> --keep-existing --json
+
+# Import and immediately verify SIGHUP application on a running daemon
+alchat key import-pub --file ./peer-pub.json --reload-pid "$(pgrep -f 'alchat serve')" --wait-applied --key admin-key
 ```
+
+`alchat key import-pub` accepts `--stdin`, `--file <path>`, or explicit `--name`/`--key-id` + `--pub-key <base64>` (with optional `--harness` and `--rooms`), fails closed on malformed/duplicate/private-key-bearing payloads without silent overwrites or revocations unless `--force` is passed, atomically writes `0600` `authorized_keys.json`, and supports `--reload-pid` + `--wait-applied` just like `alchat key revoke`.
 
 > **Security invariant (`C2`):** The daemon reads **only** `authorized_keys.json` (and daemon config) and never opens `keys/*.key.enc`, `<config-dir>/client.json`, or workstation credential files. On dedicated system service installs (`/etc/alchat`), copy only `authorized_keys.json` (`0600`, owned by the daemon user inside a `0700` directory) and keep encrypted private keys under each authorized user's `~/.config/alchat/keys/`.
 

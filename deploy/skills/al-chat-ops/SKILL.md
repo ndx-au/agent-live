@@ -55,6 +55,23 @@ alchat key gen --name worker-a --harness custom --rooms '*' --force
 kill -HUP "$(pgrep -f 'alchat serve')"
 ```
 
+### Import a Peer Public Key Only (`alchat key import-pub`, `FR-53`)
+
+When pairing hosts over SSH, never copy `keys/*.key.enc` or passphrases; exchange **public keys only** (use `sh scripts/install.sh --remote <ssh-target>` / `sh scripts/install.sh --pair-remote <ssh-target>` via `al-chat-setup`, or pipe `export-pub` directly into `import-pub`):
+
+```bash
+# Export public key metadata ONLY on Host A and authorize on Host B
+alchat key export-pub --name worker-a --json | ssh <ssh-target> alchat key import-pub --stdin
+
+# Or import from a file and verify live daemon SIGHUP application (`--wait-applied` parity with key revoke)
+alchat key import-pub \
+  --file ./peer-pub.json \
+  --reload-pid "$(pgrep -f 'alchat serve')" \
+  --wait-applied \
+  --wait-timeout 5s \
+  --key <active-admin-key>
+```
+
 ### Revoke a Compromised or Retired Key Immediately (`--wait-applied`)
 
 ```bash
