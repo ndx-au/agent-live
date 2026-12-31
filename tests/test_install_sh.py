@@ -1941,6 +1941,251 @@ sys.exit(proc.returncode)
             self.assertNotIn(b"SYNTH_KBC6E_SECRET", imp.stdout + imp.stderr)
             self.assertEqual((p_local_cfg / "authorized_keys.json").read_bytes(), reg_before_bytes)
 
+    def test_m5_p13_s04_live_upgrade_control_6c_and_rollback(self):
+        import signal
+        import time
+
+        case_dir = self._new_case_dir("p13-s04-upgrade-6c")
+        home_dir = case_dir / "home"
+        cfg_dir = case_dir / "cfg"
+        bin_dir = case_dir / "bin"
+        stage_tmp = case_dir / "tmp"
+        ga_release_dir = case_dir / "ga-release"
+        ga_bin = case_dir / "alchat-ga-built"
+        fake_harnesses = case_dir / "harnesses"
+        for d in (home_dir, cfg_dir, bin_dir, stage_tmp, ga_release_dir, fake_harnesses):
+            d.mkdir(parents=True)
+
+        _write_executable(fake_harnesses / "claude", "#!/bin/sh\nexit 0\n")
+        _write_executable(fake_harnesses / "codex", "#!/bin/sh\nexit 0\n")
+
+        ga_version = "v0.1.0-rc.0-test"
+        build_env = os.environ.copy()
+        build_env["CGO_ENABLED"] = "0"
+        build_env["GOMAXPROCS"] = "2"
+        subprocess.run(
+            [
+                "go",
+                "build",
+                "-trimpath",
+                "-ldflags",
+                f"-X main.Version={ga_version}",
+                "-o",
+                str(ga_bin),
+                "./cmd/alchat",
+            ],
+            cwd=ROOT,
+            env=build_env,
+            check=True,
+        )
+        _make_release_bundle(ga_release_dir, ga_bin, ga_version, self.target_platform)
+
+        pass_file = case_dir / "pass.txt"
+        pass_file.write_text("SYNTH_INSTALL_6C_PASS_8899\n", encoding="utf-8")
+        pass_file.chmod(0o600)
+
+        env = {
+            "PATH": f"{bin_dir}:{fake_harnesses}:/usr/bin:/bin",
+            "HOME": str(home_dir),
+            "ALCHAT_PASSPHRASE_FILE": str(pass_file),
+            "TMPDIR": str(stage_tmp),
+        }
+
+        # 1. Install Beta (v0.1.0-beta.1) and initialize harnesses + skills.
+        inst_beta = self._run_installer(
+            [
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+                "--",
+                "--non-interactive",
+                "--all-detected",
+                "--config-dir",
+                str(cfg_dir),
+                "--json",
+            ],
+            env=env,
+            stage_tmp=stage_tmp,
+        )
+        self.assertEqual(inst_beta.returncode, 0, f"beta install failed:\n{inst_beta.stderr}")
+        installed_bin = bin_dir / "alchat"
+
+        # Edit one managed skill file locally (Known-Bad Control 6c manifest drift).
+        edited_skill = home_dir / ".claude" / "skills" / "al-chat-ops" / "SKILL.md"
+        edited_content = edited_skill.read_text(encoding="utf-8") + "\n# LOCAL_INSTALL_6C_KEEP\n"
+        edited_skill.write_text(edited_content, encoding="utf-8")
+
+        auth_before = (cfg_dir / "authorized_keys.json").read_bytes()
+        key_before = (cfg_dir / "keys" / "claude-code.key.enc").read_bytes()
+
+        # 2. Start live Beta daemon on a short <104-byte Unix socket.
+        sock_dir = Path(tempfile.mkdtemp(prefix="s6c", dir="/tmp"))
+        self.addCleanup(self._safe_rmtree, sock_dir)
+        sock_dir.chmod(0o700)
+        sock_path = sock_dir / "live.sock"
+
+        def _start_daemon():
+            proc = subprocess.Popen(
+                [str(installed_bin), "serve", "--config-dir", str(cfg_dir), "--socket", str(sock_path), "--log-format", "json"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise AssertionError(f"daemon exited prematurely: {proc.stderr.read()}")
+                probe = subprocess.run(
+                    [str(installed_bin), "status", "--config-dir", str(cfg_dir), "--socket", str(sock_path), "--key", "codex", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                if probe.returncode == 0:
+                    return proc
+                time.sleep(0.05)
+            proc.terminate()
+            raise AssertionError("timed out waiting for daemon readiness")
+
+        def _stop_daemon(proc):
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.send_signal(signal.SIGTERM)
+                        proc.wait(timeout=5)
+                finally:
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+
+        beta_daemon = _start_daemon()
+        self.addCleanup(_stop_daemon, beta_daemon)
+
+        subprocess.run(
+            [str(installed_bin), "say", "--config-dir", str(cfg_dir), "--socket", str(sock_path), "--key", "claude-code", "--room", "ops", "--json", "beta-live-msg"],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cursor_file = case_dir / "obs.cursor.json"
+        w1 = subprocess.run(
+            [str(installed_bin), "wait", "--config-dir", str(cfg_dir), "--socket", str(sock_path), "--key", "codex", "--room", "ops", "--cursor-file", str(cursor_file), "--since", "0", "--timeout", "1s", "--json"],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        epoch1 = json.loads(w1.stdout)["epoch_id"]
+
+        # 3. Upgrade via scripts/install.sh to GA candidate (--skills-only --non-interactive) while daemon runs.
+        inst_ga = self._run_installer(
+            [
+                "--version",
+                ga_version,
+                "--from-dir",
+                str(ga_release_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+                "--",
+                "--non-interactive",
+                "--skills-only",
+                "--json",
+            ],
+            env=env,
+            stage_tmp=stage_tmp,
+        )
+        self.assertEqual(inst_ga.returncode, 0, f"GA upgrade failed:\n{inst_ga.stderr}")
+        self.assertIn("preserved_modified", inst_ga.stdout)
+        self.assertEqual(edited_skill.read_text(encoding="utf-8"), edited_content)
+        self.assertEqual((cfg_dir / "authorized_keys.json").read_bytes(), auth_before)
+        self.assertEqual((cfg_dir / "keys" / "claude-code.key.enc").read_bytes(), key_before)
+
+        # Live Beta daemon PID & epoch MUST be preserved (no implicit restart).
+        self.assertIsNone(beta_daemon.poll(), "Beta daemon must NOT be implicitly restarted during binary upgrade")
+        st_drift = subprocess.run(
+            [str(installed_bin), "status", "--config-dir", str(cfg_dir), "--socket", str(sock_path), "--key", "codex", "--json"],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        st_json = json.loads(st_drift.stdout)
+        self.assertEqual(st_json["version"], TEST_VERSION)
+        self.assertEqual(st_json["epoch_id"], epoch1)
+
+        rd_live = subprocess.run(
+            [str(installed_bin), "read", "--config-dir", str(cfg_dir), "--socket", str(sock_path), "--key", "codex", "--room", "ops", "--since", "0", "--json"],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("beta-live-msg", rd_live.stdout)
+
+        doc_drift = subprocess.run(
+            [str(installed_bin), "doctor", "--config-dir", str(cfg_dir), "--socket", str(sock_path), "--key", "codex", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(doc_drift.returncode, 1, doc_drift.stdout + doc_drift.stderr)
+        doc_json = json.loads(doc_drift.stdout)
+        drift_chk = next(c for c in doc_json["checks"] if c["id"] == "cli_daemon_version_drift")
+        self.assertEqual(drift_chk["status"], "fail")
+        self.assertIn(TEST_VERSION, drift_chk["summary"] + drift_chk.get("detail", ""))
+        self.assertIn(ga_version, drift_chk["summary"] + drift_chk.get("detail", ""))
+
+        # 4. Controlled daemon restart -> clean epoch reset (exit 3 on stale cursor).
+        _stop_daemon(beta_daemon)
+        ga_daemon = _start_daemon()
+        self.addCleanup(_stop_daemon, ga_daemon)
+
+        stale_wait = subprocess.run(
+            [str(installed_bin), "wait", "--config-dir", str(cfg_dir), "--socket", str(sock_path), "--key", "codex", "--room", "ops", "--cursor-file", str(cursor_file), "--timeout", "1s", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(stale_wait.returncode, 3, stale_wait.stdout + stale_wait.stderr)
+        stale_json = json.loads(stale_wait.stdout)
+        self.assertEqual(stale_json["status"], "reset")
+        self.assertTrue(stale_json["cursor_reset"])
+        self.assertNotEqual(stale_json["epoch_id"], epoch1)
+
+        # 5. Rollback to Beta binary via scripts/install.sh --binary-only.
+        rb_proc = self._run_installer(
+            [
+                "--version",
+                TEST_VERSION,
+                "--from-dir",
+                str(self.release_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--config-dir",
+                str(cfg_dir),
+                "--binary-only",
+            ],
+            env=env,
+            stage_tmp=stage_tmp,
+        )
+        self.assertEqual(rb_proc.returncode, 0, rb_proc.stderr)
+        ver_after = subprocess.run([str(installed_bin), "version"], capture_output=True, text=True, check=True)
+        self.assertEqual(ver_after.stdout.strip(), f"alchat {TEST_VERSION}")
+        self.assertEqual((cfg_dir / "authorized_keys.json").read_bytes(), auth_before)
+        _stop_daemon(ga_daemon)
+
 
 if __name__ == "__main__":
     unittest.main()

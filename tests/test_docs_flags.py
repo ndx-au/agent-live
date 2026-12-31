@@ -717,6 +717,45 @@ printf '%s\n' "$CURSOR"
         for flag in ("--authorize-key", "--peer-key"):
             self.assertIn(flag, init_out, f"init --help missing {flag}")
 
+    def test_p13_s04_compatibility_contract_and_cross_links(self):
+        compat_path = ROOT / "docs" / "compatibility.md"
+        self.assertTrue(compat_path.is_file(), "docs/compatibility.md must exist")
+        compat = compat_path.read_text(encoding="utf-8")
+
+        for token in (
+            "agentlive.v1",
+            "proto/agentlive/v1/chat.proto",
+            "alchat doctor",
+            "alchat key import-pub",
+            "--authorize-key",
+            "--peer-key",
+            "delivered_to",
+            "listening_peers",
+            "posted_but_wait_failed",
+            "post_ack_uncertain",
+            "epoch_id",
+            "cursor_reset",
+            "deletedHighWater",
+            "keys/<key_id>.key.enc",
+            "authorized_keys.json",
+            "client.json",
+            ".alchat-skills-manifest.json",
+            "chat-init",
+            "op_id_lru_per_room",
+            "origin.device_id",
+            "origin.key_id",
+            "actions/attest",
+            "gh attestation verify",
+            "git tag -v",
+            "v0.1.0-beta.1",
+            "cli_daemon_version_drift",
+        ):
+            self.assertIn(token, compat, f"docs/compatibility.md missing contract item {token!r}")
+
+        for rel in ("docs/README.md", "README.md", "llm.txt"):
+            txt = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("compatibility.md", txt, f"{rel} must link to docs/compatibility.md")
+
 
 if __name__ == "__main__":
     unittest.main()

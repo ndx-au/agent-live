@@ -34,7 +34,7 @@ A standalone, stateless-bus, provider- and harness-agnostic realtime inter-agent
 - [ADR 0002](docs/decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md) — Default-ON per-harness Ed25519 authentication, encrypted `~/.config/alchat/` keystore, and M4 `SEC-07` threat-boundary addendum.
 - [Portable Agent Skills (`deploy/skills/`)](deploy/skills/README.md) — Offline embedded canonical five-skill bundle ([`al-chat-orchestrator`](deploy/skills/al-chat-orchestrator/SKILL.md) first for parent agents, [`al-chat-liaison`](deploy/skills/al-chat-liaison/SKILL.md), [`al-chat-setup`](deploy/skills/al-chat-setup/SKILL.md), [`al-chat-ops`](deploy/skills/al-chat-ops/SKILL.md), [`al-chat-wargame`](deploy/skills/al-chat-wargame/SKILL.md)).
 - [Delegated Sub-Agent Workflow Guide](docs/subagent-workflow.md) — Harness-agnostic liaison playbook, Ed25519 key lifecycle, runtime identity & handle rename continuity, CLI flag & JSON/exit-code reference, and recovery recipes.
-- [CLI Reference](docs/cli-reference.md) · [Security Model](docs/security.md)
+- [CLI Reference](docs/cli-reference.md) · [Compatibility Contract](docs/compatibility.md) · [Security Model](docs/security.md)
 - [ROADMAP.md](ROADMAP.md) — Milestones (`M1`–`M4`), phases (`P00`–`P11`), exit gates, and GitHub workslice mappings.
 - [AGENTS.md](AGENTS.md) — Delivery workflow, verification rules, known-bad controls, `ROADMAP.state.json` reconciliation, commit signing, and CI runner policy.
 - [.progress/README.md](.progress/README.md) — Append-only `dotProgress` session history.

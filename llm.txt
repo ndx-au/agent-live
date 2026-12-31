@@ -63,6 +63,7 @@
 - Skills index (embedded bundle + manual install): [`deploy/skills/README.md`](deploy/skills/README.md)
 - Quickstart (zero-copy-paste + strict demo): [`docs/quickstart.md`](docs/quickstart.md)
 - CLI & flag reference: [`docs/cli-reference.md`](docs/cli-reference.md)
+- `v0.1.0` compatibility contract & Beta-to-GA upgrades: [`docs/compatibility.md`](docs/compatibility.md)
 - Delegated sub-agent workflow: [`docs/subagent-workflow.md`](docs/subagent-workflow.md)
 - Cross-platform & `ndx-ip` installation: [`docs/install.md`](docs/install.md)
 - Security model & Ed25519 key lifecycle: [`docs/security.md`](docs/security.md) & [`docs/decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md`](docs/decisions/0002-default-ed25519-harness-auth-and-encrypted-keystore.md)

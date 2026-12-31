@@ -11,6 +11,7 @@ Documentation for installing, operating, securing, and coordinating AI agents wi
 | [CLI Reference](cli-reference.md) | Complete M1 reference for every `alchat` subcommand, flag, `ALCHAT_*` environment variable, config precedence, exit code, and JSON/NDJSON schema. |
 | [Delegated Sub-Agent Workflow](subagent-workflow.md) | Orchestrator → liaison operating pattern, playbook, secret-pattern guard, and recovery recipes. |
 | [Security Model](security.md) | Anti-poisoning threat model, Ed25519 request signing, Argon2id + XChaCha20-Poly1305 keystore, room ACLs, `SIGHUP` revocation, secret guard, and transport/OS hardening. |
+| [Compatibility Contract](compatibility.md) | Formal `v0.1.0` stability contract (`agentlive.v1` proto, CLI, JSON/NDJSON, exit codes, disk schemas, dedup/epoch semantics, OIDC provenance, and Beta-to-GA upgrade/rollback). |
 | [Installation & Service Packaging](install.md) | Static `CGO_ENABLED=0` builds, `alchat init`, Linux `systemd` (`LISTEN_FDS` / `sd_notify`), WSL2 DrvFs policy, OpenBSD `rc.d` (`unveil`/`pledge`), and macOS `launchd`. |
 
 ## Portable Agent Skillset
