@@ -104,6 +104,19 @@ func TestOpenBSDSandboxPlanM2TransportMatrix(t *testing.T) {
 				{Path: "/run/ndx-netd/broker.sock", Perms: "w"},
 			},
 		},
+		{
+			name: "shared-group allow_gids unveils /etc/passwd and /etc/group r with rpath",
+			mut: func(c *SandboxConfig) {
+				c.AuthReloadEnabled = false
+				c.DaemonManagedSocket = false
+				c.SupplementaryGroupLookup = true
+			},
+			wantPromises: "stdio unix rpath",
+			wantUnveils: []UnveilRule{
+				{Path: "/etc/passwd", Perms: "r"},
+				{Path: "/etc/group", Perms: "r"},
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

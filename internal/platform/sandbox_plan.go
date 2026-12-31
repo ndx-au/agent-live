@@ -49,6 +49,11 @@ type SandboxConfig struct {
 	// On OpenBSD, non-directory unveil entries are tracked by name in their
 	// containing directory and survive broker socket recreation.
 	BrokerSocket string
+
+	// SupplementaryGroupLookup is true when allow_gids / ndx_ingress_gids is
+	// configured so OpenBSD unveil(2) allows read-only access to /etc/passwd
+	// and /etc/group for CGO_ENABLED=0 supplementary-GID PeerPolicy checks.
+	SupplementaryGroupLookup bool
 }
 
 // SandboxPlan is the deterministic OpenBSD unveil(2) + pledge(2) policy derived
@@ -116,12 +121,16 @@ func BuildOpenBSDSandboxPlan(cfg SandboxConfig) SandboxPlan {
 	if bs := strings.TrimSpace(cfg.BrokerSocket); strings.HasPrefix(bs, "/") {
 		addUnveil(bs, "w")
 	}
+	if cfg.SupplementaryGroupLookup {
+		addUnveil("/etc/passwd", "r")
+		addUnveil("/etc/group", "r")
+	}
 
 	promises := []string{"stdio", "unix"}
 	if cfg.AllowInet {
 		promises = append(promises, "inet")
 	}
-	if cfg.AuthReloadEnabled || cfg.DaemonManagedSocket {
+	if cfg.AuthReloadEnabled || cfg.DaemonManagedSocket || cfg.SupplementaryGroupLookup {
 		promises = append(promises, "rpath")
 	}
 	if cfg.DaemonManagedSocket {

@@ -187,12 +187,15 @@ sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin alchat
 sudo install -d -o alchat -g alchat -m 0700 /etc/alchat
 sudo install -o alchat -g alchat -m 0600 ~/.config/alchat/authorized_keys.json /etc/alchat/authorized_keys.json
 
-# 3. Allow members of group "alchat" via PeerPolicy (socket-mode 0660)
+# 3. Allow members of group "alchat" (supplementary-group-aware under CGO_ENABLED=0)
+#    and/or explicit client UIDs via PeerPolicy (socket-mode 0660)
 ALCHAT_GID="$(getent group alchat | cut -d: -f3)"
-printf '{"allow_gids": [%s]}\n' "$ALCHAT_GID" | sudo tee /etc/alchat/config.json >/dev/null
+CLIENT_UID="$(id -u "$USER")"
+printf '{"allow_uids": [%s], "allow_gids": [%s]}\n' "$CLIENT_UID" "$ALCHAT_GID" | sudo tee /etc/alchat/config.json >/dev/null
 sudo chown alchat:alchat /etc/alchat/config.json
 sudo chmod 0600 /etc/alchat/config.json
 sudo usermod -aG alchat "$USER"
+# Re-login (or run `newgrp alchat`) so the kernel grants 0660 socket access via supplementary GIDs.
 
 # 4. Install hardened unit (and optional socket unit)
 sudo install -m 0644 deploy/systemd/alchat.service /etc/systemd/system/alchat.service
@@ -202,7 +205,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now alchat.service
 ```
 
-Point clients at the system socket via `ALCHAT_SOCKET=/run/alchat/live.sock` (or `--socket /run/alchat/live.sock`).
+Note on kernel `SO_PEERCRED` & binary paths:
+- Kernel `SO_PEERCRED` reports the connecting process's primary GID (`cred.GID`), not supplementary groups (`usermod -aG`). `alchat serve` resolves supplementary group memberships cleanly in pure Go (`CGO_ENABLED=0`) when `allow_gids` is configured and also supports explicit `allow_uids` pinning (`allow_uids` works everywhere, including platforms without `/etc/group` entries). Both `0660` socket group membership and default-ON Ed25519 request authentication remain enforced, and `PeerPolicy` denials log structured UID/GID diagnostics.
+- Point clients at the system socket via `ALCHAT_SOCKET=/run/alchat/live.sock` (or `--socket /run/alchat/live.sock`), and check `which -a alchat` so a stale `~/.local/bin/alchat` copy does not shadow `/usr/local/bin/alchat`.
 
 ### 3.3 `sd_notify` & `LISTEN_FDS` Socket Activation
 
@@ -289,11 +294,17 @@ useradd -s /sbin/nologin -d /var/empty -L daemon _alchat
 install -d -o _alchat -g _alchat -m 0700 /etc/alchat
 install -o _alchat -g _alchat -m 0600 authorized_keys.json /etc/alchat/authorized_keys.json
 
-# Optional: allow members of group _alchat via PeerPolicy for socket-mode 0660
+# Allow members of group _alchat (supplementary-group-aware under CGO_ENABLED=0)
+# and/or explicit client UIDs via PeerPolicy for socket-mode 0660.
+# Kernel SO_PEERCRED / sockpeercred reports primary GID, so alchat serve checks
+# /etc/passwd + /etc/group (unveiled read-only on OpenBSD) for supplementary groups;
+# explicit allow_uids can also be listed alongside allow_gids.
 ALCHAT_GID=$(awk -F: '$1 == "_alchat" { print $3 }' /etc/group)
-printf '{"allow_gids": [%s]}\n' "$ALCHAT_GID" > /etc/alchat/config.json
+CLIENT_UID=$(id -u <client-user>)
+printf '{"allow_uids": [%s], "allow_gids": [%s]}\n' "$CLIENT_UID" "$ALCHAT_GID" > /etc/alchat/config.json
 chown _alchat:_alchat /etc/alchat/config.json
 chmod 0600 /etc/alchat/config.json
+usermod -G _alchat <client-user>
 
 # 4. Install rc.d(8) script and enable
 install -o root -g bin -m 0555 deploy/openbsd/rc.d/alchat /etc/rc.d/alchat
@@ -302,7 +313,10 @@ rcctl start alchat
 rcctl check alchat
 ```
 
-For single-user non-root operation on OpenBSD, omit `--socket` so `alchat serve` binds `/tmp/alchat-<uid>/live.sock` (`< 104` bytes, `0700` dir, `0600` socket).
+Client targeting and binary-path hygiene:
+- Export `ALCHAT_SOCKET=/var/run/alchat/live.sock` (or pass `--socket /var/run/alchat/live.sock`) so client tools connect to the system-service socket rather than a per-user `/tmp/alchat-<uid>/live.sock` path.
+- Keep `/usr/local/bin/alchat` as the sole installed binary when running a system-wide installation (`which -a alchat`), avoiding dual-path binary shadowing between `/usr/local/bin/alchat` and `~/.local/bin/alchat`.
+- For single-user non-root operation on OpenBSD, omit `--socket` so `alchat serve` binds `/tmp/alchat-<uid>/live.sock` (`< 104` bytes, `0700` dir, `0600` socket).
 
 ### 5.2 Post-Bind `unveil(2)` and `pledge(2)` Sandboxing
 
@@ -312,6 +326,7 @@ Immediately after binding its `AF_UNIX` listener, `alchat serve` on OpenBSD rest
   - `<config-dir>` (`"r"`) and `<config-dir>/authorized_keys.json` (`"r"`) when Ed25519 auth is enabled (so `rcctl reload alchat` / `SIGHUP` can reload public keys in place).
   - `<config-dir>/keys` (`""`) when present on disk, explicitly denying the daemon access to encrypted private key files.
   - `<socket-dir>` (`"rwc"`) when daemon-managed (for inode-verified `lstat`/`unlink` on shutdown). When `--http-socket` or `--ndx-ingress-socket` lives in a different directory, that directory is unveiled `"rwc"` too.
+  - `/etc/passwd` (`"r"`) and `/etc/group` (`"r"`) when `allow_gids` / `--allow-gid` or `--ndx-ingress-gid` is configured so pure-Go (`CGO_ENABLED=0`) `PeerPolicy` can verify supplementary group memberships safely.
   - `--ndx-broker-socket` (`"w"`) when configured, unveiling only that exact `AF_UNIX` broker socket path for outbound `connect(2)` without exposing sibling files in `/run/ndx-netd/`.
   - `unix.UnveilBlock()` locks the filesystem view permanently.
 - **`pledge(2)` promises:**

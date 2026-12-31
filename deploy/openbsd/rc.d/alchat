@@ -9,8 +9,11 @@
 #   2. Provision public-only authorized_keys.json (mode 0600 inside 0700 dir):
 #        install -d -o _alchat -g _alchat -m 0700 /etc/alchat
 #        install -o _alchat -g _alchat -m 0600 authorized_keys.json /etc/alchat/authorized_keys.json
-#   3. For shared-group clients (socket-mode 0660), add allow_gids to
-#      /etc/alchat/config.json and add client users to group _alchat.
+#   3. For shared-group clients (socket-mode 0660), add allow_gids (and/or explicit
+#      client allow_uids) to /etc/alchat/config.json and add client users to
+#      group _alchat (usermod -G _alchat <user>). Point clients at
+#      ALCHAT_SOCKET=/var/run/alchat/live.sock and keep /usr/local/bin/alchat as
+#      the single binary (avoid ~/.local/bin/alchat shadowing).
 #   4. Enable and start:
 #        rcctl enable alchat
 #        rcctl start alchat

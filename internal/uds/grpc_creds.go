@@ -47,15 +47,7 @@ type serverCredentials struct {
 // peer credentials on every accepted AF_UNIX connection and enforce policy
 // before any RPC handler runs (FR-21, SEC-03).
 func NewServerCredentials(policy PeerPolicy) credentials.TransportCredentials {
-	cp := PeerPolicy{
-		AllowedUIDs: append([]uint32(nil), policy.AllowedUIDs...),
-		AllowedGIDs: append([]uint32(nil), policy.AllowedGIDs...),
-	}
-	if policy.DefaultUID != nil {
-		uid := *policy.DefaultUID
-		cp.DefaultUID = &uid
-	}
-	return &serverCredentials{policy: cp}
+	return &serverCredentials{policy: policy.Clone()}
 }
 
 func (c *serverCredentials) ClientHandshake(context.Context, string, net.Conn) (net.Conn, credentials.AuthInfo, error) {
@@ -67,7 +59,7 @@ func (c *serverCredentials) ServerHandshake(rawConn net.Conn) (net.Conn, credent
 	if err != nil {
 		return nil, nil, err
 	}
-	if !c.policy.Allows(cred) {
+	if !c.policy.EvaluateAndNotify(cred) {
 		return nil, nil, fmt.Errorf("%w: uid=%d gid=%d", ErrUnauthorizedPeer, cred.UID, cred.GID)
 	}
 	return rawConn, AuthInfo{Cred: cred}, nil

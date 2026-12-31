@@ -976,3 +976,146 @@ func TestDecodeOpenBSDSockPeerCred(t *testing.T) {
 		})
 	}
 }
+
+func TestP12S02_SupplementaryGIDPeerPolicyAndControl6c(t *testing.T) {
+	dir := t.TempDir()
+	passwdPath := filepath.Join(dir, "passwd")
+	groupPath := filepath.Join(dir, "group")
+
+	passwdContent := strings.Join([]string{
+		"root:x:0:0:root:/root:/bin/sh",
+		"_alchat:x:998:998:alchat daemon:/var/empty:/sbin/nologin",
+		"alice:x:1001:1001:Alice:/home/alice:/bin/sh",
+		"bob:x:1002:1002:Bob:/home/bob:/bin/sh",
+	}, "\n") + "\n"
+	groupContent := strings.Join([]string{
+		"wheel:x:0:root",
+		"_alchat:x:998:alice",
+		"staff:x:20:alice,bob",
+	}, "\n") + "\n"
+	if err := os.WriteFile(passwdPath, []byte(passwdContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(groupPath, []byte(groupContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	lookup := func(uid uint32) ([]uint32, error) {
+		return LookupSupplementaryGIDsFromFiles(passwdPath, groupPath, uid)
+	}
+
+	t.Run("supplementary group member allowed even when primary GID differs", func(t *testing.T) {
+		policy := PeerPolicy{
+			AllowedGIDs:       []uint32{998},
+			SupplementaryGIDs: lookup,
+		}
+		aliceCred := PeerCred{UID: 1001, GID: 1001}
+		if !policy.Allows(aliceCred) {
+			t.Fatal("alice (supplementary member of _alchat gid=998) must be allowed despite primary gid=1001")
+		}
+	})
+
+	t.Run("explicit allow_uids allows without requiring supplementary group entry", func(t *testing.T) {
+		policy := PeerPolicy{
+			AllowedUIDs:       []uint32{1002},
+			AllowedGIDs:       []uint32{998},
+			SupplementaryGIDs: lookup,
+		}
+		bobCred := PeerCred{UID: 1002, GID: 1002}
+		if !policy.Allows(bobCred) {
+			t.Fatal("bob (explicit allow_uids=1002) must be allowed")
+		}
+	})
+
+	t.Run("Known-Bad Control 6c: non-group peer and disallowed UID/GID fail closed with denial diagnostics", func(t *testing.T) {
+		var denials []PeerDenial
+		policy := PeerPolicy{
+			AllowedUIDs:       []uint32{1003},
+			AllowedGIDs:       []uint32{998},
+			SupplementaryGIDs: lookup,
+			OnDeny: func(d PeerDenial) {
+				denials = append(denials, d)
+			},
+		}
+		// bob is in staff (20) and primary gid 1002, NOT in _alchat (998) or allow_uids (1003).
+		bobCred := PeerCred{UID: 1002, GID: 1002}
+		if policy.EvaluateAndNotify(bobCred) {
+			t.Fatal("Control 6c: bob (non-group member, unlisted UID) MUST fail closed")
+		}
+		// Unknown UID 9999 also fails closed.
+		unknownCred := PeerCred{UID: 9999, GID: 9999}
+		if policy.EvaluateAndNotify(unknownCred) {
+			t.Fatal("Control 6c: unknown UID 9999 MUST fail closed")
+		}
+		// Lookup error fails closed cleanly.
+		errPolicy := PeerPolicy{
+			AllowedGIDs: []uint32{998},
+			SupplementaryGIDs: func(uint32) ([]uint32, error) {
+				return nil, errors.New("simulated unreadable /etc/group")
+			},
+			OnDeny: func(d PeerDenial) {
+				denials = append(denials, d)
+			},
+		}
+		if errPolicy.EvaluateAndNotify(PeerCred{UID: 1001, GID: 1001}) {
+			t.Fatal("Control 6c: unreadable group file MUST fail closed")
+		}
+		if len(denials) != 3 {
+			t.Fatalf("expected 3 structured denials, got %d", len(denials))
+		}
+		if !denials[0].SupplementaryChecked || denials[0].Reason != "uid_and_gid_not_in_allow_policy" {
+			t.Fatalf("unexpected denial[0]: %+v", denials[0])
+		}
+		if !strings.Contains(denials[2].SupplementaryError, "simulated unreadable") {
+			t.Fatalf("expected SupplementaryError in denial[2], got %+v", denials[2])
+		}
+	})
+
+	t.Run("gRPC ServerCredentials allows via supplementary GID and denies Control 6c with OnDeny", func(t *testing.T) {
+		euid := uint32(os.Geteuid())
+		egid := uint32(os.Getegid())
+		sharedGID := egid + 500
+		if sharedGID == egid {
+			sharedGID++
+		}
+
+		// Allow via supplementary GID when primary GID != sharedGID.
+		allowCreds := NewServerCredentials(PeerPolicy{
+			AllowedGIDs: []uint32{sharedGID},
+			SupplementaryGIDs: func(uid uint32) ([]uint32, error) {
+				if uid == euid {
+					return []uint32{sharedGID}, nil
+				}
+				return nil, nil
+			},
+		})
+		s1, c1 := socketPair(t)
+		defer s1.Close()
+		defer c1.Close()
+		if _, ai, err := allowCreds.ServerHandshake(s1); err != nil {
+			t.Fatalf("ServerHandshake supplementary GID failed: %v", err)
+		} else if ai.(AuthInfo).Cred.UID != euid {
+			t.Fatalf("unexpected AuthInfo cred: %+v", ai)
+		}
+
+		// Control 6c: disallowed UID + non-matching supplementary GID fails handshake and fires OnDeny.
+		var sawDeny PeerDenial
+		denyCreds := NewServerCredentials(PeerPolicy{
+			AllowedUIDs: []uint32{euid + 77},
+			AllowedGIDs: []uint32{sharedGID},
+			SupplementaryGIDs: func(uint32) ([]uint32, error) {
+				return []uint32{egid + 1}, nil
+			},
+			OnDeny: func(d PeerDenial) { sawDeny = d },
+		})
+		s2, c2 := socketPair(t)
+		defer s2.Close()
+		defer c2.Close()
+		if _, _, err := denyCreds.ServerHandshake(s2); !errors.Is(err, ErrUnauthorizedPeer) {
+			t.Fatalf("Control 6c ServerHandshake expected ErrUnauthorizedPeer, got %v", err)
+		}
+		if sawDeny.Cred.UID != euid || !sawDeny.SupplementaryChecked || sawDeny.Reason == "" {
+			t.Fatalf("Control 6c OnDeny diagnostics incomplete: %+v", sawDeny)
+		}
+	})
+}

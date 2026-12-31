@@ -120,9 +120,20 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	// Defensively clone peer policy slices so caller mutations cannot alter enforcement.
-	cfg.PeerPolicy = uds.PeerPolicy{
-		AllowedUIDs: append([]uint32(nil), cfg.PeerPolicy.AllowedUIDs...),
-		AllowedGIDs: append([]uint32(nil), cfg.PeerPolicy.AllowedGIDs...),
+	cfg.PeerPolicy = cfg.PeerPolicy.Clone()
+	if cfg.PeerPolicy.OnDeny == nil && cfg.Logger != nil {
+		logger := cfg.Logger
+		cfg.PeerPolicy.OnDeny = func(d uds.PeerDenial) {
+			logger.Warn("pnx1 connection rejected: unauthorized peer credentials",
+				"peer_uid", d.Cred.UID,
+				"peer_gid", d.Cred.GID,
+				"allow_uids", d.AllowedUIDs,
+				"allow_gids", d.AllowedGIDs,
+				"supplementary_checked", d.SupplementaryChecked,
+				"supplementary_error", d.SupplementaryError,
+				"reason", d.Reason,
+			)
+		}
 	}
 
 	allowPeers := make(map[string]struct{}, len(cfg.AllowPeers))
@@ -321,11 +332,7 @@ func (s *Server) handleConn(conn net.Conn, state *connState) {
 		)
 		return
 	}
-	if !s.cfg.PeerPolicy.Allows(cred) {
-		s.logger.Warn("pnx1 connection rejected: unauthorized peer credentials",
-			"peer_uid", cred.UID,
-			"peer_gid", cred.GID,
-		)
+	if !s.cfg.PeerPolicy.EvaluateAndNotify(cred) {
 		return
 	}
 

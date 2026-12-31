@@ -1498,3 +1498,72 @@ func TestStatusResponseRegistryMetadataAndAlphaWireCompat(t *testing.T) {
 			stInsec.GetAuthRequired(), stInsec.GetRegistryGeneration(), stInsec.GetRegistryHash(), stInsec.GetRegistryLoadedAt())
 	}
 }
+
+func TestP12S02_SharedGroupSupplementaryGIDAndDenialLog(t *testing.T) {
+	euid := uint32(os.Geteuid())
+	egid := uint32(os.Getegid())
+	serviceGID := egid + 900
+
+	// 1. Passing shared-group server: client primary GID (egid) differs from
+	// serviceGID, but SupplementaryGIDs resolves serviceGID cleanly.
+	allowH := startTestServer(t, nil, func(cfg *Config) {
+		cfg.InsecureNoAuth = true
+		cfg.Verifier = nil
+		cfg.PeerPolicy = uds.PeerPolicy{
+			AllowedGIDs: []uint32{serviceGID},
+			SupplementaryGIDs: func(uid uint32) ([]uint32, error) {
+				if uid == euid {
+					return []uint32{serviceGID}, nil
+				}
+				return nil, nil
+			},
+		}
+	})
+	ccAllow, err := DialUnix(allowH.sockPath, nil)
+	if err != nil {
+		t.Fatalf("DialUnix shared-group allow: %v", err)
+	}
+	defer ccAllow.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := agentlivev1.NewChatServiceClient(ccAllow).Status(ctx, &agentlivev1.StatusRequest{}); err != nil {
+		t.Fatalf("Status over shared-group supplementary GID failed: %v", err)
+	}
+
+	// 2. Known-Bad Control 6c: non-group peer fails closed and emits structured
+	// PeerPolicy denial log without leaking any secret strings.
+	var logBuf syncBuffer
+	denyH := startTestServer(t, nil, func(cfg *Config) {
+		cfg.InsecureNoAuth = true
+		cfg.Verifier = nil
+		cfg.Logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+		cfg.PeerPolicy = uds.PeerPolicy{
+			AllowedUIDs: []uint32{euid + 55},
+			AllowedGIDs: []uint32{serviceGID},
+			SupplementaryGIDs: func(uint32) ([]uint32, error) {
+				return []uint32{egid + 2}, nil
+			},
+		}
+	})
+	ccDeny, err := DialUnix(denyH.sockPath, nil)
+	if err != nil {
+		t.Fatalf("DialUnix shared-group deny setup: %v", err)
+	}
+	defer ccDeny.Close()
+	denyCtx, denyCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer denyCancel()
+	if _, err := agentlivev1.NewChatServiceClient(ccDeny).Status(denyCtx, &agentlivev1.StatusRequest{}); err == nil {
+		t.Fatal("Control 6c: non-group peer MUST fail closed")
+	}
+
+	logged := logBuf.String()
+	for _, want := range []string{
+		"af_unix peer rejected by peer_policy",
+		`"supplementary_checked":true`,
+		`"reason":"uid_and_gid_not_in_allow_policy"`,
+	} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("expected %s in structured denial log, got:\n%s", want, logged)
+		}
+	}
+}

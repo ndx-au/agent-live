@@ -144,7 +144,24 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 
-	creds := uds.NewServerCredentials(cfg.PeerPolicy)
+	policy := cfg.PeerPolicy.Clone()
+	if policy.OnDeny == nil && s.logger != nil {
+		logger := s.logger
+		policy.OnDeny = func(d uds.PeerDenial) {
+			logger.Warn("af_unix peer rejected by peer_policy",
+				"transport", cfg.Transport,
+				"peer_uid", d.Cred.UID,
+				"peer_gid", d.Cred.GID,
+				"allow_uids", d.AllowedUIDs,
+				"allow_gids", d.AllowedGIDs,
+				"supplementary_checked", d.SupplementaryChecked,
+				"supplementary_error", d.SupplementaryError,
+				"reason", d.Reason,
+			)
+		}
+	}
+
+	creds := uds.NewServerCredentials(policy)
 	if cfg.Transport == TransportLoopbackTCP {
 		creds = newLoopbackServerCredentials()
 	}

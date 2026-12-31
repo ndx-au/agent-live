@@ -520,13 +520,14 @@ func (t *transportSet) closeAll() {
 // lstat/unlink.
 func buildSandboxConfig(cfg *config.ServeConfig, t *transportSet) platform.SandboxConfig {
 	sc := platform.SandboxConfig{
-		AuthReloadEnabled:  !cfg.InsecureNoAuth,
-		ConfigDir:          cfg.ConfigDir,
-		AuthorizedKeysPath: auth.RegistryPath(cfg.ConfigDir),
-		DenyKeysDir:        filepath.Join(cfg.ConfigDir, auth.KeysSubdir),
-		AllowInet:          t.grpcTCP != nil || t.httpTCP != nil,
-		NotifySocket:       strings.TrimSpace(os.Getenv("NOTIFY_SOCKET")),
-		BrokerSocket:       strings.TrimSpace(cfg.NDXBrokerSocket),
+		AuthReloadEnabled:        !cfg.InsecureNoAuth,
+		ConfigDir:                cfg.ConfigDir,
+		AuthorizedKeysPath:       auth.RegistryPath(cfg.ConfigDir),
+		DenyKeysDir:              filepath.Join(cfg.ConfigDir, auth.KeysSubdir),
+		AllowInet:                t.grpcTCP != nil || t.httpTCP != nil,
+		NotifySocket:             strings.TrimSpace(os.Getenv("NOTIFY_SOCKET")),
+		BrokerSocket:             strings.TrimSpace(cfg.NDXBrokerSocket),
+		SupplementaryGroupLookup: len(cfg.AllowGIDs) > 0 || len(cfg.NDXIngressGIDs) > 0,
 	}
 	var ownedDirs []string
 	if t.primary != nil && !t.primary.ExternallyManaged() {

@@ -160,13 +160,21 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	// Copy peer policy slices so caller mutations cannot affect running server.
-	policy := uds.PeerPolicy{
-		AllowedUIDs: append([]uint32(nil), cfg.PeerPolicy.AllowedUIDs...),
-		AllowedGIDs: append([]uint32(nil), cfg.PeerPolicy.AllowedGIDs...),
-	}
-	if cfg.PeerPolicy.DefaultUID != nil {
-		uid := *cfg.PeerPolicy.DefaultUID
-		policy.DefaultUID = &uid
+	policy := cfg.PeerPolicy.Clone()
+	if policy.OnDeny == nil && cfg.Logger != nil {
+		logger := cfg.Logger
+		policy.OnDeny = func(d uds.PeerDenial) {
+			logger.Warn("af_unix peer rejected by peer_policy",
+				"transport", "http_unix",
+				"peer_uid", d.Cred.UID,
+				"peer_gid", d.Cred.GID,
+				"allow_uids", d.AllowedUIDs,
+				"allow_gids", d.AllowedGIDs,
+				"supplementary_checked", d.SupplementaryChecked,
+				"supplementary_error", d.SupplementaryError,
+				"reason", d.Reason,
+			)
+		}
 	}
 	cfg.PeerPolicy = policy
 
@@ -337,7 +345,7 @@ func (s *Server) inspectConnPeer(c net.Conn) connPeer {
 		if err != nil {
 			return connPeer{err: err}
 		}
-		if !s.cfg.PeerPolicy.Allows(cred) {
+		if !s.cfg.PeerPolicy.EvaluateAndNotify(cred) {
 			return connPeer{
 				err: fmt.Errorf("%w: uid=%d gid=%d", uds.ErrUnauthorizedPeer, cred.UID, cred.GID),
 			}

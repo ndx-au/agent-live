@@ -7,9 +7,12 @@
 #   2. Provision public-only authorized_keys.json (mode 0600 inside 0700 dir):
 #        install -d -o alchat -g alchat -m 0700 /etc/alchat
 #        install -o alchat -g alchat -m 0600 authorized_keys.json /etc/alchat/authorized_keys.json
-#   3. For shared-group clients (socket-mode 0660), add allow_gids in
-#      /etc/alchat/config.json (or pass --allow-gid <gid> in a drop-in override)
-#      and add authorized local accounts to the alchat group.
+#   3. For shared-group clients (socket-mode 0660), add allow_gids (and/or explicit
+#      client allow_uids) in /etc/alchat/config.json (or pass --allow-gid /
+#      --allow-uid in a drop-in override) and add authorized local accounts to
+#      the alchat group (usermod -aG alchat <user>). Point clients at
+#      ALCHAT_SOCKET=/run/alchat/live.sock and avoid dual-path binary shadowing
+#      between /usr/local/bin/alchat and ~/.local/bin/alchat.
 #   4. Optional socket activation: install alchat.socket alongside this unit and
 #      enable alchat.socket; alchat serve adopts LISTEN_FDS automatically.
 
