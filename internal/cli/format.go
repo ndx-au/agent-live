@@ -291,6 +291,19 @@ type postedMetaJSON struct {
 	DeliveredTo  uint32           `json:"delivered_to"`
 }
 
+type sayUncertainJSON struct {
+	Status      string           `json:"status"`
+	Uncertain   bool             `json:"uncertain"`
+	Error       string           `json:"error"`
+	Room        string           `json:"room"`
+	OpID        string           `json:"op_id"`
+	Destination *DestinationJSON `json:"destination,omitempty"`
+	InspectHint string           `json:"inspect_hint,omitempty"`
+	InspectArgs []string         `json:"inspect_args,omitempty"`
+	RetryHint   string           `json:"retry_hint,omitempty"`
+	RetryArgs   []string         `json:"retry_args,omitempty"`
+}
+
 // askWaitFailedJSON is emitted when `alchat ask` succeeds on Post and fails
 // during the subsequent Wait ("posted_but_wait_failed"), OR when Post returns
 // an incomplete/inconsistent acknowledgement ("post_ack_uncertain") (FR-37),
@@ -387,6 +400,18 @@ func buildAskInspectArgs(opts askRecoveryOptions) []string {
 		"alchat", "read",
 		"--room", opts.Room,
 		"--tail", "20",
+	}
+	return appendAskTransportArgs(args, opts)
+}
+
+func buildSayRetryArgs(opts askRecoveryOptions, opID string) []string {
+	args := []string{
+		"alchat", "say",
+		"--room", opts.Room,
+		"--from", opts.From,
+	}
+	if opID != "" {
+		args = append(args, "--op-id", opID)
 	}
 	return appendAskTransportArgs(args, opts)
 }
@@ -801,7 +826,7 @@ func printHumanMessage(w io.Writer, m MessageJSON) error {
 
 func printHumanWait(w io.Writer, out waitOutputJSON) error {
 	if out.Posted != nil && out.Posted.Message != nil {
-		if _, err := fmt.Fprintf(w, "posted %s #%d (destination=%s delivered_to=%d)\n",
+		if _, err := fmt.Fprintf(w, "posted %s #%d (destination=%s delivered_to=%d [listening peers at accept; 0 on deduplicated replay])\n",
 			sanitizeTerminalInline(out.Posted.Message.Room),
 			out.Posted.Message.Seq,
 			out.Posted.Destination.humanLabel(),
@@ -853,7 +878,7 @@ func printHumanAskWaitFailed(w io.Writer, out askWaitFailedJSON) error {
 		if seq == 0 && out.Posted.Message != nil {
 			seq = out.Posted.Message.Seq
 		}
-		if _, err := fmt.Fprintf(w, "posted %s #%d (destination=%s epoch=%s op_id=%s delivered_to=%d)\n",
+		if _, err := fmt.Fprintf(w, "posted %s #%d (destination=%s epoch=%s op_id=%s delivered_to=%d [listening peers at accept; 0 on deduplicated replay])\n",
 			sanitizeTerminalInline(out.Room),
 			seq,
 			out.Destination.humanLabel(),
@@ -885,6 +910,34 @@ func printHumanAskWaitFailed(w io.Writer, out askWaitFailedJSON) error {
 	}
 	if out.InspectHint != "" {
 		if _, err := fmt.Fprintf(w, "inspect (do not re-post blindly): %s\n", sanitizeTerminalInline(out.InspectHint)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func printHumanSayUncertain(w io.Writer, out sayUncertainJSON) error {
+	if _, err := fmt.Fprintf(w, "post_ack_uncertain %s (destination=%s op_id=%s uncertain=%t)\n",
+		sanitizeTerminalInline(out.Room),
+		out.Destination.humanLabel(),
+		sanitizeTerminalInline(out.OpID),
+		out.Uncertain,
+	); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "status=%s error=%s\n",
+		sanitizeTerminalInline(out.Status),
+		sanitizeTerminalInline(out.Error),
+	); err != nil {
+		return err
+	}
+	if out.InspectHint != "" {
+		if _, err := fmt.Fprintf(w, "inspect (do not re-post blindly): %s\n", sanitizeTerminalInline(out.InspectHint)); err != nil {
+			return err
+		}
+	}
+	if out.RetryHint != "" {
+		if _, err := fmt.Fprintf(w, "manual retry (deduplicates via --op-id): %s\n", sanitizeTerminalInline(out.RetryHint)); err != nil {
 			return err
 		}
 	}

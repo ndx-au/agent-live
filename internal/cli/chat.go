@@ -476,6 +476,56 @@ func buildWaitOutput(resp *agentlivev1.WaitResponse, singleRoom bool, posted *po
 	return out
 }
 
+func isConfirmedPostRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.InvalidArgument,
+		codes.PermissionDenied,
+		codes.Unauthenticated,
+		codes.ResourceExhausted,
+		codes.FailedPrecondition,
+		codes.Unimplemented,
+		codes.NotFound,
+		codes.AlreadyExists:
+		return true
+	default:
+		return false
+	}
+}
+
+func buildAskRecoveryOptions(cleanRoom, fromHandle, onlyTo string, includeBroadcast bool, cursorFile string, limitU32 uint32, cfg resolvedClientConfig, common clientFlagValues, setFlags map[string]bool) askRecoveryOptions {
+	opts := askRecoveryOptions{
+		Room:             cleanRoom,
+		From:             fromHandle,
+		OnlyTo:           onlyTo,
+		IncludeBroadcast: includeBroadcast,
+		CursorFile:       cursorFile,
+		Limit:            limitU32,
+		Peer:             cfg.peer,
+		DirectBroker:     cfg.directBroker,
+	}
+	if setFlags["config"] {
+		opts.ConfigPath = strings.TrimSpace(common.configPath)
+	}
+	if setFlags["config-dir"] {
+		opts.ConfigDir = strings.TrimSpace(common.configDir)
+	}
+	if setFlags["socket"] {
+		opts.Socket = strings.TrimSpace(common.socket)
+	}
+	if setFlags["key"] {
+		opts.KeyID = strings.TrimSpace(common.keyID)
+	} else if cfg.hasAuthenticatedLocalKey() {
+		opts.KeyID = cfg.keyID
+	}
+	if setFlags["insecure-no-auth"] && common.insecureNoAuth {
+		opts.InsecureNoAuth = true
+	}
+	return opts
+}
+
 // RunSay implements `alchat say` (FR-16, FR-19).
 func RunSay(args []string, ioCfg IO) int {
 	ioCfg = ioCfg.normalize()
@@ -500,11 +550,31 @@ func RunSay(args []string, ioCfg IO) int {
 	fs.StringVar(&to, "to", "", "Optional target peer handle")
 	fs.StringVar(&kindStr, "kind", "chat", "Message kind: chat, question, decision, status, or handoff")
 	fs.Uint64Var(&replyTo, "reply-to", 0, "Optional sequence number being replied to")
-	fs.StringVar(&opID, "op-id", "", "Optional idempotency token")
+	fs.StringVar(&opID, "op-id", "", "Optional idempotency token (auto-generated when omitted)")
 	fs.StringVar(&note, "note", "", "Optional short presence status note (<= 120 bytes)")
 	fs.BoolVar(&leave, "leave", false, "Clear caller presence immediately after posting")
 	fs.BoolVar(&allowSensitive, "allow-sensitive", false, "Override client-side secret-pattern guard for sanitized examples/tests")
 	fs.BoolVar(&stdinFlag, "stdin", false, "Read multiline message text from stdin")
+
+	fs.Usage = func() {
+		out := fs.Output()
+		fmt.Fprintln(out, "Usage: alchat say [flags] [text]")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Posts a signed message to a room. Place all flags before positional message text")
+		fmt.Fprintln(out, "(or use -- before literal text).")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Receipt & idempotency notes:")
+		fmt.Fprintln(out, "  delivered_to reports the count of other listening presence entries observed")
+		fmt.Fprintln(out, "  when the hub accepted a new message (not woken waiters or recipient ack);")
+		fmt.Fprintln(out, "  deduplicated replays return delivered_to=0.")
+		fmt.Fprintln(out, "  If --op-id is omitted, alchat say generates one before Post. On post-dispatch")
+		fmt.Fprintln(out, "  transport or acknowledgement uncertainty, say fails closed without auto-retry,")
+		fmt.Fprintln(out, "  emitting post_ack_uncertain with uncertain=true, op_id, room, and destination")
+		fmt.Fprintln(out, "  (dedup window is per-room, per-epoch, bounded 256-entry LRU).")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Flags:")
+		fs.PrintDefaults()
+	}
 
 	if help, ok := parseSubcommandFlags(fs, args, "say", ioCfg); !ok {
 		if help {
@@ -554,20 +624,81 @@ func RunSay(args []string, ioCfg IO) int {
 		return 1
 	}
 
+	// Ensure op_id is established before Post so uncertain post-dispatch errors
+	// always report an idempotency token for inspection and safe manual retry.
+	cleanRoom := strings.TrimSpace(room)
+	cleanOpID := strings.TrimSpace(opID)
+	if cleanOpID == "" {
+		cleanOpID, err = generateAskOpID()
+		if err != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat say: generate op_id: %s\n", SanitizeError(err))
+			return 1
+		}
+	}
+
 	conn, err := dialChatFn(cfg, ioCfg)
 	if err != nil {
 		fmt.Fprintf(ioCfg.Stderr, "alchat say: %s\n", SanitizeError(err))
 		return 1
 	}
-	sigCtx, stopSig, _ := signalContext()
+	sigCtx, stopSig, gotSig := signalContext()
 	defer stopSig()
 	defer closeConnOnCancel(sigCtx, conn)()
+
+	dest := effectiveDestination(cfg)
+	recoveryOpts := buildAskRecoveryOptions(cleanRoom, fromHandle, "", false, "", 0, cfg, common, setFlags)
+	emitSayUncertain := func(postErr error, sig os.Signal) int {
+		inspectArgs := buildAskInspectArgs(recoveryOpts)
+		inspectHint := formatShellCommand(inspectArgs)
+		retryArgs := buildSayRetryArgs(recoveryOpts, cleanOpID)
+		retryHint := formatShellCommand(retryArgs)
+		uncertain := sayUncertainJSON{
+			Status:      "post_ack_uncertain",
+			Uncertain:   true,
+			Error:       SanitizeError(postErr),
+			Room:        cleanRoom,
+			OpID:        cleanOpID,
+			Destination: dest,
+			InspectHint: inspectHint,
+			InspectArgs: inspectArgs,
+			RetryHint:   retryHint,
+			RetryArgs:   retryArgs,
+		}
+		var writeErr error
+		if cfg.format == FormatHuman {
+			writeErr = printHumanSayUncertain(ioCfg.Stdout, uncertain)
+		} else {
+			writeErr = writeJSON(ioCfg.Stdout, uncertain)
+		}
+		if writeErr != nil {
+			fmt.Fprintf(ioCfg.Stderr, "alchat say: uncertain post outcome and failed to write stdout receipt (%s): room=%s op_id=%s destination=%s uncertain=true inspect=%s retry=%s err=%s\n",
+				SanitizeError(writeErr),
+				sanitizeTerminalInline(cleanRoom),
+				sanitizeTerminalInline(cleanOpID),
+				dest.humanLabel(),
+				sanitizeTerminalInline(inspectHint),
+				sanitizeTerminalInline(retryHint),
+				SanitizeError(postErr),
+			)
+		} else {
+			fmt.Fprintf(ioCfg.Stderr, "alchat say: uncertain post outcome (room=%s op_id=%s destination=%s uncertain=true; do not retry blindly — inspect via '%s' or manually retry with '--op-id %s'): %s\n",
+				sanitizeTerminalInline(cleanRoom),
+				sanitizeTerminalInline(cleanOpID),
+				dest.humanLabel(),
+				sanitizeTerminalInline(inspectHint),
+				sanitizeTerminalInline(cleanOpID),
+				SanitizeError(postErr),
+			)
+		}
+		if sig != nil {
+			return signalExitCode(sig)
+		}
+		return 1
+	}
 
 	rpcCtx, cancel := context.WithTimeout(sigCtx, defaultUnaryTimeout)
 	defer cancel()
 
-	cleanRoom := strings.TrimSpace(room)
-	cleanOpID := strings.TrimSpace(opID)
 	resp, err := conn.client.Post(rpcCtx, &agentlivev1.PostRequest{
 		Room:    cleanRoom,
 		From:    fromHandle,
@@ -581,21 +712,28 @@ func RunSay(args []string, ioCfg IO) int {
 		Peer:    cfg.peer,
 	})
 	if err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat say: %s\n", SanitizeError(err))
-		return 1
+		sig := gotSig()
+		if sig == nil && isConfirmedPostRejection(err) {
+			fmt.Fprintf(ioCfg.Stderr, "alchat say: %s\n", SanitizeError(err))
+			return 1
+		}
+		return emitSayUncertain(err, sig)
 	}
-	if err := validatePostAck(resp, cleanRoom, cleanOpID); err != nil {
-		fmt.Fprintf(ioCfg.Stderr, "alchat say: %s\n", SanitizeError(err))
-		return 1
+	if ackErr := validatePostAck(resp, cleanRoom, cleanOpID); ackErr != nil {
+		return emitSayUncertain(ackErr, nil)
 	}
 
+	msgJSON := messageToJSON(resp.GetMessage())
+	if msgJSON != nil && msgJSON.OpID == "" {
+		msgJSON.OpID = cleanOpID
+	}
 	out := sayOutputJSON{
 		Status:       "ok",
 		EpochID:      resp.GetEpochId(),
-		Destination:  effectiveDestination(cfg),
+		Destination:  dest,
 		Deduplicated: resp.GetDeduplicated(),
 		DeliveredTo:  resp.GetDeliveredTo(),
-		Message:      messageToJSON(resp.GetMessage()),
+		Message:      msgJSON,
 		Peers:        peersToJSON(resp.GetPeers()),
 	}
 	if cfg.format == FormatHuman {
@@ -605,7 +743,7 @@ func RunSay(args []string, ioCfg IO) int {
 				return 1
 			}
 		}
-		if _, err := fmt.Fprintf(ioCfg.Stdout, "destination=%s delivered_to=%d deduplicated=%t epoch=%s\n",
+		if _, err := fmt.Fprintf(ioCfg.Stdout, "destination=%s delivered_to=%d (listening peers at accept; 0 on deduplicated replay) deduplicated=%t epoch=%s\n",
 			out.Destination.humanLabel(), out.DeliveredTo, out.Deduplicated, sanitizeTerminalInline(out.EpochID)); err != nil {
 			fmt.Fprintf(ioCfg.Stderr, "alchat say: write output: %s\n", SanitizeError(err))
 			return 1
@@ -853,6 +991,8 @@ func RunAsk(args []string, ioCfg IO) int {
 		fmt.Fprintln(out, "Place all flags before positional message text (or use -- before literal text).")
 		fmt.Fprintln(out)
 		fmt.Fprintln(out, "Partial-failure recovery (FR-37): ask is not a single distributed transaction.")
+		fmt.Fprintln(out, "delivered_to reports listening presence entries observed when the hub accepted")
+		fmt.Fprintln(out, "the message (not woken waiters or recipient ack; 0 on deduplicated replay).")
 		fmt.Fprintln(out, "If Post succeeds and Wait fails or is interrupted, ask emits a structured")
 		fmt.Fprintln(out, "posted_but_wait_failed receipt carrying posted (epoch_id, seq, op_id, destination)")
 		fmt.Fprintln(out, "and resume_hint/resume_args so callers resume with 'alchat wait' without re-posting.")
@@ -960,33 +1100,7 @@ func RunAsk(args []string, ioCfg IO) int {
 	defer closeConnOnCancel(sigCtx, conn)()
 
 	dest := effectiveDestination(cfg)
-	recoveryOpts := askRecoveryOptions{
-		Room:             cleanRoom,
-		From:             fromHandle,
-		OnlyTo:           strings.TrimSpace(onlyTo),
-		IncludeBroadcast: includeBroadcast,
-		CursorFile:       cursorFile,
-		Limit:            limitU32,
-		Peer:             cfg.peer,
-		DirectBroker:     cfg.directBroker,
-	}
-	if setFlags["config"] {
-		recoveryOpts.ConfigPath = strings.TrimSpace(common.configPath)
-	}
-	if setFlags["config-dir"] {
-		recoveryOpts.ConfigDir = strings.TrimSpace(common.configDir)
-	}
-	if setFlags["socket"] {
-		recoveryOpts.Socket = strings.TrimSpace(common.socket)
-	}
-	if setFlags["key"] {
-		recoveryOpts.KeyID = strings.TrimSpace(common.keyID)
-	} else if cfg.hasAuthenticatedLocalKey() {
-		recoveryOpts.KeyID = cfg.keyID
-	}
-	if setFlags["insecure-no-auth"] && common.insecureNoAuth {
-		recoveryOpts.InsecureNoAuth = true
-	}
+	recoveryOpts := buildAskRecoveryOptions(cleanRoom, fromHandle, strings.TrimSpace(onlyTo), includeBroadcast, cursorFile, limitU32, cfg, common, setFlags)
 
 	emitUncertainAck := func(ackErr error) int {
 		inspectArgs := buildAskInspectArgs(recoveryOpts)

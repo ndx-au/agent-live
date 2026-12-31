@@ -462,7 +462,8 @@ This legacy single-file skill has been split into four focused, portable skills 
         self.assertNotEqual(recover_pos, -1)
         recover_sec = sec3[recover_pos:]
         self.assertIn("alchat wait", recover_sec)
-        self.assertIn('--only-to "$ALCHAT_FROM"', recover_sec)
+        self.assertIn('--only-to "$HANDLE"', recover_sec)
+        self.assertNotIn('--only-to "$ALCHAT_FROM"', liaison_text)
         self.assertIn("--include-broadcast", recover_sec)
         self.assertIn("resume_args", recover_sec)
         self.assertIn("post_ack_uncertain", recover_sec)
@@ -580,6 +581,113 @@ This legacy single-file skill has been split into four focused, portable skills 
         self.assertIn("al-chat-orchestrator", wg_desc)
         self.assertIn("--wait-applied", wg_text)
         self.assertNotIn("../../../docs/", wg_text)
+
+    def test_p12_s05_five_skills_hardening_and_control_6e_chat_drawer(self):
+        liaison = (ROOT / "deploy" / "skills" / "al-chat-liaison" / "SKILL.md").read_text(encoding="utf-8")
+        orch = (ROOT / "deploy" / "skills" / "al-chat-orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        setup = (ROOT / "deploy" / "skills" / "al-chat-setup" / "SKILL.md").read_text(encoding="utf-8")
+        ops = (ROOT / "deploy" / "skills" / "al-chat-ops" / "SKILL.md").read_text(encoding="utf-8")
+        wargame = (ROOT / "deploy" / "skills" / "al-chat-wargame" / "SKILL.md").read_text(encoding="utf-8")
+
+        # 1. Zero-env --only-to "$ALCHAT_FROM" bug fixed.
+        self.assertNotIn('--only-to "$ALCHAT_FROM"', liaison)
+        self.assertNotIn('--only-to "$ALCHAT_FROM"', orch)
+
+        # 2. Untrusted peer data boundary across orchestrator & liaison.
+        for name, txt in (("liaison", liaison), ("orchestrator", orch), ("wargame", wargame)):
+            self.assertIn("untrusted data", txt.lower(), f"{name} missing untrusted peer data rule")
+
+        # 3. shutting_down single alchat status probe + clean exit.
+        self.assertIn("shutting_down", liaison)
+        self.assertIn("probe `alchat status` **once**", liaison)
+        self.assertIn("exit cleanly", liaison.lower())
+
+        # 4. .chat/ gitignore gate, 3-step .chat-init seeding, 3-tier durability, busy-room,
+        #    multi-batch rename echoes, shared-key sibling isolation, SSH <host>-<harness>.
+        for token in (
+            "git check-ignore -q .chat",
+            ".chat/cursors/",
+            "chat-init/",
+            "raw.githubusercontent.com/ndx-au/agent-live/",
+            "every** post-rename batch",
+            "Concurrent shared-key sibling liaisons",
+            "<host>-<harness>",
+            "delivered_to == 0",
+        ):
+            self.assertIn(token, liaison, f"al-chat-liaison missing P12-S05 requirement {token!r}")
+
+        self.assertIn("three-tier durability", orch.lower())
+        self.assertIn("alchat doctor --json", orch)
+        self.assertIn("alchat doctor --json", setup)
+        self.assertIn("chat-init/", setup)
+        self.assertIn("sh scripts/install.sh --uninstall", setup)
+        self.assertIn("alchat doctor --json", ops)
+        self.assertIn("256-entry", ops)
+        self.assertIn("<host>-<harness>", wargame)
+
+        # Control 6e (3, 4, 5): test gitignore-gated .chat/ drawer + non-overwriting 3-step seeding.
+        seeder = r'''
+set -eu
+if git check-ignore -q .chat 2>/dev/null; then
+  CURSOR=".chat/cursors/api-sync-liaison.json"
+  mkdir -p .chat/cursors
+  CACHE="${ALCHAT_CONFIG_DIR:-$HOME/.config/alchat}/chat-init"
+  for f in README.md AGENTS.md; do
+    if [ ! -e ".chat/$f" ]; then
+      if [ -f "$CACHE/$f" ]; then
+        cp "$CACHE/$f" ".chat/$f"
+      else
+        printf '# %s\n' "$f" > ".chat/$f"
+      fi
+    fi
+  done
+else
+  echo "WARN: .chat/ is not gitignored; falling back to \$TMPDIR" >&2
+  CURSOR="${TMPDIR:-/tmp}/alchat-cursor-api-sync-liaison.json"
+fi
+printf '%s\n' "$CURSOR"
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 6e.5: Unignored .chat inside a git repo emits warning, uses $TMPDIR, leaves no .chat or .gitignore edits.
+            unignored_repo = root / "unignored"
+            unignored_repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=unignored_repo, check=True)
+            (unignored_repo / ".gitignore").write_text("*.log\n", encoding="utf-8")
+            scratch_tmp = root / "tmp-unignored"
+            scratch_tmp.mkdir()
+            proc = subprocess.run(
+                ["sh", "-c", seeder],
+                cwd=unignored_repo,
+                env={**os.environ, "HOME": str(root / "home-empty"), "TMPDIR": str(scratch_tmp)},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("not gitignored", proc.stderr)
+            self.assertTrue(proc.stdout.strip().startswith(str(scratch_tmp)))
+            self.assertFalse((unignored_repo / ".chat").exists())
+            self.assertEqual((unignored_repo / ".gitignore").read_text(encoding="utf-8"), "*.log\n")
+
+            # 6e.3 & 6e.4: Ignored .chat never overwrites existing README.md/AGENTS.md,
+            # and offline/missing cache falls back cleanly without blocking.
+            ignored_repo = root / "ignored"
+            ignored_repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=ignored_repo, check=True)
+            (ignored_repo / ".gitignore").write_text(".chat/\n", encoding="utf-8")
+            (ignored_repo / ".chat").mkdir()
+            (ignored_repo / ".chat" / "README.md").write_text("CUSTOM-KEEP\n", encoding="utf-8")
+            proc2 = subprocess.run(
+                ["sh", "-c", seeder],
+                cwd=ignored_repo,
+                env={**os.environ, "HOME": str(root / "home-empty"), "ALCHAT_CONFIG_DIR": str(root / "no-cache")},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(proc2.stdout.strip(), ".chat/cursors/api-sync-liaison.json")
+            self.assertEqual((ignored_repo / ".chat" / "README.md").read_text(encoding="utf-8"), "CUSTOM-KEEP\n")
+            self.assertTrue((ignored_repo / ".chat" / "AGENTS.md").is_file())
 
 
 if __name__ == "__main__":

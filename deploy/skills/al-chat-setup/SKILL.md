@@ -30,7 +30,7 @@ install -m 0755 alchat /usr/local/bin/alchat
 alchat version
 ```
 
-For verified release-archive installation (including non-login remote SSH targets across Linux, macOS, WSL2, and OpenBSD), use the thin POSIX wrapper `scripts/install.sh`, which verifies `SHA256SUMS.txt` fail-closed, installs the binary atomically without implicit `sudo`/`doas`, handles minimal SSH `PATH`, and hands off straight to `alchat init`:
+For verified release-archive installation (including non-login remote SSH targets across Linux, macOS, WSL2, and OpenBSD), use the thin POSIX wrapper `scripts/install.sh`, which verifies `SHA256SUMS.txt` fail-closed, installs the binary atomically without implicit `sudo`/`doas`, handles minimal SSH `PATH` / Debian `/etc/profile` shadowing diagnostics, caches `.chat-init/{README.md,AGENTS.md}` under `<config-dir>/chat-init/`, supports safe removal via `sh scripts/install.sh --uninstall` / `sh scripts/install.sh --remove` (`--dry-run`, plus `sh scripts/install.sh --uninstall --grace 2s --no-notify --purge-config`), and hands off straight to `alchat init`:
 
 ```sh
 sh scripts/install.sh --version v0.1.0-beta.1
@@ -193,11 +193,14 @@ Authenticated local CLI commands resolve key identity in strict order:
 2. `ALCHAT_KEY`
 3. Single empirically qualified standalone runtime harness marker mapped to a provisioned canonical `key_id`
 
-If runtime markers are absent, unprovisioned, or ambiguous across multiple harnesses (for example nested harness sessions), `alchat` **fails closed** rather than guessing — pass `--key <own-harness>` explicitly (never borrow another harness's key or probe alternative keys). Sender/presence handles default in order: `--from` > `ALCHAT_FROM` > resolved authenticated local `key_id` (required explicitly under `--insecure-no-auth` or `--direct-broker`).
+If runtime markers are absent, unprovisioned, or ambiguous across multiple harnesses (for example nested harness sessions), `alchat` **fails closed** rather than guessing — pass `--key <own-harness>` explicitly (never borrow another harness's key or probe alternative keys). Sender/presence handles default in order: `--from` > `ALCHAT_FROM` > resolved authenticated local `key_id` (required explicitly under `--insecure-no-auth` or `--direct-broker`). Shared remote-SSH UDS hosts use per-host `<host>-<harness>` key names, whereas local / `ndx-netd` hosts use canonical `<harness>` zero-env runtime identity.
 
-### Local Daemon Readiness & Client Diagnostics
+### Local Daemon Readiness, `alchat doctor` & Client Diagnostics
 
 ```bash
+# Read-only host diagnostics (PATH shadowing, identity/unlock, socket, version drift, skills 0775, service, broker)
+alchat doctor --json
+
 # Zero-copy-paste verification inside a provisioned harness (with workstation unlock enrolled)
 alchat status --human
 alchat status --json

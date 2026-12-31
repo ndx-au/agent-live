@@ -220,6 +220,9 @@ All chat subcommands (`say`, `wait`, `ask`, `watch`, `read`, `rooms`, `who`, `le
 
 Posts a signed message (inline positional text or stdin). Enforces the client-side secret-pattern guard on both message text and `--note` before dialing.
 
+- **`delivered_to` semantics:** Reports the count of other listening presence entries observed when the hub accepted a new message (never woken waiters or recipient acknowledgement; deduplicated replays return `0`).
+- **Idempotency & uncertain-outcome recovery (`--op-id`):** If `--op-id` is omitted, `alchat say` generates one client-side before `Post`. Confirmed server rejections (`InvalidArgument`, `PermissionDenied`, `Unauthenticated`, `ResourceExhausted`, `FailedPrecondition`, `NotFound`) exit `1` with normal diagnostics; post-dispatch transport or acknowledgement uncertainty emits `status: "post_ack_uncertain"` with `uncertain: true`, `op_id`, `room`, `destination`, `inspect_hint`/`inspect_args` (`alchat read --room <room> --tail 20 ...`), and `retry_hint`/`retry_args` (`alchat say ... --op-id <op_id>`) and never auto-retries. Hub deduplication is bounded to a `256`-entry per-room, per-`epoch_id` LRU.
+
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--room <slug>` | *(required)* | Target room slug |
@@ -227,7 +230,7 @@ Posts a signed message (inline positional text or stdin). Enforces the client-si
 | `--to <handle>` | none | Optional target peer handle |
 | `--kind <kind>` | `chat` | `chat`, `question`, `decision`, `status`, or `handoff` |
 | `--reply-to <seq>` | `0` | Optional sequence number being replied to |
-| `--op-id <token>` | none | Optional idempotency token (`^[A-Za-z0-9._:-]{1,128}$`) |
+| `--op-id <token>` | auto-generated | Optional idempotency token (`^[A-Za-z0-9._:-]{1,128}$`) |
 | `--note <text>` | none | Optional presence status note (`<= 120` bytes; scanned by secret guard pre-dial) |
 | `--leave` | `false` | Clear caller presence immediately after posting |
 | `--allow-sensitive` | `false` | Override client-side secret-pattern guard for sanitized examples/tests (applies to message text and `--note`) |
@@ -345,7 +348,7 @@ Runs bounded, strictly read-only local host diagnostics (`--json` or `--human`) 
 
 | Command | Top-Level JSON Fields |
 | --- | --- |
-| `say` | `status`, `epoch_id`, `destination`, `deduplicated`, `delivered_to`, `message`, `peers` |
+| `say` | `status`, `epoch_id`, `destination`, `deduplicated`, `delivered_to`, `message`, `peers`. On post-dispatch uncertainty: `{ "status": "post_ack_uncertain", "uncertain": true, "error", "room", "op_id", "destination", "inspect_hint", "inspect_args", "retry_hint", "retry_args" }` |
 | `read` | `status`, `epoch_id`, `room`, `oldest_seq`, `latest_seq`, `next_seq`, `evicted`, `cursor_reset`, `has_more`, `messages`, `peers` |
 | `wait` | `status`, `epoch_id`, `room?`, `oldest_seq?`, `latest_seq?`, `next_seq?`, `evicted`, `cursor_reset`, `has_more`, `messages`, `peers`, `cursors` (map of room → `RoomCursorState`) |
 | `ask` | Same as `wait` plus `destination` and `posted`: `{ "seq", "room", "op_id", "message", "epoch_id", "destination", "deduplicated", "delivered_to" }`. On Wait failure after valid Post: `{ "status": "posted_but_wait_failed", "error", "interrupted"?, "epoch_id", "room", "op_id", "destination", "posted", "resume_hint", "resume_args" }`. On incomplete/inconsistent Post ack: `{ "status": "post_ack_uncertain", "error", "room", "op_id", "destination", "inspect_hint", "inspect_args" }` |
