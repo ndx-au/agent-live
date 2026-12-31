@@ -1,7 +1,7 @@
 {
   "schema_version": "1",
   "repository": "ndx-au/agent-live",
-  "reconciled_at": "2026-12-31T02:54:28Z",
+  "reconciled_at": "2026-12-31T03:28:00Z",
   "roadmap_path": "ROADMAP.md",
   "roadmap_sha256": "e77fc94ff168243739272b03a74d786cab3b410ce47bcea3f968d989f7065240",
   "fetch_complete": true,
@@ -1292,10 +1292,14 @@
           ],
           "state": "open",
           "state_reason": null,
-          "updated_at": "2026-12-31T01:07:42Z",
-          "evidence_links": [],
+          "updated_at": "2026-12-31T03:27:48Z",
+          "evidence_links": [
+            "https://github.com/ndx-au/agent-live/issues/62#issuecomment-8243011023"
+          ],
           "blocking_links": [],
-          "anomalies": []
+          "anomalies": [
+            "External-host qualification pending: Linux systemd and OpenBSD 8.0 rc.d live Beta->GA->rollback passed at ccb4602, while macOS launchd and WSL2 targets were unreachable via SSH (timeout)."
+          ]
         },
         {
           "id": "P13-S05",
