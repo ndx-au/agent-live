@@ -39,6 +39,23 @@ func (f *initCSVFlag) Set(raw string) error {
 	return nil
 }
 
+type initRepeatableFlag struct {
+	label  string
+	values []string
+}
+
+func (f *initRepeatableFlag) String() string {
+	return strings.Join(f.values, ",")
+}
+
+func (f *initRepeatableFlag) Set(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("--%s must be non-empty", f.label)
+	}
+	f.values = append(f.values, raw)
+	return nil
+}
+
 func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 	if cmdName == "" {
 		cmdName = "init"
@@ -71,6 +88,8 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 
 	harnessesFlag := initCSVFlag{label: "harness"}
 	roomsFlag := initCSVFlag{label: "room glob"}
+	authorizeKeysFlag := initRepeatableFlag{label: "authorize-key"}
+	peerKeysFlag := initRepeatableFlag{label: "peer-key"}
 
 	var (
 		allDetected              bool
@@ -109,6 +128,8 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 	fs.StringVar(&workstationUnlockFile, "workstation-unlock-file", "", "Explicitly opt into workstation unlock via an absolute 0600 credential file stored in <config-dir>/client.json (same-UID custody boundary)")
 	fs.BoolVar(&disableWorkstationUnlock, "disable-workstation-unlock", false, "Remove managed <config-dir>/client.json workstation unlock enrollment and restore strict mode")
 	fs.StringVar(&ndxBrokerSocket, "ndx-broker-socket", "", "Validate an outbound ndx-netd /broker/v1/* Unix socket fail-closed and persist ndx_broker_socket in <config-dir>/config.json")
+	fs.Var(&authorizeKeysFlag, "authorize-key", "Authorize a peer public key without generating local private keys (repeatable: <path>, inline JSON, or <key_id>=<pub_b64>)")
+	fs.Var(&peerKeysFlag, "peer-key", "Alias for --authorize-key (repeatable: <path>, inline JSON, or <key_id>=<pub_b64>)")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit machine-readable JSON output")
 	fs.BoolVar(&humanFlag, "human", false, "Emit concise human-readable output")
 
@@ -160,6 +181,10 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		}
 		if setFlags["ndx-broker-socket"] {
 			fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --skills-only cannot be combined with --ndx-broker-socket\n", cmdName)
+			return 1
+		}
+		if len(authorizeKeysFlag.values) > 0 || len(peerKeysFlag.values) > 0 {
+			fmt.Fprintf(ioCfg.Stderr, "alchat %s: conflicting flags: --skills-only cannot be combined with --authorize-key or --peer-key\n", cmdName)
 			return 1
 		}
 		if force {
@@ -260,6 +285,8 @@ func runInit(cmdName string, args []string, ioCfg cli.IO) int {
 		WorkstationUnlockFile:    workstationUnlockFile,
 		DisableWorkstationUnlock: disableWorkstationUnlock,
 		NdxBrokerSocket:          ndxBrokerSocket,
+		AuthorizeKeys:            authorizeKeysFlag.values,
+		PeerKeys:                 peerKeysFlag.values,
 		AllowPrompt:              &allowPrompt,
 		Stdin:                    ioCfg.Stdin,
 		PromptOut:                promptOut,
@@ -325,6 +352,8 @@ func printInitUsage(w io.Writer, cmdName string) {
 	fmt.Fprintln(w, "  --workstation-unlock-file <p>  Explicitly opt into workstation unlock via 0600 file in <config-dir>/client.json")
 	fmt.Fprintln(w, "  --disable-workstation-unlock   Remove managed <config-dir>/client.json enrollment and restore strict mode")
 	fmt.Fprintln(w, "  --ndx-broker-socket <path>     Validate outbound ndx-netd Unix socket and persist ndx_broker_socket in config.json")
+	fmt.Fprintln(w, "  --authorize-key <spec>         Authorize a peer public key in authorized_keys.json only (<path>, JSON, or <id>=<pub_b64>; repeatable)")
+	fmt.Fprintln(w, "  --peer-key <spec>              Alias for --authorize-key (repeatable)")
 	fmt.Fprintln(w, "  --json                         Emit machine-readable JSON output")
 	fmt.Fprintln(w, "  --human                        Emit concise human-readable output")
 	fmt.Fprintln(w)

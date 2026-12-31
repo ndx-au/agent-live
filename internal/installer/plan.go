@@ -185,25 +185,26 @@ func (inv *HostInventory) Classify(keyID string) IdentityRecord {
 // reconciliation against HostInventory. Both scripted flags and interactive
 // prompts/wizards converge onto this struct (FR-45).
 type InstallIntent struct {
-	ConfigDir                string            `json:"config_dir"`
-	Topology                 TopologyMode      `json:"topology,omitempty"`
-	Targets                  []SelectionTarget `json:"targets"`
-	AllowedRooms             []string          `json:"allowed_rooms"`
-	ConflictPolicy           ConflictPolicy    `json:"conflict_policy"`
-	DryRun                   bool              `json:"dry_run"`
-	NoSkills                 bool              `json:"no_skills,omitempty"`
-	SkillsOnly               bool              `json:"skills_only,omitempty"`
-	InstallService           bool              `json:"install_service"`
-	ActivateService          bool              `json:"activate_service,omitempty"`
-	ServiceScope             ServiceScope      `json:"service_scope,omitempty"`
-	ServiceDir               string            `json:"service_dir,omitempty"`
-	BinaryPath               string            `json:"binary_path,omitempty"`
-	SocketPath               string            `json:"socket_path,omitempty"`
-	WorkstationUnlockFile    string            `json:"workstation_unlock_file,omitempty"`
-	DisableWorkstationUnlock bool              `json:"disable_workstation_unlock,omitempty"`
-	NdxBrokerSocket          string            `json:"ndx_broker_socket,omitempty"`
-	MaintenanceOnly          bool              `json:"maintenance_only,omitempty"`
-	Extensions               map[string]any    `json:"extensions,omitempty"`
+	ConfigDir                string               `json:"config_dir"`
+	Topology                 TopologyMode         `json:"topology,omitempty"`
+	Targets                  []SelectionTarget    `json:"targets"`
+	AllowedRooms             []string             `json:"allowed_rooms"`
+	ConflictPolicy           ConflictPolicy       `json:"conflict_policy"`
+	DryRun                   bool                 `json:"dry_run"`
+	NoSkills                 bool                 `json:"no_skills,omitempty"`
+	SkillsOnly               bool                 `json:"skills_only,omitempty"`
+	InstallService           bool                 `json:"install_service"`
+	ActivateService          bool                 `json:"activate_service,omitempty"`
+	ServiceScope             ServiceScope         `json:"service_scope,omitempty"`
+	ServiceDir               string               `json:"service_dir,omitempty"`
+	BinaryPath               string               `json:"binary_path,omitempty"`
+	SocketPath               string               `json:"socket_path,omitempty"`
+	WorkstationUnlockFile    string               `json:"workstation_unlock_file,omitempty"`
+	DisableWorkstationUnlock bool                 `json:"disable_workstation_unlock,omitempty"`
+	NdxBrokerSocket          string               `json:"ndx_broker_socket,omitempty"`
+	AuthorizeKeys            []auth.AuthorizedKey `json:"authorize_keys,omitempty"`
+	MaintenanceOnly          bool                 `json:"maintenance_only,omitempty"`
+	Extensions               map[string]any       `json:"extensions,omitempty"`
 
 	allowPrompt            bool
 	planExtensions         []PlanExtension
@@ -261,6 +262,7 @@ type InstallPlan struct {
 	DetectedHarnesses  []DetectedHarness         `json:"detected_harnesses"`
 	SelectedHarnesses  []string                  `json:"selected_harnesses"`
 	Keys               []PlannedKey              `json:"keys"`
+	AuthorizedKeys     []PlannedAuthorizedKey    `json:"authorized_keys,omitempty"`
 	Skills             *PlannedSkills            `json:"skills,omitempty"`
 	Service            *PlannedService           `json:"service,omitempty"`
 	WorkstationUnlock  *PlannedWorkstationUnlock `json:"workstation_unlock,omitempty"`
@@ -455,9 +457,16 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		if opts.NdxBrokerSocket != "" {
 			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --ndx-broker-socket", ErrInvalidOption)
 		}
-		if opts.Force {
+		if len(opts.AuthorizeKeys) > 0 || len(opts.PeerKeys) > 0 {
+			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --authorize-key or --peer-key", ErrInvalidOption)
+		}
+		if force := opts.Force; force {
 			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --force", ErrInvalidOption)
 		}
+	}
+	parsedAuthorizeKeys, err := parseAuthorizeKeySpecs(opts.AuthorizeKeys, opts.PeerKeys, opts.AllowedRooms)
+	if err != nil {
+		return nil, err
 	}
 	var validatedUnlockFile string
 	if opts.WorkstationUnlockFile != "" {
@@ -492,7 +501,6 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		resolvedBinPath    string
 		resolvedSockPath   string
 		resolvedServiceDir string
-		err                error
 	)
 	if opts.InstallService {
 		resolvedScope, resolvedBinPath, resolvedSockPath, resolvedServiceDir, err = resolveServiceIntentFields(
@@ -540,7 +548,7 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 
 	allowPrompt := effectiveAllowPrompt(opts)
 	scriptedProvisioning := opts.AllDetected || len(explicitTargets) > 0
-	explicitMaintenance := opts.InstallService || opts.ActivateService || opts.SkillsOnly || opts.MaintenanceRequested || validatedUnlockFile != "" || opts.DisableWorkstationUnlock || validatedBrokerSocket != ""
+	explicitMaintenance := opts.InstallService || opts.ActivateService || opts.SkillsOnly || opts.MaintenanceRequested || validatedUnlockFile != "" || opts.DisableWorkstationUnlock || validatedBrokerSocket != "" || len(parsedAuthorizeKeys) > 0
 
 	// Fail closed on keystore permission/corruption errors before launching
 	// interactive prompts so operators aren't prompted against a broken keystore.
@@ -574,6 +582,7 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		WorkstationUnlockFile:    validatedUnlockFile,
 		DisableWorkstationUnlock: opts.DisableWorkstationUnlock,
 		NdxBrokerSocket:          validatedBrokerSocket,
+		AuthorizeKeys:            parsedAuthorizeKeys,
 		allowPrompt:              allowPrompt,
 		planExtensions:           append([]PlanExtension(nil), opts.Extensions...),
 		customServiceInstaller:   opts.ServiceInstaller != nil,
@@ -640,6 +649,9 @@ func ResolveIntent(inv *HostInventory, opts Options) (*InstallIntent, error) {
 		if collected.NdxBrokerSocket == "" && validatedBrokerSocket != "" {
 			collected.NdxBrokerSocket = validatedBrokerSocket
 		}
+		if len(collected.AuthorizeKeys) == 0 && len(parsedAuthorizeKeys) > 0 {
+			collected.AuthorizeKeys = append([]auth.AuthorizedKey(nil), parsedAuthorizeKeys...)
+		}
 		if collected.skillsBundle == nil {
 			collected.skillsBundle = opts.SkillsBundle
 		}
@@ -700,6 +712,9 @@ func BuildPlan(inv *HostInventory, intent *InstallIntent) (*InstallPlan, error) 
 		}
 		if strings.TrimSpace(intent.NdxBrokerSocket) != "" {
 			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --ndx-broker-socket", ErrInvalidOption)
+		}
+		if len(intent.AuthorizeKeys) > 0 {
+			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --authorize-key or --peer-key", ErrInvalidOption)
 		}
 		if intent.ConflictPolicy == ConflictForce {
 			return nil, fmt.Errorf("%w: conflicting options: --skills-only cannot be combined with --force", ErrInvalidOption)
@@ -915,6 +930,12 @@ func BuildPlan(inv *HostInventory, intent *InstallIntent) (*InstallPlan, error) 
 		}
 	}
 
+	authKeyDelta, err := planAuthorizedKeys(inv, intent, plan)
+	if err != nil {
+		return nil, err
+	}
+	activeDelta += authKeyDelta
+
 	if intent.InstallService {
 		activeAfter := inv.ActiveKeyCount + activeDelta
 		if activeAfter <= 0 {
@@ -990,11 +1011,11 @@ func effectiveAllowPrompt(opts Options) bool {
 func nonInteractiveSelectionGuidance(opts Options) string {
 	switch {
 	case opts.NonInteractive:
-		return "--non-interactive requires --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, --disable-workstation-unlock, or --ndx-broker-socket"
+		return "--non-interactive requires --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, --disable-workstation-unlock, --ndx-broker-socket, --authorize-key, or --peer-key"
 	case opts.JSONOutput:
-		return "--json disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, --disable-workstation-unlock, or --ndx-broker-socket"
+		return "--json disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, --disable-workstation-unlock, --ndx-broker-socket, --authorize-key, or --peer-key"
 	case opts.DryRun:
-		return "--dry-run disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, --disable-workstation-unlock, or --ndx-broker-socket"
+		return "--dry-run disables interactive prompting; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag such as --skills-only, --install-service, --workstation-unlock-file, --disable-workstation-unlock, --ndx-broker-socket, --authorize-key, or --peer-key"
 	default:
 		return "interactive prompting requires a TTY on both stdin and stdout; pass --harnesses <id,...>, --all-detected, or an explicit maintenance flag with --non-interactive"
 	}

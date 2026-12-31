@@ -689,6 +689,34 @@ printf '%s\n' "$CURSOR"
             self.assertEqual((ignored_repo / ".chat" / "README.md").read_text(encoding="utf-8"), "CUSTOM-KEEP\n")
             self.assertTrue((ignored_repo / ".chat" / "AGENTS.md").is_file())
 
+    def test_p13_s02_fr53_cli_reference_and_help_parity(self):
+        cli_ref = (ROOT / "docs" / "cli-reference.md").read_text(encoding="utf-8")
+        for token in (
+            "alchat key import-pub",
+            "--authorize-key",
+            "--peer-key",
+            "alchat key export-pub --name <id> --json | ssh <ssh-target> alchat key import-pub --stdin",
+        ):
+            self.assertIn(token, cli_ref, f"docs/cli-reference.md missing FR-53 reference {token!r}")
+
+        imp_help = subprocess.run(
+            [str(self.alchat_bin), "key", "import-pub", "--help"],
+            capture_output=True,
+            text=True,
+        )
+        imp_out = imp_help.stdout + "\n" + imp_help.stderr
+        for flag in ("-stdin", "-file", "-name", "-key-id", "-pub-key", "-harness", "-rooms", "-force", "-reload-pid", "-wait-applied", "-wait-timeout", "-key", "-socket", "-config", "-json", "-human"):
+            self.assertIn(flag, imp_out, f"key import-pub --help missing {flag}")
+
+        init_help = subprocess.run(
+            [str(self.alchat_bin), "init", "--help"],
+            capture_output=True,
+            text=True,
+        )
+        init_out = init_help.stdout + "\n" + init_help.stderr
+        for flag in ("--authorize-key", "--peer-key"):
+            self.assertIn(flag, init_out, f"init --help missing {flag}")
+
 
 if __name__ == "__main__":
     unittest.main()

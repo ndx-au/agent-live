@@ -108,6 +108,52 @@ func readSecureFile(path string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
+// ReadPublicKeyFile reads a regular, non-symlink public-key payload file
+// bounded to maxBytes without rejecting normal 0644 public-key permissions.
+func ReadPublicKeyFile(path string, maxBytes int64) ([]byte, error) {
+	if path == "" {
+		return nil, fmt.Errorf("%w: public-key file path must be non-empty", ErrInvalidArgument)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %w: file %q is a symlink", ErrInsecurePermissions, ErrSymlinkRejected, path)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file", ErrInsecurePermissions, path)
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return nil, fmt.Errorf("%w: %w: file %q is a symlink", ErrInsecurePermissions, ErrSymlinkRejected, path)
+		}
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, fmt.Errorf("fstat %q: %w", path, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, fmt.Errorf("%w: %q is not a regular file", ErrInsecurePermissions, path)
+	}
+	if maxBytes <= 0 {
+		maxBytes = 64 * 1024
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %q: %w", path, err)
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("%w: public-key file %q exceeds %d byte limit", ErrInvalidArgument, path, maxBytes)
+	}
+	return raw, nil
+}
+
 // writeSecureFileAtomic writes data to path via temp file + chmod 0600 + fsync +
 // rename inside a validated secure parent directory. Rejects overwriting symlinks.
 func writeSecureFileAtomic(path string, data []byte) error {

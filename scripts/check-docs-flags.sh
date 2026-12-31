@@ -42,6 +42,7 @@ SUBCOMMANDS = [
     ("key", "list"),
     ("key", "revoke"),
     ("key", "export-pub"),
+    ("key", "import-pub"),
     ("key", "passwd"),
     ("say",),
     ("wait",),

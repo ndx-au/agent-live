@@ -12,6 +12,7 @@ import (
 	"io"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -21,6 +22,200 @@ import (
 const RegistryVersion = 1
 
 const policyHashDomain = "alchat-registry-policy-v1"
+
+// MaxPublicKeyPayloadBytes bounds imported public-key JSON payloads.
+const MaxPublicKeyPayloadBytes = 64 * 1024
+
+var pemPrivateKeyPattern = regexp.MustCompile(`(?i)-----BEGIN (?:[^\r\n]* )?PRIVATE KEY-----`)
+
+var forbiddenPublicKeyFields = map[string]struct{}{
+	"private_key":     {},
+	"private_key_b64": {},
+	"privkey":         {},
+	"priv_key":        {},
+	"seed":            {},
+	"seed_b64":        {},
+	"ciphertext":      {},
+	"ciphertext_b64":  {},
+	"salt":            {},
+	"salt_b64":        {},
+	"nonce":           {},
+	"nonce_b64":       {},
+	"kdf":             {},
+	"cipher":          {},
+	"passphrase":      {},
+	"password":        {},
+	"secret":          {},
+	"encrypted_key":   {},
+}
+
+// PublicKeyExport represents the public-only JSON payload emitted by
+// `alchat key export-pub --json` and consumed by `alchat key import-pub` and
+// `alchat init --authorize-key` / `--peer-key` (FR-53).
+type PublicKeyExport struct {
+	Status       string   `json:"status,omitempty"`
+	KeyID        string   `json:"key_id"`
+	Harness      string   `json:"harness,omitempty"`
+	PublicKeyB64 string   `json:"public_key_b64"`
+	Fingerprint  string   `json:"fingerprint,omitempty"`
+	CreatedAt    string   `json:"created_at,omitempty"`
+	AllowedRooms []string `json:"allowed_rooms,omitempty"`
+	Revoked      bool     `json:"revoked,omitempty"`
+}
+
+// ContainsPrivateKeyMaterial reports whether raw bytes contain a PEM private-key
+// header (FR-53, SEC-05).
+func ContainsPrivateKeyMaterial(raw []byte) bool {
+	return pemPrivateKeyPattern.Match(raw)
+}
+
+func scanForbiddenPublicKeyValue(v any) error {
+	switch x := v.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			norm := strings.ToLower(strings.TrimSpace(k))
+			if _, forbidden := forbiddenPublicKeyFields[norm]; forbidden {
+				return fmt.Errorf("%w: refusing private-key or encrypted-keystore field %q in public-key payload", ErrInvalidArgument, k)
+			}
+			if err := scanForbiddenPublicKeyValue(x[k]); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if err := scanForbiddenPublicKeyValue(item); err != nil {
+				return err
+			}
+		}
+	case string:
+		if pemPrivateKeyPattern.MatchString(x) {
+			return fmt.Errorf("%w: refusing PEM private key material in public-key payload", ErrInvalidArgument)
+		}
+	}
+	return nil
+}
+
+// ParsePublicKeyJSON strictly parses and validates an exported public-key JSON
+// payload (such as `alchat key export-pub --json` output). It fails closed on
+// malformed JSON, trailing data, unknown or private-key/encrypted-keystore
+// fields, PEM private key headers, revoked exports, invalid key_id, malformed
+// 32-byte Ed25519 public keys, or fingerprint/room-ACL mismatches.
+func ParsePublicKeyJSON(raw []byte) (AuthorizedKey, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return AuthorizedKey{}, fmt.Errorf("%w: public-key payload is empty", ErrInvalidArgument)
+	}
+	if len(trimmed) > MaxPublicKeyPayloadBytes {
+		return AuthorizedKey{}, fmt.Errorf("%w: public-key payload exceeds %d byte limit", ErrInvalidArgument, MaxPublicKeyPayloadBytes)
+	}
+	if ContainsPrivateKeyMaterial(trimmed) {
+		return AuthorizedKey{}, fmt.Errorf("%w: refusing PEM private key material in public-key payload", ErrInvalidArgument)
+	}
+
+	var generic any
+	gdec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := gdec.Decode(&generic); err != nil {
+		return AuthorizedKey{}, fmt.Errorf("%w: invalid public-key JSON: %v", ErrInvalidArgument, err)
+	}
+	var trailing any
+	if err := gdec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return AuthorizedKey{}, fmt.Errorf("%w: invalid public-key JSON: unexpected trailing content", ErrInvalidArgument)
+	}
+	rawMap, ok := generic.(map[string]any)
+	if !ok {
+		return AuthorizedKey{}, fmt.Errorf("%w: public-key payload must be a JSON object", ErrInvalidArgument)
+	}
+	if err := scanForbiddenPublicKeyValue(rawMap); err != nil {
+		return AuthorizedKey{}, err
+	}
+
+	var exp PublicKeyExport
+	sdec := json.NewDecoder(bytes.NewReader(trimmed))
+	sdec.DisallowUnknownFields()
+	if err := sdec.Decode(&exp); err != nil {
+		return AuthorizedKey{}, fmt.Errorf("%w: invalid public-key JSON: %v", ErrInvalidArgument, err)
+	}
+	if exp.Status != "" && exp.Status != "ok" {
+		return AuthorizedKey{}, fmt.Errorf("%w: public-key payload has non-ok status %q", ErrInvalidArgument, exp.Status)
+	}
+	if exp.Revoked {
+		return AuthorizedKey{}, fmt.Errorf("%w: refusing to import revoked public key %q", ErrKeyRevoked, exp.KeyID)
+	}
+	if strings.ContainsAny(exp.PublicKeyB64, " \t\r\n") {
+		return AuthorizedKey{}, fmt.Errorf("%w: public_key_b64 must not contain whitespace", ErrInvalidArgument)
+	}
+
+	rooms := exp.AllowedRooms
+	if _, hasRooms := rawMap["allowed_rooms"]; hasRooms {
+		if len(rooms) == 0 {
+			return AuthorizedKey{}, fmt.Errorf("%w: allowed_rooms must be non-empty when provided", ErrInvalidArgument)
+		}
+	} else {
+		rooms = []string{"*"}
+	}
+
+	entry := AuthorizedKey{
+		KeyID:        exp.KeyID,
+		Harness:      strings.TrimSpace(exp.Harness),
+		PublicKeyB64: exp.PublicKeyB64,
+		Fingerprint:  strings.TrimSpace(exp.Fingerprint),
+		CreatedAt:    strings.TrimSpace(exp.CreatedAt),
+		AllowedRooms: append([]string(nil), rooms...),
+		Revoked:      false,
+	}
+	if err := entry.Validate(); err != nil {
+		return AuthorizedKey{}, err
+	}
+	pub, err := entry.PublicKeyBytes()
+	if err != nil {
+		return AuthorizedKey{}, err
+	}
+	if entry.Fingerprint == "" {
+		entry.Fingerprint = Fingerprint(pub)
+	}
+	return entry, nil
+}
+
+// ParsePublicKeyBytes constructs and validates an AuthorizedKey from raw flag
+// inputs (keyID, harness, base64 public key, allowedRooms).
+func ParsePublicKeyBytes(keyID, harness, pubB64 string, allowedRooms []string) (AuthorizedKey, error) {
+	if ContainsPrivateKeyMaterial([]byte(pubB64)) || ContainsPrivateKeyMaterial([]byte(keyID)) || ContainsPrivateKeyMaterial([]byte(harness)) {
+		return AuthorizedKey{}, fmt.Errorf("%w: refusing PEM private key material in public-key input", ErrInvalidArgument)
+	}
+	if err := ValidateKeyID(keyID); err != nil {
+		return AuthorizedKey{}, err
+	}
+	if pubB64 == "" || strings.ContainsAny(pubB64, " \t\r\n") {
+		return AuthorizedKey{}, fmt.Errorf("%w: public key must be non-empty base64 without whitespace", ErrInvalidArgument)
+	}
+	raw, err := base64.StdEncoding.DecodeString(pubB64)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return AuthorizedKey{}, fmt.Errorf("%w: malformed ed25519 public key for %q (expected 32-byte base64)", ErrInvalidArgument, keyID)
+	}
+	rooms := allowedRooms
+	if len(rooms) == 0 {
+		rooms = []string{"*"}
+	} else {
+		rooms = append([]string(nil), rooms...)
+	}
+	entry := AuthorizedKey{
+		KeyID:        keyID,
+		Harness:      strings.TrimSpace(harness),
+		PublicKeyB64: base64.StdEncoding.EncodeToString(raw),
+		Fingerprint:  Fingerprint(ed25519.PublicKey(raw)),
+		AllowedRooms: rooms,
+		Revoked:      false,
+	}
+	if err := entry.Validate(); err != nil {
+		return AuthorizedKey{}, err
+	}
+	return entry, nil
+}
 
 // AuthorizedKey stores PUBLIC key metadata ONLY (FR-33). Private key material
 // is strictly excluded from this struct and from authorized_keys.json.
@@ -168,6 +363,89 @@ func (r *Registry) Add(keyID, harness string, pub ed25519.PublicKey, allowedRoom
 	r.Keys = append(r.Keys, entry)
 	r.sortKeys()
 	return entry, nil
+}
+
+// ImportPublicKey inserts or updates a validated public-only AuthorizedKey entry.
+// Unless force is true, it fails closed on revoked entries, conflicting public
+// keys, or differing allowed_rooms/harness metadata, while treating an identical
+// active entry as an idempotent no-op (unchanged=true).
+func (r *Registry) ImportPublicKey(entry AuthorizedKey, force bool, now time.Time) (AuthorizedKey, bool, error) {
+	if r == nil {
+		return AuthorizedKey{}, false, fmt.Errorf("%w: registry is nil", ErrInvalidArgument)
+	}
+	if entry.Revoked {
+		return AuthorizedKey{}, false, fmt.Errorf("%w: refusing to import revoked public key %q", ErrKeyRevoked, entry.KeyID)
+	}
+	if len(entry.AllowedRooms) == 0 {
+		entry.AllowedRooms = []string{"*"}
+	} else {
+		entry.AllowedRooms = append([]string(nil), entry.AllowedRooms...)
+	}
+	entry.Harness = strings.TrimSpace(entry.Harness)
+	if err := entry.Validate(); err != nil {
+		return AuthorizedKey{}, false, err
+	}
+	pub, err := entry.PublicKeyBytes()
+	if err != nil {
+		return AuthorizedKey{}, false, err
+	}
+	entry.PublicKeyB64 = base64.StdEncoding.EncodeToString(pub)
+	entry.Fingerprint = Fingerprint(pub)
+	entry.Revoked = false
+
+	if strings.TrimSpace(entry.CreatedAt) == "" {
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
+		entry.CreatedAt = now.UTC().Format(KeyTimestampFormat)
+	}
+
+	for i := range r.Keys {
+		if r.Keys[i].KeyID != entry.KeyID {
+			continue
+		}
+		existing := r.Keys[i]
+		if !force {
+			if existing.Revoked {
+				return AuthorizedKey{}, false, fmt.Errorf("%w: key %q is revoked in authorized_keys.json (refusing silent un-revocation; pass --force to replace)", ErrKeyRevoked, entry.KeyID)
+			}
+			if existing.PublicKeyB64 != entry.PublicKeyB64 {
+				return AuthorizedKey{}, false, fmt.Errorf("%w: key %q already exists in authorized_keys.json with a different public key (pass --force to overwrite)", ErrInvalidArgument, entry.KeyID)
+			}
+			if !equalStringSlices(canonicalizeAllowedRooms(existing.AllowedRooms), canonicalizeAllowedRooms(entry.AllowedRooms)) {
+				return AuthorizedKey{}, false, fmt.Errorf("%w: key %q already exists in authorized_keys.json with different allowed_rooms (pass --force to overwrite)", ErrInvalidArgument, entry.KeyID)
+			}
+			if entry.Harness != "" && entry.Harness != existing.Harness {
+				return AuthorizedKey{}, false, fmt.Errorf("%w: key %q already exists in authorized_keys.json with harness %q (pass --force to overwrite)", ErrInvalidArgument, entry.KeyID, existing.Harness)
+			}
+			cp := existing
+			cp.AllowedRooms = append([]string(nil), existing.AllowedRooms...)
+			return cp, true, nil
+		}
+		r.Keys[i] = entry
+		r.sortKeys()
+		cp := entry
+		cp.AllowedRooms = append([]string(nil), entry.AllowedRooms...)
+		return cp, false, nil
+	}
+
+	r.Keys = append(r.Keys, entry)
+	r.sortKeys()
+	cp := entry
+	cp.AllowedRooms = append([]string(nil), entry.AllowedRooms...)
+	return cp, false, nil
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // List returns a deterministic copy of all entries sorted by key_id.

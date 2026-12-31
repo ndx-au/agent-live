@@ -271,6 +271,7 @@ func BuildEquivalentCommand(intent *InstallIntent, inv *HostInventory) string {
 	}
 	hasAction := intent.SkillsOnly ||
 		len(intent.Targets) > 0 ||
+		len(intent.AuthorizeKeys) > 0 ||
 		intent.InstallService ||
 		strings.TrimSpace(intent.WorkstationUnlockFile) != "" ||
 		intent.DisableWorkstationUnlock ||
@@ -290,13 +291,16 @@ func BuildEquivalentCommand(intent *InstallIntent, inv *HostInventory) string {
 		if ids := uniqueTargetKeyIDs(intent.Targets); len(ids) > 0 {
 			parts = append(parts, "--harnesses", strings.Join(ids, ","))
 		}
+		for _, ak := range intent.AuthorizeKeys {
+			parts = append(parts, "--authorize-key", shellQuote(fmt.Sprintf("%s=%s", ak.KeyID, ak.PublicKeyB64)))
+		}
 		switch intent.ConflictPolicy {
 		case ConflictKeepExisting:
 			parts = append(parts, "--keep-existing")
 		case ConflictForce:
 			parts = append(parts, "--force")
 		}
-		if len(intent.Targets) > 0 && len(intent.AllowedRooms) > 0 &&
+		if (len(intent.Targets) > 0 || len(intent.AuthorizeKeys) > 0) && len(intent.AllowedRooms) > 0 &&
 			!(len(intent.AllowedRooms) == 1 && intent.AllowedRooms[0] == "*") {
 			parts = append(parts, "--rooms", shellQuote(strings.Join(intent.AllowedRooms, ",")))
 		}

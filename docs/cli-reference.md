@@ -164,14 +164,16 @@ On eligible interactive TTYs (`stdin` and `stdout` both TTYs, without `--non-int
 | --- | --- | --- |
 | `--harnesses <list>` | none | Comma-separated or repeatable harness key IDs (detected or custom) |
 | `--all-detected` | `false` | Authorize all standard harnesses detected on this host |
-| `--non-interactive` | `false` | Disable prompts; requires `--harnesses`, `--all-detected`, or an explicit maintenance flag (`--skills-only`, `--install-service`, `--workstation-unlock-file`, `--disable-workstation-unlock`, `--ndx-broker-socket`) |
-| `--keep-existing` | `false` | Preserve existing healthy identities, room ACLs, revocations, and `config.json` `ndx_broker_socket`; generate keys only for missing harnesses (conflicts with `--force`) |
+| `--non-interactive` | `false` | Disable prompts; requires `--harnesses`, `--all-detected`, or an explicit maintenance flag (`--skills-only`, `--install-service`, `--workstation-unlock-file`, `--disable-workstation-unlock`, `--ndx-broker-socket`, `--authorize-key`, `--peer-key`) |
+| `--keep-existing` | `false` | Preserve existing healthy identities, room ACLs, revocations, and `config.json` `ndx_broker_socket`; generate keys only for missing harnesses and preserve matching authorized peer keys (conflicts with `--force`) |
 | `--dry-run` | `false` | Validate (including probing `--ndx-broker-socket` if requested) and emit the install plan (`status: "planned"`) without mutating files or prompting for passphrases |
 | `--no-skills` | `false` | Skip installing/reconciling the embedded canonical five-skill bundle (conflicts with `--skills-only`) |
-| `--skills-only` | `false` | Reconcile only the embedded five-skill bundle (zero key, passphrase, `authorized_keys.json`, `config.json`, or OS service mutations; conflicts with `--no-skills` and `--ndx-broker-socket`) |
+| `--skills-only` | `false` | Reconcile only the embedded five-skill bundle (zero key, passphrase, `authorized_keys.json`, `config.json`, or OS service mutations; conflicts with `--no-skills`, `--ndx-broker-socket`, `--authorize-key`, and `--peer-key`) |
 | `--workstation-unlock-file <path>` | none | Explicitly enroll `FR-44` workstation convenience unlock in isolated `0600` `<config-dir>/client.json` (conflicts with `--disable-workstation-unlock`; see [Security Model](security.md) for `SEC-07` same-UID custody boundaries) |
 | `--disable-workstation-unlock` | `false` | Remove managed `<config-dir>/client.json` workstation unlock enrollment without altering keys or deleting credential files (conflicts with `--workstation-unlock-file`) |
 | `--ndx-broker-socket <path>` | none | Validate an outbound `ndx-netd` `/broker/v1/*` Unix domain socket fail-closed (socket safety + 3s `GET /broker/v1/identity` probe) and persist `ndx_broker_socket` into `<config-dir>/config.json` without altering `client.json`, `authorized_keys.json`, or `ndx-netd` enrollment (conflicts with `--skills-only`) |
+| `--authorize-key <spec>` | none | Authorize a remote/peer Ed25519 public key in `authorized_keys.json` without generating any local private key (`*.key.enc`) or prompting for a passphrase (`<path>`, `@<path>`, inline JSON, or `<key_id>=<pub_b64>`; repeatable; honors `--rooms`, `--keep-existing`, `--force`, `--dry-run`; conflicts with `--skills-only`) |
+| `--peer-key <spec>` | none | Alias for `--authorize-key` (repeatable) |
 | `--config-dir <dir>` | `~/.config/alchat` | Config/keystore directory |
 | `--rooms <glob,...>` | `*` | Allowed room glob(s) for newly generated keys (CSV or repeatable) |
 | `--force` | `false` | Overwrite existing encrypted keyfiles and registry entries (conflicts with `--keep-existing`) |
@@ -189,6 +191,8 @@ Manages encrypted Ed25519 keypairs and `authorized_keys.json`.
 - **`alchat key list`**: `--config-dir <dir>`, `--json`, `--human`.
 - **`alchat key revoke`**: `--name <id>` (required), `--config-dir <dir>`, `--reload-pid <pid>` (sends `SIGHUP`; required with `--wait-applied`), `--wait-applied` (polls authenticated local `Status` until daemon confirms `registry_hash == expected_registry_hash` with monotonic `registry_generation`, reporting `disk_updated`, `reload_signaled`, and `applied` separately; fails with `exit 1` and `applied: false` if verification cannot complete, such as malformed reload retention, unreachable daemon, or self-revocation), `--wait-timeout <dur>` (default `5s`, requires `--wait-applied`), `--socket <path>` (env `ALCHAT_SOCKET`), `--config <path>` (env `ALCHAT_CONFIG`), `--key <key_id>` (env `ALCHAT_KEY`, required with `--wait-applied`), `--json`, `--human`.
 - **`alchat key export-pub`**: `--name <id>` (required), `--config-dir <dir>`, `--json`, `--human`.
+- **`alchat key import-pub`**: symmetric counterpart to `export-pub` (`FR-53`) for authorizing peer public keys in `0600` `authorized_keys.json` (zero private-key creation): `--stdin`, `--file <path>` (regular non-symlink file), or `--name <id>` / `--key-id <id>` + `--pub-key <base64>` + `--harness <label>` + `--rooms <glob,...>` (default `*`), `--force` (required to overwrite a conflicting public key, policy, or revoked entry), `--config-dir <dir>`, `--reload-pid <pid>`, `--wait-applied`, `--wait-timeout <dur>` (default `5s`), `--socket <path>`, `--config <path>`, `--key <key_id>`, `--json`, `--human`. Fails closed on malformed JSON, invalid `key_id`/public key, symlinked `--file`, unsafe permissions, or payloads containing private-key or encrypted-keystore fields (`private_key`, `seed`, `ciphertext`, `salt`, `nonce`, or PEM private key headers). One-line SSH pairing recipe:
+  `alchat key export-pub --name <id> --json | ssh <ssh-target> alchat key import-pub --stdin`
 - **`alchat key passwd`**: `--name <id>` (required), `--config-dir <dir>`, `--json`, `--human`.
 
 ### `alchat version` (aliases: `--version`, `-v`)
@@ -359,11 +363,12 @@ Runs bounded, strictly read-only local host diagnostics (`--json` or `--human`) 
 | `clear` | `status`, `epoch_id`, `cleared_rooms`, `cleared_messages` |
 | `status` | `status`, `version`, `epoch_id`, `auth_required`, `auth_mode`, `endpoints`, `active_rooms`, `buffered_messages`, `buffered_bytes`, `active_waiters`, `active_peers`, `evictions_total`, `dedup_hits_total`, `uptime_ms`, `heap_alloc_bytes`, `registry_generation`, `registry_hash`, `registry_loaded_at`, `client` (`ClientStatus`) |
 | `doctor` | `status` (`ok` \| `warn` \| `fail`), `cli_version`, `executable?`, `os`, `arch`, `checks`: `[{ "id", "status", "summary", "detail"?, "remediation"? }]` |
-| `init` / `install` | `status` (`ok` \| `planned` \| `partial_failure`), `dry_run?`, `config_dir`, `authorized_keys_file?`, `detected_harnesses`, `selected_harnesses`, `provisioned`, `preserved?`, `skills?`, `service?`, `service_activation?`, `workstation_unlock?`, `ndx_broker?`, `equivalent_command?`, `plan?`, `warnings?`, `extensions?` |
+| `init` / `install` | `status` (`ok` \| `planned` \| `partial_failure`), `dry_run?`, `config_dir`, `authorized_keys_file?`, `detected_harnesses`, `selected_harnesses`, `provisioned`, `preserved?`, `authorized_keys?`, `pairing_recipes?`, `skills?`, `service?`, `service_activation?`, `workstation_unlock?`, `ndx_broker?`, `equivalent_command?`, `plan?`, `warnings?`, `extensions?` |
 | `key gen` | `status`, `key_id`, `harness?`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked`, `key_file`, `authorized_keys_file` |
 | `key list` | `status`, `authorized_keys_file`, `keys` |
 | `key revoke` | `status`, `key_id`, `revoked`, `disk_updated`, `authorized_keys_file`, `reload_signaled`, `reload_pid?`, `wait_applied?`, `applied`, `expected_registry_hash`, `observed_registry_hash?`, `registry_generation?`, `registry_loaded_at?`, `error?` |
 | `key export-pub` | `status`, `key_id`, `harness?`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked` |
+| `key import-pub` | `status`, `key_id`, `harness?`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked`, `unchanged?`, `disk_updated`, `authorized_keys_file`, `reload_signaled`, `reload_pid?`, `wait_applied?`, `applied`, `expected_registry_hash`, `observed_registry_hash?`, `registry_generation?`, `registry_loaded_at?`, `error?` |
 | `key passwd` | `status`, `key_id`, `fingerprint`, `key_file`, `reencrypted` |
 
 ---

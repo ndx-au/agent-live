@@ -59,6 +59,8 @@ type Options struct {
 	WorkstationUnlockFile    string
 	DisableWorkstationUnlock bool
 	NdxBrokerSocket          string
+	AuthorizeKeys            []string
+	PeerKeys                 []string
 	NdxBrokerProbeTimeout    time.Duration
 	NdxBrokerContext         context.Context
 	NdxBrokerDiscoveryPaths  []string
@@ -139,6 +141,8 @@ type InstallResult struct {
 	SelectedHarnesses  []string                 `json:"selected_harnesses"`
 	Provisioned        []ProvisionedKey         `json:"provisioned"`
 	Preserved          []PreservedKey           `json:"preserved,omitempty"`
+	AuthorizedKeys     []AuthorizedPeerKey      `json:"authorized_keys,omitempty"`
+	PairingRecipes     []PairingRecipe          `json:"pairing_recipes,omitempty"`
 	Skills             *SkillsResult            `json:"skills,omitempty"`
 	Service            *ServiceInstallResult    `json:"service,omitempty"`
 	ServiceActivation  *ServiceActivationResult `json:"service_activation,omitempty"`
@@ -190,7 +194,7 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 	if plan.DryRun {
 		authFile := ""
 		if !(plan.Skills != nil && plan.Skills.SkillsOnly) {
-			if (plan.inventory != nil && plan.inventory.RegistryExists) || plan.NeedsPassphrase {
+			if (plan.inventory != nil && plan.inventory.RegistryExists) || plan.NeedsPassphrase || len(plan.AuthorizedKeys) > 0 {
 				authFile = plan.AuthorizedKeysFile
 			}
 		}
@@ -205,6 +209,9 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 			EquivalentCommand:  equivCmd,
 			Plan:               plan,
 			Warnings:           warnings,
+		}
+		if recipes := buildPairingRecipes(plan, dryRes); len(recipes) > 0 {
+			dryRes.PairingRecipes = recipes
 		}
 		if plan.Service != nil && plan.Service.Activation != nil {
 			actCopy := *plan.Service.Activation
@@ -409,7 +416,30 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 		}
 	}
 
-	if len(toWrite) > 0 {
+	toAuthorize := make([]PlannedAuthorizedKey, 0, len(plan.AuthorizedKeys))
+	preservedAuth := make([]AuthorizedPeerKey, 0, len(plan.AuthorizedKeys))
+	for _, pak := range plan.AuthorizedKeys {
+		switch pak.Action {
+		case KeyActionAuthorizePub, KeyActionReplace:
+			toAuthorize = append(toAuthorize, pak)
+		case KeyActionPreserve:
+			var createdAt string
+			if plan.inventory != nil {
+				createdAt = plan.inventory.Classify(pak.KeyID).CreatedAt
+			}
+			preservedAuth = append(preservedAuth, AuthorizedPeerKey{
+				KeyID:        pak.KeyID,
+				Harness:      pak.Harness,
+				Action:       KeyActionPreserve,
+				PublicKeyB64: pak.PublicKeyB64,
+				Fingerprint:  pak.Fingerprint,
+				CreatedAt:    createdAt,
+				AllowedRooms: append([]string(nil), pak.AllowedRooms...),
+			})
+		}
+	}
+
+	if len(toWrite) > 0 || len(toAuthorize) > 0 {
 		var baseReg *auth.Registry
 		if plan.inventory != nil && plan.inventory.registry != nil {
 			baseReg = cloneRegistry(plan.inventory.registry)
@@ -417,107 +447,139 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 			baseReg = auth.NewRegistry()
 		}
 
-		// Generate all keypairs and stage public registry entries in memory
-		// BEFORE acquiring passphrase or writing anything to disk.
 		now := nowFn().UTC()
-		type stagedKey struct {
-			planned      PlannedKey
-			kp           *auth.KeyPair
-			entry        auth.AuthorizedKey
-			existedPrior bool
-		}
-		staged := make([]stagedKey, 0, len(toWrite))
-		writeIDs := make([]string, 0, len(toWrite))
-		defer func() {
+		if len(toWrite) > 0 {
+			// Generate all keypairs and stage public registry entries in memory
+			// BEFORE acquiring passphrase or writing anything to disk.
+			type stagedKey struct {
+				planned      PlannedKey
+				kp           *auth.KeyPair
+				entry        auth.AuthorizedKey
+				existedPrior bool
+			}
+			staged := make([]stagedKey, 0, len(toWrite))
+			writeIDs := make([]string, 0, len(toWrite))
+			defer func() {
+				for _, sk := range staged {
+					if sk.kp != nil {
+						zeroBytes(sk.kp.PrivateKey)
+					}
+				}
+			}()
+
+			for _, pk := range toWrite {
+				kp, err := auth.GenerateKeyPair(pk.KeyID, now)
+				if err != nil {
+					return nil, err
+				}
+				entry, err := baseReg.Add(pk.KeyID, pk.Harness, kp.PublicKey, pk.AllowedRooms, now)
+				if err != nil {
+					zeroBytes(kp.PrivateKey)
+					return nil, err
+				}
+				existedPrior := false
+				if plan.inventory != nil {
+					existedPrior = plan.inventory.Classify(pk.KeyID).KeyFileExists
+				}
+				staged = append(staged, stagedKey{
+					planned:      pk,
+					kp:           kp,
+					entry:        entry,
+					existedPrior: existedPrior,
+				})
+				writeIDs = append(writeIDs, pk.KeyID)
+			}
+
+			// Acquire passphrase:
+			//  - When explicitly enrolling a new workstation unlock credential file
+			//    on a fresh install, create it exclusively (O_CREAT|O_EXCL|O_NOFOLLOW,
+			//    0600, crypto/rand) and encrypt provisioned keys with it.
+			//  - When explicitly enrolling an existing validated workstation unlock
+			//    credential file, encrypt provisioned keys with that validated secret.
+			//  - Otherwise follow strict FR-33 precedence (allowing step 4 client.json
+			//    ONLY when --keep-existing preserves an already-enrolled client.json).
+			var pass []byte
+			switch {
+			case plan.WorkstationUnlock != nil && plan.WorkstationUnlock.Action == WorkstationUnlockActionCreateAndEnroll:
+				createdPass, createErr := auth.CreateWorkstationUnlockFile(plan.WorkstationUnlock.WorkstationUnlockFile)
+				if createErr != nil {
+					return nil, createErr
+				}
+				createdUnlockCredPath = plan.WorkstationUnlock.WorkstationUnlockFile
+				unlockPass = createdPass
+				pass = createdPass
+			case plan.WorkstationUnlock != nil && plan.WorkstationUnlock.Action == WorkstationUnlockActionEnrollExisting:
+				pass = unlockPass
+			default:
+				allowExistingEnrollment := plan.ConflictPolicy == ConflictKeepExisting &&
+					plan.WorkstationUnlock != nil &&
+					plan.WorkstationUnlock.Action == WorkstationUnlockActionPreserve
+				resolvedPass, passErr := resolveBatchPassphrase(opts, getenv, writeIDs, allowPrompt, plan.ConfigDir, allowExistingEnrollment)
+				if passErr != nil {
+					return nil, passErr
+				}
+				defer zeroBytes(resolvedPass)
+				pass = resolvedPass
+			}
+
+			// Persist encrypted keyfiles (0600 inside 0700 dirs) and public-only
+			// authorized_keys.json (0600). Roll back newly created/modified files on error.
+			provisioned := make([]ProvisionedKey, 0, len(staged))
 			for _, sk := range staged {
-				if sk.kp != nil {
-					zeroBytes(sk.kp.PrivateKey)
+				if sk.existedPrior && sk.planned.KeyFile != "" {
+					if priorRaw, rErr := os.ReadFile(sk.planned.KeyFile); rErr == nil {
+						overwrittenKeyBytes[sk.planned.KeyFile] = priorRaw
+					}
 				}
+				savedKeyPath, err := auth.SaveEncryptedKey(plan.ConfigDir, sk.kp, pass)
+				if err != nil {
+					rollbackAll()
+					return nil, fmt.Errorf("save encrypted key %q: %w", sk.planned.KeyID, err)
+				}
+				if !sk.existedPrior {
+					createdKeyPaths = append(createdKeyPaths, savedKeyPath)
+				}
+				provisioned = append(provisioned, ProvisionedKey{
+					KeyID:        sk.entry.KeyID,
+					Harness:      sk.entry.Harness,
+					PublicKeyB64: sk.entry.PublicKeyB64,
+					Fingerprint:  sk.entry.Fingerprint,
+					CreatedAt:    sk.entry.CreatedAt,
+					AllowedRooms: append([]string(nil), sk.entry.AllowedRooms...),
+					KeyFile:      savedKeyPath,
+					Usage:        buildUsageSnippet(sk.entry.KeyID, plan.ConfigDir, willHaveWorkstationUnlock),
+				})
 			}
-		}()
-
-		for _, pk := range toWrite {
-			kp, err := auth.GenerateKeyPair(pk.KeyID, now)
-			if err != nil {
-				return nil, err
-			}
-			entry, err := baseReg.Add(pk.KeyID, pk.Harness, kp.PublicKey, pk.AllowedRooms, now)
-			if err != nil {
-				zeroBytes(kp.PrivateKey)
-				return nil, err
-			}
-			existedPrior := false
-			if plan.inventory != nil {
-				existedPrior = plan.inventory.Classify(pk.KeyID).KeyFileExists
-			}
-			staged = append(staged, stagedKey{
-				planned:      pk,
-				kp:           kp,
-				entry:        entry,
-				existedPrior: existedPrior,
-			})
-			writeIDs = append(writeIDs, pk.KeyID)
+			res.Provisioned = provisioned
 		}
 
-		// Acquire passphrase:
-		//  - When explicitly enrolling a new workstation unlock credential file
-		//    on a fresh install, create it exclusively (O_CREAT|O_EXCL|O_NOFOLLOW,
-		//    0600, crypto/rand) and encrypt provisioned keys with it.
-		//  - When explicitly enrolling an existing validated workstation unlock
-		//    credential file, encrypt provisioned keys with that validated secret.
-		//  - Otherwise follow strict FR-33 precedence (allowing step 4 client.json
-		//    ONLY when --keep-existing preserves an already-enrolled client.json).
-		var pass []byte
-		switch {
-		case plan.WorkstationUnlock != nil && plan.WorkstationUnlock.Action == WorkstationUnlockActionCreateAndEnroll:
-			createdPass, createErr := auth.CreateWorkstationUnlockFile(plan.WorkstationUnlock.WorkstationUnlockFile)
-			if createErr != nil {
-				return nil, createErr
-			}
-			createdUnlockCredPath = plan.WorkstationUnlock.WorkstationUnlockFile
-			unlockPass = createdPass
-			pass = createdPass
-		case plan.WorkstationUnlock != nil && plan.WorkstationUnlock.Action == WorkstationUnlockActionEnrollExisting:
-			pass = unlockPass
-		default:
-			allowExistingEnrollment := plan.ConflictPolicy == ConflictKeepExisting &&
-				plan.WorkstationUnlock != nil &&
-				plan.WorkstationUnlock.Action == WorkstationUnlockActionPreserve
-			resolvedPass, passErr := resolveBatchPassphrase(opts, getenv, writeIDs, allowPrompt, plan.ConfigDir, allowExistingEnrollment)
-			if passErr != nil {
-				return nil, passErr
-			}
-			defer zeroBytes(resolvedPass)
-			pass = resolvedPass
+		var authorizedRes []AuthorizedPeerKey
+		if len(preservedAuth) > 0 {
+			authorizedRes = append(authorizedRes, preservedAuth...)
 		}
-
-		// Persist encrypted keyfiles (0600 inside 0700 dirs) and public-only
-		// authorized_keys.json (0600). Roll back newly created/modified files on error.
-		provisioned := make([]ProvisionedKey, 0, len(staged))
-		for _, sk := range staged {
-			if sk.existedPrior && sk.planned.KeyFile != "" {
-				if priorRaw, rErr := os.ReadFile(sk.planned.KeyFile); rErr == nil {
-					overwrittenKeyBytes[sk.planned.KeyFile] = priorRaw
-				}
-			}
-			savedKeyPath, err := auth.SaveEncryptedKey(plan.ConfigDir, sk.kp, pass)
+		for _, pak := range toAuthorize {
+			pubEntry, err := auth.ParsePublicKeyBytes(pak.KeyID, pak.Harness, pak.PublicKeyB64, pak.AllowedRooms)
 			if err != nil {
 				rollbackAll()
-				return nil, fmt.Errorf("save encrypted key %q: %w", sk.planned.KeyID, err)
+				return nil, err
 			}
-			if !sk.existedPrior {
-				createdKeyPaths = append(createdKeyPaths, savedKeyPath)
+			imported, _, err := baseReg.ImportPublicKey(pubEntry, pak.Action == KeyActionReplace, now)
+			if err != nil {
+				rollbackAll()
+				return nil, err
 			}
-			provisioned = append(provisioned, ProvisionedKey{
-				KeyID:        sk.entry.KeyID,
-				Harness:      sk.entry.Harness,
-				PublicKeyB64: sk.entry.PublicKeyB64,
-				Fingerprint:  sk.entry.Fingerprint,
-				CreatedAt:    sk.entry.CreatedAt,
-				AllowedRooms: append([]string(nil), sk.entry.AllowedRooms...),
-				KeyFile:      savedKeyPath,
-				Usage:        buildUsageSnippet(sk.entry.KeyID, plan.ConfigDir, willHaveWorkstationUnlock),
+			authorizedRes = append(authorizedRes, AuthorizedPeerKey{
+				KeyID:        imported.KeyID,
+				Harness:      imported.Harness,
+				Action:       pak.Action,
+				PublicKeyB64: imported.PublicKeyB64,
+				Fingerprint:  imported.Fingerprint,
+				CreatedAt:    imported.CreatedAt,
+				AllowedRooms: append([]string(nil), imported.AllowedRooms...),
 			})
+		}
+		if len(authorizedRes) > 0 {
+			res.AuthorizedKeys = authorizedRes
 		}
 
 		regPath, err := auth.SaveRegistry(plan.ConfigDir, baseReg)
@@ -528,9 +590,13 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 		regWritten = true
 
 		res.AuthorizedKeysFile = regPath
-		res.Provisioned = provisioned
-	} else if plan.inventory != nil && plan.inventory.RegistryExists {
-		res.AuthorizedKeysFile = plan.AuthorizedKeysFile
+	} else {
+		if len(preservedAuth) > 0 {
+			res.AuthorizedKeys = preservedAuth
+		}
+		if plan.inventory != nil && plan.inventory.RegistryExists {
+			res.AuthorizedKeysFile = plan.AuthorizedKeysFile
+		}
 	}
 
 	// Apply planned workstation unlock enrollment or disablement atomically.
@@ -709,6 +775,10 @@ func ApplyPlan(plan *InstallPlan, opts Options) (*InstallResult, error) {
 		}
 	}
 
+	if recipes := buildPairingRecipes(plan, res); len(recipes) > 0 {
+		res.PairingRecipes = recipes
+	}
+
 	if res.ServiceActivation != nil && res.ServiceActivation.Error != "" {
 		return res, fmt.Errorf("%w: %s", ErrServiceActivationFailed, res.ServiceActivation.Error)
 	}
@@ -810,6 +880,40 @@ func FormatHuman(w io.Writer, res *InstallResult) error {
 				p.KeyID, statusLabel, harness, strings.Join(p.AllowedRooms, ","), p.Fingerprint); err != nil {
 				return err
 			}
+		}
+	}
+
+	if len(res.AuthorizedKeys) > 0 {
+		if _, err := fmt.Fprintf(w, "\nAuthorized %d peer public key(s) (public-only; zero local private keys):\n", len(res.AuthorizedKeys)); err != nil {
+			return err
+		}
+		for _, ak := range res.AuthorizedKeys {
+			harness := ak.Harness
+			if harness == "" {
+				harness = "-"
+			}
+			if _, err := fmt.Fprintf(w, "  - %s (action=%s, harness=%s, rooms=%s, fingerprint=%s)\n",
+				ak.KeyID, ak.Action, harness, strings.Join(ak.AllowedRooms, ","), ak.Fingerprint); err != nil {
+				return err
+			}
+		}
+	}
+
+	if len(res.PairingRecipes) > 0 {
+		if _, err := fmt.Fprintln(w, "\nCross-host SSH pairing recipes (public keys only; never copy *.key.enc):"); err != nil {
+			return err
+		}
+		for _, r := range res.PairingRecipes {
+			if _, err := fmt.Fprintf(w, "  %s\n", r.Command); err != nil {
+				return err
+			}
+		}
+	} else if len(res.AuthorizedKeys) > 0 {
+		if _, err := fmt.Fprintln(w, "\nCross-host SSH pairing recipe (share your local public key with peer):"); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintln(w, "  alchat key export-pub --name <local-key-id> --json | ssh <ssh-target> alchat key import-pub --stdin"); err != nil {
+			return err
 		}
 	}
 
@@ -996,6 +1100,33 @@ func formatHumanDryRun(w io.Writer, res *InstallResult) error {
 			}
 			if _, err := fmt.Fprintf(w, "  - %s: %s (existing=%s, harness=%s, rooms=%s)\n",
 				k.KeyID, k.Action, k.ExistingStatus, harness, strings.Join(k.AllowedRooms, ",")); err != nil {
+				return err
+			}
+		}
+	}
+
+	if len(plan.AuthorizedKeys) > 0 {
+		if _, err := fmt.Fprintf(w, "\nPlanned peer public key actions (%d, public-only; zero local private keys):\n", len(plan.AuthorizedKeys)); err != nil {
+			return err
+		}
+		for _, k := range plan.AuthorizedKeys {
+			harness := k.Harness
+			if harness == "" {
+				harness = "-"
+			}
+			if _, err := fmt.Fprintf(w, "  - %s: %s (existing=%s, harness=%s, rooms=%s)\n",
+				k.KeyID, k.Action, k.ExistingStatus, harness, strings.Join(k.AllowedRooms, ",")); err != nil {
+				return err
+			}
+		}
+	}
+
+	if len(res.PairingRecipes) > 0 {
+		if _, err := fmt.Fprintln(w, "\nCross-host SSH pairing recipes (public keys only; never copy *.key.enc):"); err != nil {
+			return err
+		}
+		for _, r := range res.PairingRecipes {
+			if _, err := fmt.Fprintf(w, "  %s\n", r.Command); err != nil {
 				return err
 			}
 		}
