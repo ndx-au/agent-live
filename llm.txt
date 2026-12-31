@@ -46,7 +46,7 @@
 
 - **Place all flags BEFORE positional message text** (or pass `--` before literal text starting with `-`). Trailing recognized flags fail closed (`exit 1`) without posting; empty `--peer ""` also fails closed.
 - **Core commands:**
-  - `alchat status` / `alchat rooms` / `alchat who --room <room>`
+  - `alchat status` / `alchat doctor --json` / `alchat rooms` / `alchat who --room <room>`
   - `alchat say --room <room> [--from <handle>] [--to <peer>] [--kind chat|question|decision|status|handoff] [--stdin | <text>]`
   - `alchat wait --room <room> [--from <handle>] --cursor-file <path> --timeout 180 --exclude-self [--only-to <handle>] [--include-broadcast]`
   - `alchat ask --room <room> [--from <handle>] [--to <peer>] --timeout 180 [--only-to <handle>] [--include-broadcast] <text>`

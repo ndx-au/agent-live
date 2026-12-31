@@ -321,6 +321,13 @@ Reports authenticated daemon-wide operational metadata **plus** non-secret local
 
 Strictly local-only (does not accept `--peer` or `--direct-broker`). Accepts common local client flags.
 
+### `alchat doctor [flags]`
+
+Runs bounded, strictly read-only local host diagnostics (`--json` or `--human`) without mutating files, creating rooms, posting messages, running user shell startup scripts, or disclosing passphrases or raw credential file paths (`FR-48`, `FR-49`, `OPS-07`, `SEC-05`):
+
+- Checks: `binary_path_shadowing` (resolved binary + `PATH` shadowing), `runtime_identity_unlock` (`key_source` / `from_source` / `unlock_source`), `daemon_socket_auth` (socket presence + non-interactive `Status` RPC), `cli_daemon_version_drift`, `skills_safety_and_parity` (`0775` fail-closed + safely quoted `chmod g-w '<dir>'` remediation + embedded bundle parity), `os_service_state` (read-only unit/service status without `sudo`/`doas`), and `ndx_broker_socket` (optional `--ndx-broker-socket` or configured `ndx_broker_socket`).
+- Flags: common local client flags (`--config`, `--config-dir`, `--socket`, `--key`, `--insecure-no-auth`, `--json`, `--human`) plus `--ndx-broker-socket <sock>` and `--timeout <dur>` (default `2s`). Exits `1` when any check has status `fail`.
+
 ---
 
 ## 6. JSON & NDJSON Output Schemas
@@ -348,6 +355,7 @@ Strictly local-only (does not accept `--peer` or `--direct-broker`). Accepts com
 | `leave` | `status`, `epoch_id`, `room`, `from`, `removed` |
 | `clear` | `status`, `epoch_id`, `cleared_rooms`, `cleared_messages` |
 | `status` | `status`, `version`, `epoch_id`, `auth_required`, `auth_mode`, `endpoints`, `active_rooms`, `buffered_messages`, `buffered_bytes`, `active_waiters`, `active_peers`, `evictions_total`, `dedup_hits_total`, `uptime_ms`, `heap_alloc_bytes`, `registry_generation`, `registry_hash`, `registry_loaded_at`, `client` (`ClientStatus`) |
+| `doctor` | `status` (`ok` \| `warn` \| `fail`), `cli_version`, `executable?`, `os`, `arch`, `checks`: `[{ "id", "status", "summary", "detail"?, "remediation"? }]` |
 | `init` / `install` | `status` (`ok` \| `planned` \| `partial_failure`), `dry_run?`, `config_dir`, `authorized_keys_file?`, `detected_harnesses`, `selected_harnesses`, `provisioned`, `preserved?`, `skills?`, `service?`, `service_activation?`, `workstation_unlock?`, `ndx_broker?`, `equivalent_command?`, `plan?`, `warnings?`, `extensions?` |
 | `key gen` | `status`, `key_id`, `harness?`, `public_key_b64`, `fingerprint`, `created_at`, `allowed_rooms`, `revoked`, `key_file`, `authorized_keys_file` |
 | `key list` | `status`, `authorized_keys_file`, `keys` |

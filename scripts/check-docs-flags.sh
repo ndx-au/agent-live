@@ -53,6 +53,7 @@ SUBCOMMANDS = [
     ("leave",),
     ("clear",),
     ("status",),
+    ("doctor",),
     ("version",),
 ]
 

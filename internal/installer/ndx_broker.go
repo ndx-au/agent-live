@@ -361,6 +361,50 @@ func probeNdxBroker(ctx context.Context, clean string, timeout time.Duration) (b
 	return summary, nil
 }
 
+// ReadNdxBrokerSocketFromFile inspects a JSON config file strictly read-only
+// and returns the configured ndx_broker_socket path if present (or "" if the
+// file does not exist or omits ndx_broker_socket).
+func ReadNdxBrokerSocketFromFile(configFilePath string) (string, error) {
+	obj, exists, err := readConfigJSONObjectReadOnly(configFilePath)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return "", nil
+	}
+	rawSock, ok := obj["ndx_broker_socket"]
+	if !ok {
+		return "", nil
+	}
+	trimmed := bytes.TrimSpace(rawSock)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return "", nil
+	}
+	var sock string
+	if err := json.Unmarshal(trimmed, &sock); err != nil {
+		return "", fmt.Errorf("config file %q: ndx_broker_socket must be a string", configFilePath)
+	}
+	return strings.TrimSpace(sock), nil
+}
+
+// ProbeNdxBrokerReadOnly validates rawPath (syntax, WSL2 DrvFs policy, socket
+// file type/permissions, zero symlink escapes) and performs a bounded read-only
+// GET /broker/v1/identity probe without mutating any configuration on disk.
+func ProbeNdxBrokerReadOnly(ctx context.Context, rawPath string, isWSL2 func() bool, timeout time.Duration) (string, brokerclient.Summary, error) {
+	clean, err := ValidateNdxBrokerSocketPath(rawPath, isWSL2)
+	if err != nil {
+		return "", brokerclient.Summary{}, err
+	}
+	if err := validateBrokerSocketFile(clean, os.Geteuid()); err != nil {
+		return "", brokerclient.Summary{}, err
+	}
+	summary, err := probeNdxBroker(ctx, clean, timeout)
+	if err != nil {
+		return "", brokerclient.Summary{}, err
+	}
+	return clean, summary, nil
+}
+
 func isReservedBrokerTarget(configDir, clean string) bool {
 	if clean == filepath.Clean(configFilePath(configDir)) {
 		return true

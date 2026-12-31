@@ -60,6 +60,8 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cli.RunClear(args[1:], ioCfg)
 	case "status":
 		return cli.RunStatus(args[1:], ioCfg)
+	case "doctor":
+		return cli.RunDoctor(args[1:], Version, ioCfg)
 	case "version", "--version", "-v":
 		return runVersion(args[0], args[1:], stdout, stderr)
 	case "help", "--help", "-h":
@@ -88,6 +90,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  alchat leave [flags]         Clear caller presence lease in a room immediately")
 	fmt.Fprintln(w, "  alchat clear [flags]         Clear local room buffer (--room or --all)")
 	fmt.Fprintln(w, "  alchat status [flags]        Check daemon readiness, epoch, auth, and counters")
+	fmt.Fprintln(w, "  alchat doctor [flags]        Run read-only local diagnostics (PATH, auth, daemon, skills, service)")
 	fmt.Fprintln(w, "  alchat version               Print version information")
 	fmt.Fprintln(w, "  alchat --help                Show this help message")
 }
